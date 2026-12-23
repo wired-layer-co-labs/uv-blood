@@ -1,0 +1,116 @@
+/// Shared error type and small filesystem/environment helpers used by every uv-blood module.
+namespace uv
+
+@derive(std.Eq, std.Show)
+pub struct Error {
+    pub message: str,
+}
+
+pub fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail Error { message: "cannot read $p: ${kind.message()}" },
+        std.Malformed { at } => fail Error { message: "cannot read $path: invalid UTF-8 at byte $at" },
+    }
+}
+
+pub fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.write_atomic(path, text)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail Error { message: "cannot write $p: ${kind.message()}" },
+    }
+}
+
+pub fn read_bytes_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail Error { message: "cannot read $p: ${kind.message()}" },
+    }
+}
+
+pub fn write_bytes_file(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail Error { message: "cannot write $p: ${kind.message()}" },
+    }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail Error { message: "cannot stat $p: ${kind.message()}" },
+    }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            if kind is std.sys.IoKind.NotFound {
+                false
+            } else {
+                fail Error { message: "cannot stat $p: ${kind.message()}" }
+            }
+        },
+    }
+}
+
+pub fn make_dir_all(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail Error { message: "cannot create directory $p: ${kind.message()}" },
+    }
+}
+
+pub fn remove_tree(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail Error { message: "cannot remove $p: ${kind.message()}" },
+    }
+}
+
+pub fn list_dir_names(path: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    try {
+        let entries = std.sys.Fs.list(path)?
+        let names: Vec<str> = []
+        for e in entries {
+            names.push(e.name.clone())
+        }
+        names
+    } catch {
+        std.sys.IoError { path: p, kind } => fail Error { message: "cannot list $p: ${kind.message()}" },
+    }
+}
+
+pub fn env_var(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } fails { Error } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => {
+            if h.len == 0 {
+                fail Error { message: "HOME is not set" }
+            } else {
+                h
+            }
+        },
+        .None => fail Error { message: "HOME is not set" },
+    }
+}
+
+pub fn current_dir_hint() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PWD") {
+        .Some(p) => p,
+        .None => ".".clone(),
+    }
+}

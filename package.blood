@@ -1,0 +1,20 @@
+/// uv-blood: a rewrite of uv (the Python package and project manager) in Blood.
+Package {
+    name: "uv"
+    src: "src"
+    entry: "uv.main"
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
