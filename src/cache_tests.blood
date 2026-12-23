@@ -1,0 +1,57 @@
+namespace uv.cache_tests;
+
+test "default cache dir respects UV_CACHE_DIR, XDG_CACHE_HOME, and HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert uv.cache.default_cache_dir() == "/home/tester/.cache/uv"
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/xdg/cache")
+        assert uv.cache.default_cache_dir() == "/xdg/cache/uv"
+        std.sys.Env.Test.set("UV_CACHE_DIR", "/custom/cache")
+        assert uv.cache.default_cache_dir() == "/custom/cache"
+        std.sys.Env.Test.set("UV_CACHE_DIR", "")
+        assert uv.cache.default_cache_dir() == "/xdg/cache/uv"
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "")
+        assert uv.cache.default_cache_dir() == "/home/tester/.cache/uv"
+        let defaulted: uv.cache.Cache = uv.cache.Cache.default()
+        assert defaulted.root == "/home/tester/.cache/uv"
+    }
+}
+
+test "cache path, recursive size, prune, and clean" {
+    provide { std.sys.MemFs } {
+        let c: uv.cache.Cache = uv.cache.Cache.open("/cache/root")
+        assert c.root == "/cache/root"
+        assert c.path("simple/demo.json") == "/cache/root/simple/demo.json"
+        assert !std.sys.Fs.exists(c.path("simple/demo.json"))?
+
+        std.sys.Fs.make_dir_all(c.path("simple"))?
+        let index_bytes: Vec<u8> = std.bytes.of_str("abcd")
+        std.sys.Fs.write_atomic(c.path("simple/demo.json"), index_bytes.view_of())?
+        std.sys.Fs.make_dir_all(c.path("wheels/demo"))?
+        let wheel_bytes: Vec<u8> = std.bytes.of_str("0123456789")
+        std.sys.Fs.write_atomic(c.path("wheels/demo/demo-1.0.whl"), wheel_bytes.view_of())?
+        std.sys.Fs.make_dir_all(c.path("sdists/demo"))?
+        let sdist_bytes: Vec<u8> = std.bytes.of_str("xyz")
+        std.sys.Fs.write_atomic(c.path("sdists/demo/demo-1.0.tar.gz"), sdist_bytes.view_of())?
+
+        assert c.size()? == 17u64
+        c.prune()?
+        assert !std.sys.Fs.exists(c.path("wheels"))?
+        assert !std.sys.Fs.exists(c.path("sdists"))?
+        assert std.sys.Fs.exists(c.path("simple/demo.json"))?
+        assert c.size()? == 4u64
+
+        std.sys.Fs.make_dir_all(c.path("wheels/demo"))?
+        std.sys.Fs.write_atomic(c.path("wheels/demo/again.whl"), wheel_bytes.view_of())?
+        assert c.size()? == 14u64
+        c.clean()?
+        assert c.size()? == 0u64
+        assert std.sys.Fs.exists("/cache/root")?
+        assert !std.sys.Fs.exists(c.path("simple/demo.json"))?
+
+        let missing: uv.cache.Cache = uv.cache.Cache.open("/does/not/exist")
+        assert missing.size()? == 0u64
+        missing.clean()?
+        assert missing.size()? == 0u64
+    }
+}
