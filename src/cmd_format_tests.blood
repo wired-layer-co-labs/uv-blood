@@ -123,9 +123,7 @@ test "format reuses cached ruff env by version and fails clearly offline without
         std.sys.Stdio.Capture,
         http.Client.Stub(.empty()),
     } {
-        let base_dir = "/home/luis/.cache/build-tmp/opencode"
-        uv.make_dir_all(base_dir)?
-        let td: std.r#test.TempDir = std.r#test.TempDir.new_in(base_dir, "uv-fmt-cache-")?
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-fmt-cache-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.r#test.TempDir.path(td)
         let proj = std.path.join(root.clone(), "proj")
@@ -192,9 +190,7 @@ test "format runs project ruff in project root, passes args, streams output, pro
         std.sys.Stdio.Capture,
         http.Client.Stub(.empty()),
     } {
-        let base_dir = "/home/luis/.cache/build-tmp/opencode"
-        uv.make_dir_all(base_dir)?
-        let td: std.r#test.TempDir = std.r#test.TempDir.new_in(base_dir, "uv-fmt-test-")?
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-fmt-test-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.r#test.TempDir.path(td)
 
