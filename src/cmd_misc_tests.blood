@@ -1,0 +1,308 @@
+namespace uv.cmd_misc_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn make_zip_with_binary(binary: str) -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    let data = std.bytes.of_str(binary)
+    arch.put("uv", data.view_of(), zip.Method.Stored)?
+    arch.put("README.txt", std.bytes.of_str("readme").view_of(), zip.Method.Stored)?
+    arch.to_bytes()
+}
+
+priv fn make_tar_gz_with_binary(binary: str) -> Vec<u8> fails { tar.Error } {
+    let tar_bytes: Vec<u8> = []
+    let w = tar.Writer.new()
+    w.write_entry(tar.Header.dir("dist"), b"", mut tar_bytes)?
+    let data = std.bytes.of_str(binary)
+    w.write_entry(
+        tar.Header { path: "dist/uv", kind: tar.Kind.Regular, size: data.len(), mode: 493u32 },
+        data.view_of(),
+        mut tar_bytes,
+    )?
+    w.finish(mut tar_bytes)?
+    std.compress.gzip.compress(tar_bytes.view_of())
+}
+
+priv fn release_json(tag: str, asset_name: str, asset_url: str, sums_url: str) -> str {
+    let out = "{\"tag_name\":\"$tag\",\"assets\":["
+    out.push("{\"name\":\"$asset_name\",\"browser_download_url\":\"$asset_url\"},")
+    out.push("{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"$sums_url\"}")
+    out.push("]}")
+    out
+}
+
+test "self update pure helpers: versions, release JSON, asset selection, checksums, archives" {
+    assert uv.cmd_misc.strip_version_prefix("v0.14.0") == "0.14.0"
+    assert uv.cmd_misc.parse_release_version("v0.14.0") == .Some("0.14.0")
+    assert uv.cmd_misc.parse_release_version("0.14.1") == .Some("0.14.1")
+    assert uv.cmd_misc.parse_release_version("not-a-version") == .None
+    assert uv.cmd_misc.compare_self_versions("0.13.6", "0.14.0") == .Some(Ordering.Less)
+    assert uv.cmd_misc.compare_self_versions("0.14.0", "0.13.6") == .Some(Ordering.Greater)
+    assert uv.cmd_misc.compare_self_versions("0.14.0", "v0.14.0") == .Some(Ordering.Equal)
+    assert uv.cmd_misc.release_tag_url("0.14.0") == "https://api.github.com/repos/wired-layer-co-labs/uv-blood/releases/tags/v0.14.0"
+    assert uv.cmd_misc.basename("https://dl.test/dist/uv-linux.tar.gz") == "uv-linux.tar.gz"
+
+    let json = release_json(
+        "v0.14.0",
+        "uv-x86_64-unknown-linux-gnu.tar.gz",
+        "https://dl.test/uv-linux.tar.gz",
+        "https://dl.test/SHA256SUMS.txt",
+    )
+    let info = uv.cmd_misc.parse_release_json(json)?
+    assert info.tag_name == "v0.14.0"
+    assert info.version == .Some("0.14.0")
+    assert info.assets.len() == 2u64
+    let picked = uv.cmd_misc.select_linux_asset(info.assets.clone())
+    assert picked is .Some(a) && a.name == "uv-x86_64-unknown-linux-gnu.tar.gz"
+    assert uv.cmd_misc.select_sha256sums_asset(info.assets.clone()) is .Some(a) && a.name == "SHA256SUMS.txt"
+
+    let mixed = "{\"tag_name\":\"v9.0.0\",\"assets\":["
+    mixed.push("{\"name\":\"uv-aarch64-linux.tar.gz\",\"browser_download_url\":\"u1\"},")
+    mixed.push("{\"name\":\"uv-x86_64-apple-darwin.tar.gz\",\"browser_download_url\":\"u2\"},")
+    mixed.push("{\"name\":\"uv-x86_64-unknown-linux-gnu.zip\",\"browser_download_url\":\"u3\"}")
+    mixed.push("]}")
+    let mixed_info = uv.cmd_misc.parse_release_json(mixed)?
+    let picked_zip = uv.cmd_misc.select_linux_asset(mixed_info.assets.clone())
+    assert picked_zip is .Some(a) && a.name == "uv-x86_64-unknown-linux-gnu.zip"
+
+    let digest = "012345678901234567890123456789012345678901234567890123456789abcd"
+    let sums = "# comment\n$digest  uv-x86_64-unknown-linux-gnu.tar.gz\n$digest *other.zip\n"
+    assert uv.cmd_misc.checksum_for_file(sums, "uv-x86_64-unknown-linux-gnu.tar.gz") == .Some(digest)
+    assert uv.cmd_misc.checksum_for_file("$digest  other.zip\n", "uv-linux.tar.gz") == .None
+    assert uv.cmd_misc.checksum_for_file("short  uv-linux.tar.gz\n", "uv-linux.tar.gz") == .None
+
+    let zip_bytes = make_zip_with_binary("ZIP-BINARY")?
+    let from_zip = uv.cmd_misc.extract_binary_from_asset("uv-linux-x86_64.zip", zip_bytes.view_of())?
+    assert std.text.from_utf8_slice(from_zip.view_of())? == "ZIP-BINARY"
+    let tgz_bytes = make_tar_gz_with_binary("TAR-BINARY")?
+    let from_tgz = uv.cmd_misc.extract_binary_from_asset("uv-linux-x86_64.tar.gz", tgz_bytes.view_of())?
+    assert std.text.from_utf8_slice(from_tgz.view_of())? == "TAR-BINARY"
+}
+
+test "self update prints checking/no updates for 404 latest and up-to-date releases" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        http.ClientStubCtrl.on_get("/repos/wired-layer-co-labs/uv-blood/releases/latest", 404u16, "{\"message\":\"Not Found\"}")
+        assert uv.dispatch(["self", "update"]) == 0
+        let err_no_rel = take_err()?
+        assert err_no_rel.contains("Checking for updates...")
+        assert err_no_rel.contains("No updates available.")
+        assert take_out()? == ""
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        let reqs0 = http.ClientStubCtrl.requests()
+        assert reqs0[0].headers.get("Accept") == .Some("application/vnd.github+json")
+        assert reqs0[0].headers.get("User-Agent") == .Some("uv-blood/${uv.cmd.UV_VERSION}")
+
+        http.ClientStubCtrl.clear_routes()
+        let current_tag = "v${uv.cmd.UV_VERSION}"
+        let json = release_json(
+            current_tag,
+            "uv-x86_64-unknown-linux-gnu.tar.gz",
+            "https://dl.test/uv-linux.tar.gz",
+            "https://dl.test/SHA256SUMS.txt",
+        )
+        http.ClientStubCtrl.on_get("/repos/wired-layer-co-labs/uv-blood/releases/latest", 200u16, json)
+        assert uv.dispatch(["self", "update"]) == 0
+        let err_cur = take_err()?
+        assert err_cur.contains("Checking for updates...")
+        assert err_cur.contains("No updates available.")
+    }
+}
+
+test "self update dry-run reports newer version without downloading, supports target tag and token" {
+    let json = release_json(
+        "v0.14.0",
+        "uv-x86_64-unknown-linux-gnu.tar.gz",
+        "https://dl.test/uv-linux.tar.gz",
+        "https://dl.test/SHA256SUMS.txt",
+    )
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        http.ClientStubCtrl.on_get("/repos/wired-layer-co-labs/uv-blood/releases/latest", 200u16, json)
+        std.sys.Env.Test.set("UV_GITHUB_TOKEN", "env-token")
+        assert uv.dispatch(["self", "update", "--dry-run"]) == 0
+        let err = take_err()?
+        assert err.contains("Checking for updates...")
+        assert err.contains("Would update uv from v${uv.cmd.UV_VERSION} to v0.14.0")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer env-token")
+
+        // TARGET_VERSION looks up the tag endpoint; GITHUB_TOKEN is a fallback.
+        let tag_json = release_json(
+            "v0.14.1",
+            "uv-x86_64-unknown-linux-gnu.zip",
+            "https://dl.test/uv-linux.zip",
+            "https://dl.test/SHA256SUMS.txt",
+        )
+        http.ClientStubCtrl.on_get("/repos/wired-layer-co-labs/uv-blood/releases/tags/v0.14.1", 200u16, tag_json)
+        std.sys.Env.Test.set("UV_GITHUB_TOKEN", "")
+        std.sys.Env.Test.set("GITHUB_TOKEN", "gh-token")
+        assert uv.dispatch(["self", "update", "0.14.1", "--dry-run"]) == 0
+        let err2 = take_err()?
+        assert err2.contains("Would update uv from v${uv.cmd.UV_VERSION} to v0.14.1")
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 2u64
+        assert reqs2[1].url == "https://api.github.com/repos/wired-layer-co-labs/uv-blood/releases/tags/v0.14.1"
+        assert reqs2[1].headers.get("Authorization") == .Some("Bearer gh-token")
+
+        // CLI --token wins over env (call run_self directly until cli.blood declares --token on self update).
+        let parsed = uv.cli.parse(["self", "update", "--dry-run", "--token=cli-token"])?
+        let ctx = uv.cmd.Context.from_parsed(move parsed)
+        assert uv.cmd_misc.run_self(ctx)? == 0
+        let _ = take_err()?
+        let reqs3 = http.ClientStubCtrl.requests()
+        assert reqs3[2].headers.get("Authorization") == .Some("Bearer cli-token")
+    }
+}
+
+test "self update handles HTTP errors, offline mode, and invalid target usage" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        http.ClientStubCtrl.on_get("/repos/wired-layer-co-labs/uv-blood/releases/latest", 500u16, "boom")
+        assert uv.dispatch(["self", "update"]) == 1
+        let err = take_err()?
+        assert err.contains("error:")
+        assert err.contains("HTTP 500")
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        http.ClientStubCtrl.clear_routes()
+        assert uv.dispatch(["--offline", "self", "update"]) == 1
+        let off_err = take_err()?
+        assert off_err.contains("offline")
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        assert uv.dispatch(["self", "update", "not-a-version"]) == 2
+        let bad_err = take_err()?
+        assert bad_err.contains("invalid value 'not-a-version'")
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "install_release_asset verifies SHA256SUMS, extracts archive, and atomically replaces fake binary" {
+    let tgz = make_tar_gz_with_binary("NEW-BINARY")?
+    let digest = uv.index.sha256_hex(tgz.view_of())
+    let json = release_json(
+        "v0.14.0",
+        "uv-x86_64-unknown-linux-gnu.tar.gz",
+        "https://dl.test/uv-linux.tar.gz",
+        "https://dl.test/SHA256SUMS.txt",
+    )
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/SHA256SUMS.txt" },
+            200u16,
+            "$digest  uv-x86_64-unknown-linux-gnu.tar.gz\n",
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/uv-linux.tar.gz" },
+            200u16,
+            http.ClientHeaders.new(),
+            move tgz,
+        ))
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(move cfg),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-self-update-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let target: str = td.join("uv")?
+        uv.write_bytes_file(target.clone(), std.bytes.of_str("OLD-BINARY"))?
+        let release = uv.cmd_misc.parse_release_json(json)?
+        let .Some(asset) = uv.cmd_misc.select_linux_asset(release.assets.clone()) else {
+            assert false
+            return
+        }
+        uv.cmd_misc.install_release_asset(release, asset, target.clone(), .None)?
+        let got = uv.read_text_file(target.clone())?
+        assert got == "NEW-BINARY"
+        assert !uv.file_exists("${target}.uv-update.tmp")?
+        let st = std.sys.Fs.stat(target)?
+        assert st.kind is std.sys.FileKind.File
+        assert (st.mode & 4095u16) == 493u16
+        let _ = take_err()?
+    }
+}
+
+test "install_release_asset rejects SHA256 mismatch and leaves target intact" {
+    let tgz = make_tar_gz_with_binary("EVIL")?
+    let wrong = "0000000000000000000000000000000000000000000000000000000000000000"
+    let json = release_json(
+        "v0.14.0",
+        "uv-x86_64-unknown-linux-gnu.tar.gz",
+        "https://dl.test/uv-linux.tar.gz",
+        "https://dl.test/SHA256SUMS.txt",
+    )
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/SHA256SUMS.txt" },
+            200u16,
+            "$wrong  uv-x86_64-unknown-linux-gnu.tar.gz\n",
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/uv-linux.tar.gz" },
+            200u16,
+            http.ClientHeaders.new(),
+            move tgz,
+        ))
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(move cfg),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-self-update-bad-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let target: str = td.join("uv")?
+        uv.write_bytes_file(target.clone(), std.bytes.of_str("OLD"))?
+        let release = uv.cmd_misc.parse_release_json(json)?
+        let .Some(asset) = uv.cmd_misc.select_linux_asset(release.assets.clone()) else {
+            assert false
+            return
+        }
+        let mismatch: bool = try {
+            uv.cmd_misc.install_release_asset(release, asset, target.clone(), .None)?
+            false
+        } catch {
+            uv.Error { message } => message.contains("SHA-256 mismatch"),
+        }
+        assert mismatch
+        assert uv.read_text_file(target.clone())? == "OLD"
+        assert !uv.file_exists("${target}.uv-update.tmp")?
+    }
+}
