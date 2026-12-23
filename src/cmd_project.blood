@@ -74,6 +74,163 @@ pub fn parse_pep723_script(text: str) -> Option<ScriptMetadata> fails { uv.Error
     })
 }
 
+/// Format a PEP 508 parse failure in the same shape real uv prints for `uv add`.
+pub fn format_requirement_parse_error(raw: str, cause: str) -> str {
+    let trimmed = std.text.trim(raw)
+    let out = "Failed to parse: `$raw`\n"
+    if trimmed.is_empty() {
+        out.push("  cause: Expected package name starting with an alphanumeric character")
+        return out
+    }
+    let first = trimmed.byte(0)
+    let is_alnum = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !is_alnum {
+        let ch = if first < 128u8 { trimmed[0..1].clone() } else { "?" }
+        out.push("  cause: Expected package name starting with an alphanumeric character, found `$ch`\n")
+        out.push("         $trimmed\n")
+        out.push("         ^")
+        return out
+    }
+    if cause == "invalid package name in requirement" {
+        out.push("  cause: Expected package name starting with an alphanumeric character")
+    } else {
+        out.push("  cause: $cause")
+    }
+    out
+}
+
+/// Return a uv-shaped error message when `raw` is not a valid PEP 508 requirement.
+pub fn requirement_error_message(raw: str) -> Option<str> {
+    let trimmed = std.text.trim(raw)
+    let parse_err: Option<str> = try {
+        let _ = uv.pep508.Requirement.parse(trimmed)?
+        .None
+    } catch {
+        uv.Error { message } => .Some(message),
+    }
+    match parse_err {
+        .None => .None,
+        .Some(cause) => .Some(format_requirement_parse_error(trimmed, cause)),
+    }
+}
+
+/// Translate a `uv.pep440.Version.parse` failure into real uv's user-facing wording.
+pub fn version_error_message(raw: str, cause: str) -> str {
+    if cause == "invalid version: expected a number" || cause == "invalid version: missing release" || cause == "invalid version: empty" {
+        "expected version to start with a number, but no leading ASCII digits were found".clone()
+    } else {
+        let trimmed = std.text.trim(raw)
+        if trimmed.is_empty() {
+            "expected version to start with a number, but no leading ASCII digits were found".clone()
+        } else {
+            cause.clone()
+        }
+    }
+}
+
+/// Validate an explicit `uv version <VALUE>` argument, returning a uv-shaped error message.
+pub fn version_text_error(raw: str) -> Option<str> {
+    try {
+        let _ = uv.pep440.Version.parse(raw)?
+        .None
+    } catch {
+        uv.Error { message } => .Some(version_error_message(raw, message)),
+    }
+}
+
+/// Whether `kind` is a `--bump` component supported by uv.
+pub fn is_bump_component(kind: str) -> bool {
+    kind == "major" || kind == "minor" || kind == "patch" || kind == "alpha" || kind == "beta" || kind == "rc" || kind == "post" || kind == "dev" || kind == "stable"
+}
+
+/// Error text (including usage hint) for an invalid `--bump` component.
+pub fn bump_usage_error(kind: str) -> str {
+    "invalid bump component `$kind`\n\nUsage: uv version [OPTIONS] [VALUE]\n\nFor more information, try '--help'.".clone()
+}
+
+priv fn bump_preversion(v: uv.pep440.Version, kind: uv.pep440.PrereleaseKind) -> uv.pep440.Version {
+    let next_num: u64 = match v.pre {
+        .Some(p) if p.kind == kind => p.number + 1u64,
+        _ => 1u64,
+    }
+    uv.pep440.Version {
+        epoch: v.epoch,
+        release: v.release.clone(),
+        pre: .Some(uv.pep440.Prerelease { kind: kind, number: next_num }),
+        post: .None,
+        dev: .None,
+        local: [],
+    }
+}
+
+/// Apply a single version bump component (`major`, `minor`, `patch`, `alpha`, `beta`,
+/// `rc`, `post`, `dev`, `stable`) to a PEP 440 version string.
+pub fn bump_version_text(ver: str, kind: str) -> str fails { uv.Error } {
+    if kind == "major" || kind == "minor" || kind == "patch" {
+        return bump_semver(ver, kind)?
+    }
+    let parsed = try {
+        uv.pep440.Version.parse(ver)?
+    } catch {
+        uv.Error { message } => fail uv.Error { message: version_error_message(ver, message) },
+    }
+    let new_v: uv.pep440.Version = if kind == "alpha" {
+        bump_preversion(parsed, .Alpha)
+    } else if kind == "beta" {
+        bump_preversion(parsed, .Beta)
+    } else if kind == "rc" {
+        bump_preversion(parsed, .Rc)
+    } else if kind == "post" {
+        let next: u64 = match parsed.post {
+            .Some(n) => n + 1u64,
+            .None => 1u64,
+        }
+        uv.pep440.Version {
+            epoch: parsed.epoch,
+            release: parsed.release.clone(),
+            pre: parsed.pre,
+            post: .Some(next),
+            dev: .None,
+            local: [],
+        }
+    } else if kind == "dev" {
+        let next: u64 = match parsed.dev {
+            .Some(n) => n + 1u64,
+            .None => 1u64,
+        }
+        uv.pep440.Version {
+            epoch: parsed.epoch,
+            release: parsed.release.clone(),
+            pre: parsed.pre,
+            post: parsed.post,
+            dev: .Some(next),
+            local: [],
+        }
+    } else if kind == "stable" {
+        uv.pep440.Version {
+            epoch: parsed.epoch,
+            release: parsed.release.clone(),
+            pre: .None,
+            post: .None,
+            dev: .None,
+            local: [],
+        }
+    } else {
+        fail uv.Error { message: bump_usage_error(kind) }
+    }
+    let new_text = uv.pep440.Version.to_str(new_v)
+    if new_v <= parsed {
+        if kind == "stable" {
+            fail uv.Error { message: "${ver} => ${new_text} didn't increase the version; provide the exact version to force an update" }
+        } else if kind == "dev" {
+            fail uv.Error { message: "${ver} => ${new_text} didn't increase the version; when bumping to a dev version you also need to increase another version component, e.g., with `--bump <major|minor|patch|alpha|beta|rc>`" }
+        } else {
+            fail uv.Error { message: "${ver} => ${new_text} didn't increase the version; when bumping to a pre-release version you also need to increase a release version component, e.g., with `--bump <major|minor|patch>`" }
+        }
+    }
+    new_text
+}
+
 priv fn basename_of(path: str) -> str {
     let trimmed = std.text.trim_matches(path, "/")
     if trimmed.is_empty() {
@@ -151,7 +308,7 @@ priv fn cmd_init(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
 
     let pyproject_path = std.path.join(target, "pyproject.toml")
     if uv.file_exists(pyproject_path)? {
-        fail uv.Error { message: "project is already initialized (`$pyproject_path` already exists)" }
+        return uv.cmd.fail_usage("Cannot initialize a project in `$target` because `pyproject.toml` already exists")
     }
 
     uv.make_dir_all(target)?
@@ -215,18 +372,17 @@ priv fn bump_semver(ver: str, kind: str) -> str fails { uv.Error } {
     if parts.len() >= 3 && !parts[2].is_empty() {
         patch = try { std.text.parse_u64(parts[2])? } catch { _ => fail uv.Error { message: "cannot bump non-numeric version '$ver'" } }
     }
-    let lower = std.text.ascii_lower_str(kind)
-    if lower == "major" {
+    if kind == "major" {
         major += 1
         minor = 0
         patch = 0
-    } else if lower == "minor" {
+    } else if kind == "minor" {
         minor += 1
         patch = 0
-    } else if lower == "patch" {
+    } else if kind == "patch" {
         patch += 1
     } else {
-        fail uv.Error { message: "unsupported --bump kind '$kind' (expected major, minor, or patch)" }
+        fail uv.Error { message: bump_usage_error(kind) }
     }
     let out = ""
     std.text.push_u64(mut out, major)
@@ -259,13 +415,34 @@ priv fn cmd_version(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio
         return uv.cmd.fail_usage("invalid value '$fmt' for '--output-format <OUTPUT_FORMAT>'")
     }
 
-    let new_ver: Option<str> = match ctx.args.option_value("--bump") {
-        .Some(bump) => .Some(bump_semver(proj.version, bump)?),
-        .None => if !ctx.args.positionals.is_empty() {
-            .Some(ctx.args.positionals[0].clone())
-        } else {
-            .None
-        },
+    let bump_kinds = ctx.args.option_values("--bump")
+    let new_ver: Option<str> = if !bump_kinds.is_empty() {
+        let cur = proj.version.clone()
+        for kind in bump_kinds {
+            if !is_bump_component(kind) {
+                return uv.cmd.fail_usage(bump_usage_error(kind))
+            }
+            let bumped: Option<str> = try {
+                .Some(bump_version_text(cur, kind)?)
+            } catch {
+                uv.Error { message } => return uv.cmd.fail_usage(message),
+            }
+            match bumped {
+                .Some(v) => cur = v,
+                .None => {},
+            }
+        }
+        .Some(cur)
+    } else if !ctx.args.positionals.is_empty() {
+        let raw = ctx.args.positionals[0].clone()
+        let parsed = try {
+            uv.pep440.Version.parse(raw)?
+        } catch {
+            uv.Error { message } => return uv.cmd.fail_usage(version_error_message(raw, message)),
+        }
+        .Some(uv.pep440.Version.to_str(parsed))
+    } else {
+        .None
     }
 
     match new_ver {
@@ -475,24 +652,51 @@ priv fn cmd_add(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.
         return uv.cmd.fail_usage("the following required arguments were not provided: <PACKAGES>")
     }
 
-    let is_dev = ctx.args.has_option("--dev") || (ctx.args.option_value("--group") ?? "") == "dev"
-    let text = uv.read_text_file(proj.pyproject_path)?
+    // Validate every requirement before touching pyproject.toml so invalid PEP 508 input exits 2.
     for req in reqs {
-        if is_dev {
-            text = uv.project.add_dev_dependency_text(text, req)?
-        } else {
-            text = uv.project.add_dependency_text(text, req)?
+        if requirement_error_message(req) is .Some(msg) {
+            return uv.cmd.fail_usage(msg)
+        }
+    }
+
+    let is_dev = ctx.args.has_option("--dev") || (ctx.args.option_value("--group") ?? "") == "dev"
+    let orig_text = uv.read_text_file(proj.pyproject_path)?
+    let text = orig_text.clone()
+    for req in reqs {
+        let edit: Option<str> = try {
+            if is_dev {
+                .Some(uv.project.add_dev_dependency_text(text, req)?)
+            } else {
+                .Some(uv.project.add_dependency_text(text, req)?)
+            }
+        } catch {
+            uv.Error { message } => return uv.cmd.fail_usage(message),
+        }
+        match edit {
+            .Some(updated) => text = updated,
+            .None => {},
         }
     }
     uv.write_text_file(proj.pyproject_path, text)?
     let count = reqs.len()
     let noun = if count == 1 { "dependency" } else { "dependencies" }
-    ctx.status("Updated `${proj.pyproject_path}` (+$count $noun)")
     if !ctx.settings.frozen && !ctx.args.has_option("--no-sync") {
         let updated_proj = uv.project.load_project(proj.root)?
-        let _ = do_lock(ctx, updated_proj, false, false)?
+        let lock_failure: Option<str> = try {
+            let _ = do_lock(ctx, updated_proj, false, false)?
+            .None
+        } catch {
+            uv.Error { message } => .Some(message),
+        }
+        if lock_failure is .Some(message) {
+            // Resolution failed: restore pyproject.toml so a failed add never leaves a broken dependency.
+            uv.write_text_file(proj.pyproject_path, orig_text)?
+            fail uv.Error { message: message }
+        }
+        ctx.status("Updated `${proj.pyproject_path}` (+$count $noun)")
         return cmd_sync(ctx)?
     }
+    ctx.status("Updated `${proj.pyproject_path}` (+$count $noun)")
     0
 }
 
@@ -506,23 +710,43 @@ priv fn cmd_remove(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, s
     }
 
     let is_dev = ctx.args.has_option("--dev") || (ctx.args.option_value("--group") ?? "") == "dev"
-    let text = uv.read_text_file(proj.pyproject_path)?
+    let orig_text = uv.read_text_file(proj.pyproject_path)?
+    let text = orig_text.clone()
     for pkg in ctx.args.positionals {
-        if is_dev {
-            text = uv.project.remove_dev_dependency_text(text, pkg)?
-        } else {
-            text = uv.project.remove_dependency_text(text, pkg)?
+        let edit: Option<str> = try {
+            if is_dev {
+                .Some(uv.project.remove_dev_dependency_text(text, pkg)?)
+            } else {
+                .Some(uv.project.remove_dependency_text(text, pkg)?)
+            }
+        } catch {
+            uv.Error { message } => return uv.cmd.fail_usage(message),
+        }
+        match edit {
+            .Some(updated) => text = updated,
+            .None => {},
         }
     }
     uv.write_text_file(proj.pyproject_path, text)?
     let count = ctx.args.positionals.len()
     let noun = if count == 1 { "dependency" } else { "dependencies" }
-    ctx.status("Updated `${proj.pyproject_path}` (-$count $noun)")
     if !ctx.settings.frozen && !ctx.args.has_option("--no-sync") {
         let updated_proj = uv.project.load_project(proj.root)?
-        let _ = do_lock(ctx, updated_proj, false, false)?
+        let lock_failure: Option<str> = try {
+            let _ = do_lock(ctx, updated_proj, false, false)?
+            .None
+        } catch {
+            uv.Error { message } => .Some(message),
+        }
+        if lock_failure is .Some(message) {
+            // Resolution failed: restore pyproject.toml so the removed dependency is not lost.
+            uv.write_text_file(proj.pyproject_path, orig_text)?
+            fail uv.Error { message: message }
+        }
+        ctx.status("Updated `${proj.pyproject_path}` (-$count $noun)")
         return cmd_sync(ctx)?
     }
+    ctx.status("Updated `${proj.pyproject_path}` (-$count $noun)")
     0
 }
 
