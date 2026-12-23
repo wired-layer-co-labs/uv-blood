@@ -1,0 +1,687 @@
+/// Wheel installation, installed-distribution inspection, and safe uninstallation for virtualenvs.
+namespace uv.install
+
+/// Metadata for one distribution found in a virtualenv's site-packages directory.
+@derive(std.Eq, std.Show)
+pub struct InstalledDist {
+    pub name: str,
+    pub version: str,
+    pub direct: bool,
+    pub requires_dist: Vec<str>,
+}
+
+/// Scans `venv.site_packages` for `*.dist-info` directories and returns installed distributions.
+pub fn installed_dists(venv: uv.venv.Venv) -> Vec<InstalledDist> needs { std.sys.Fs } fails { uv.Error } {
+    installed_dists_in(venv.site_packages)?
+}
+
+/// Installs a wheel archive at `wheel_path` into `venv`.
+pub fn install_wheel(venv: uv.venv.Venv, wheel_path: str, direct: bool) needs { std.sys.Fs } fails { uv.Error } {
+    install_wheel_into(venv.root, venv.python, venv.bin_dir, venv.site_packages, wheel_path, direct)?
+}
+
+/// Removes the distribution named `name` (normalized per PEP 503) using its `RECORD` file.
+/// No-op when the distribution is not installed.
+pub fn uninstall_dist(venv: uv.venv.Venv, name: str) needs { std.sys.Fs } fails { uv.Error } {
+    uninstall_dist_in(venv.root, venv.site_packages, name)?
+}
+
+/// Validates a wheel entry path and returns a clean relative POSIX path.
+/// Rejects empty paths, NUL bytes, backslashes, absolute paths, Windows drive prefixes, and `..`.
+pub fn validate_entry_path(raw: str) -> str fails { uv.Error } {
+    let b: [u8] = raw
+    let len: u64 = b.len()
+    if len == 0u64 {
+        fail uv.Error { message: "invalid wheel entry path: empty path" }
+    }
+    if b[0u64] == 47u8 {
+        fail uv.Error { message: "invalid wheel entry path '$raw': absolute path is not allowed" }
+    }
+    if len >= 2u64 && is_ascii_alpha(b[0u64]) && b[1u64] == 58u8 {
+        fail uv.Error { message: "invalid wheel entry path '$raw': drive prefix is not allowed" }
+    }
+    for i in 0u64..len {
+        let ch: u8 = b[i]
+        if ch == 0u8 {
+            fail uv.Error { message: "invalid wheel entry path: contains NUL byte" }
+        }
+        if ch == 92u8 {
+            fail uv.Error { message: "invalid wheel entry path '$raw': backslash is not allowed" }
+        }
+    }
+    let parts: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i == len || b[i] == 47u8 {
+            let seg: view str = raw[start..i]
+            if seg == ".." {
+                fail uv.Error { message: "invalid wheel entry path '$raw': parent traversal is not allowed" }
+            }
+            if !seg.is_empty() && seg != "." {
+                parts.push(seg.to_owned())
+            }
+            start = i + 1u64
+        }
+        if i == len {
+            break ()
+        }
+        continue(i + 1u64)
+    }
+    std.text.join(parts, "/")
+}
+
+/// Rewrites a leading `#!python` shebang to `#!{python_path}` when followed by EOL, whitespace, or EOF.
+pub fn rewrite_shebang(data: [u8], python_path: str) -> Vec<u8> {
+    let prefix: [u8] = b"#!python"
+    if data.len() < prefix.len() {
+        return copy_bytes(data)
+    }
+    for i in 0u64..prefix.len() {
+        if data[i] != prefix[i] {
+            return copy_bytes(data)
+        }
+    }
+    if data.len() > prefix.len() {
+        let next: u8 = data[prefix.len()]
+        if next != 10u8 && next != 13u8 && next != 32u8 && next != 9u8 {
+            return copy_bytes(data)
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(2u64 + python_path.len() + (data.len() - prefix.len()))
+    out.push(35u8)
+    out.push(33u8)
+    let py: [u8] = python_path
+    for i in 0u64..py.len() {
+        out.push(py[i])
+    }
+    for i in prefix.len()..data.len() {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn installed_dists_in(site_packages: str) -> Vec<InstalledDist> needs { std.sys.Fs } fails { uv.Error } {
+    let out: Vec<InstalledDist> = Vec.new<InstalledDist>()
+    if !uv.is_dir(site_packages)? {
+        return out
+    }
+    let names: Vec<str> = uv.list_dir_names(site_packages)?
+    for entry in names {
+        if !entry.ends_with(".dist-info") {
+            continue
+        }
+        let dist_dir: str = std.path.join(site_packages, entry)
+        if !uv.is_dir(dist_dir)? {
+            continue
+        }
+        let meta_path: str = std.path.join(dist_dir, "METADATA")
+        if !uv.file_exists(meta_path)? {
+            continue
+        }
+        let meta_text: str = uv.read_text_file(meta_path)?
+        let (name, version, requires_dist): (str, str, Vec<str>) = parse_metadata_fields(meta_text)?
+        let installer_path: str = std.path.join(dist_dir, "INSTALLER")
+        let is_uv: bool = if uv.file_exists(installer_path)? {
+            let inst: str = uv.read_text_file(installer_path)?
+            inst.trim() == "uv"
+        } else {
+            false
+        }
+        let requested_path: str = std.path.join(dist_dir, "REQUESTED")
+        let has_requested: bool = uv.file_exists(requested_path)?
+        out.push(InstalledDist {
+            name,
+            version,
+            direct: is_uv && has_requested,
+            requires_dist,
+        })
+    }
+    out.sort_by { (a: InstalledDist, b: InstalledDist) -> Ordering => std.text.cmp(a.name, b.name) }
+    out
+}
+
+priv fn install_wheel_into(
+    venv_root: str,
+    python_path: str,
+    bin_dir: str,
+    site_packages: str,
+    wheel_path: str,
+    direct: bool,
+) needs { std.sys.Fs } fails { uv.Error } {
+    let raw_wheel: Vec<u8> = uv.read_bytes_file(wheel_path)?
+    let archive: zip.Archive = try {
+        zip.Archive.from_bytes(raw_wheel.view_of())?
+    } catch {
+        e => fail uv.Error { message: "invalid wheel $wheel_path: $e" },
+    }
+    let entries: [zip.Entry] = zip.Archive.entries(archive)
+    let clean_paths: Vec<str> = Vec.with_capacity<str>(entries.len())
+    let is_dirs: Vec<bool> = Vec.with_capacity<bool>(entries.len())
+    let dist_info_name: Option<str> = .None
+    // Validate every path and locate the single *.dist-info directory before writing anything.
+    for i in 0u64..entries.len() {
+        let raw_path: str = entries[i].path.clone()
+        let dir_entry: bool = raw_path.ends_with("/")
+        let clean: str = validate_entry_path(raw_path)?
+        if !clean.is_empty() {
+            match first_segment_of(clean) {
+                .Some(seg) => {
+                    if seg.ends_with(".dist-info") {
+                        match dist_info_name {
+                            .None => {
+                                dist_info_name = .Some(seg.to_owned())
+                            },
+                            .Some(existing) => {
+                                if existing != seg {
+                                    fail uv.Error { message: "wheel $wheel_path has multiple .dist-info directories: $existing and $seg" }
+                                }
+                            },
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        clean_paths.push(clean)
+        is_dirs.push(dir_entry)
+    }
+    let dist_info: str = match dist_info_name {
+        .Some(name) => name,
+        .None => fail uv.Error { message: "wheel $wheel_path has no .dist-info directory" },
+    }
+
+    uv.make_dir_all(site_packages)?
+    let norm_site: str = std.path.normalize(site_packages)
+    let norm_bin: str = std.path.normalize(bin_dir)
+    let norm_root: str = std.path.normalize(venv_root)
+    let headers_dir: str = std.path.join(venv_root, "include")
+    let norm_headers: str = std.path.normalize(headers_dir)
+    let opts: zip.Options = zip.Options.default()
+
+    let recorded: Vec<str> = Vec.new<str>()
+    let seen: Set<str> = Set.new<str>()
+
+    for i in 0u64..entries.len() {
+        if is_dirs[i] {
+            continue
+        }
+        let clean: str = clean_paths[i].clone()
+        if clean.is_empty() {
+            continue
+        }
+        if is_dist_info_control_file(clean, dist_info) {
+            continue
+        }
+        let mapped: Option<(str, str, bool)> = map_wheel_entry(
+            clean,
+            venv_root,
+            bin_dir,
+            site_packages,
+            headers_dir,
+            norm_root,
+            norm_bin,
+            norm_site,
+            norm_headers,
+        )
+        let .Some((dest, base_norm, is_script)) = mapped else {
+            continue
+        }
+        ensure_under_dir(dest, base_norm)?
+        let data: Vec<u8> = try {
+            zip.Archive.bytes_at(archive, i, opts)?
+        } catch {
+            e => fail uv.Error { message: "cannot extract $clean from $wheel_path: $e" },
+        }
+        if is_script {
+            let rewritten: Vec<u8> = rewrite_shebang(data.view_of(), python_path)
+            write_executable_file(dest, rewritten.view_of())?
+        } else {
+            write_regular_file(dest, data)?
+        }
+        let rel: str = record_rel_path(norm_site, dest)
+        if seen.insert(rel.clone()) {
+            recorded.push(rel)
+        }
+    }
+
+    let dist_info_dir: str = std.path.join(site_packages, dist_info)
+    uv.make_dir_all(dist_info_dir)?
+
+    let installer_path: str = std.path.join(dist_info_dir, "INSTALLER")
+    uv.write_text_file(installer_path, "uv\n")?
+    let installer_rel: str = record_rel_path(norm_site, installer_path)
+    if seen.insert(installer_rel.clone()) {
+        recorded.push(installer_rel)
+    }
+
+    let requested_path: str = std.path.join(dist_info_dir, "REQUESTED")
+    if direct {
+        uv.write_text_file(requested_path, "")?
+        let requested_rel: str = record_rel_path(norm_site, requested_path)
+        if seen.insert(requested_rel.clone()) {
+            recorded.push(requested_rel)
+        }
+    } else if uv.file_exists(requested_path)? {
+        remove_file_quiet(requested_path)?
+    }
+
+    let record_path: str = std.path.join(dist_info_dir, "RECORD")
+    let record_rel: str = record_rel_path(norm_site, record_path)
+    if seen.insert(record_rel.clone()) {
+        recorded.push(record_rel)
+    }
+    let record_text: str = build_record_text(recorded)
+    uv.write_text_file(record_path, record_text)?
+}
+
+priv fn uninstall_dist_in(venv_root: str, site_packages: str, name: str) needs { std.sys.Fs } fails { uv.Error } {
+    if !uv.is_dir(site_packages)? {
+        return ()
+    }
+    let target: str = normalize_name_local(name)
+    if target.is_empty() {
+        return ()
+    }
+    let norm_root: str = std.path.normalize(venv_root)
+    let names: Vec<str> = uv.list_dir_names(site_packages)?
+    let matched_dirs: Vec<str> = Vec.new<str>()
+    for entry in names {
+        if !entry.ends_with(".dist-info") {
+            continue
+        }
+        let dist_dir: str = std.path.join(site_packages, entry)
+        if !uv.is_dir(dist_dir)? {
+            continue
+        }
+        if dist_matches_name(dist_dir, entry, target)? {
+            matched_dirs.push(dist_dir)
+        }
+    }
+    for dist_dir in matched_dirs {
+        let record_path: str = std.path.join(dist_dir, "RECORD")
+        if uv.file_exists(record_path)? {
+            let record_text: str = uv.read_text_file(record_path)?
+            let lines: Vec<str> = record_text.lines()
+            for line in lines {
+                let raw_rel: str = parse_record_first_field(line)
+                if raw_rel.is_empty() || has_nul_or_backslash(raw_rel) {
+                    continue
+                }
+                let candidate: str = if std.path.is_abs(raw_rel) {
+                    raw_rel
+                } else {
+                    std.path.join(site_packages, raw_rel)
+                }
+                let norm_target: str = std.path.normalize(candidate)
+                if !std.path.is_under_in(std.path.PathFlavor.Posix, norm_target, norm_root) {
+                    continue
+                }
+                if uv.is_dir(norm_target)? {
+                    continue
+                }
+                remove_file_quiet(norm_target)?
+            }
+        }
+        let norm_dist: str = std.path.normalize(dist_dir)
+        if std.path.is_under_in(std.path.PathFlavor.Posix, norm_dist, norm_root) {
+            uv.remove_tree(norm_dist)?
+        }
+    }
+}
+
+priv fn dist_matches_name(dist_dir: str, entry_name: str, target_norm: str) -> bool needs { std.sys.Fs } fails { uv.Error } {
+    let meta_path: str = std.path.join(dist_dir, "METADATA")
+    if uv.file_exists(meta_path)? {
+        let text: str = uv.read_text_file(meta_path)?
+        let parsed = try parse_metadata_fields(text)
+        match parsed {
+            .Ok((meta_name, _, _)) => return meta_name == target_norm,
+            .Err(_) => {},
+        }
+    }
+    // Fallback to `<name>-<version>.dist-info` prefix matching when METADATA is missing or unreadable.
+    let stem: view str = entry_name[0u64..(entry_name.len() - 10u64)]
+    let found = try std.text.find(stem, "-")
+    match found {
+        .Ok(idx) => normalize_name_local(stem[0u64..idx]) == target_norm,
+        .Err(_) => false,
+    }
+}
+
+priv fn map_wheel_entry(
+    clean_path: str,
+    venv_root: str,
+    bin_dir: str,
+    site_packages: str,
+    headers_dir: str,
+    norm_root: str,
+    norm_bin: str,
+    norm_site: str,
+    norm_headers: str,
+) -> Option<(str, str, bool)> {
+    let (head, rest): (view str, view str) = split_first_slash(clean_path)
+    if head.ends_with(".data") {
+        if rest.is_empty() {
+            return .None
+        }
+        let (subdir, tail): (view str, view str) = split_first_slash(rest)
+        if tail.is_empty() {
+            return .None
+        }
+        let tail_owned: str = tail.to_owned()
+        match subdir {
+            "purelib" => .Some((std.path.join(site_packages, tail_owned), norm_site.clone(), false)),
+            "platlib" => .Some((std.path.join(site_packages, tail_owned), norm_site.clone(), false)),
+            "scripts" => .Some((std.path.join(bin_dir, tail_owned), norm_bin.clone(), true)),
+            "headers" => .Some((std.path.join(headers_dir, tail_owned), norm_headers.clone(), false)),
+            "data" => .Some((std.path.join(venv_root, tail_owned), norm_root.clone(), false)),
+            _ => .None,
+        }
+    } else {
+        .Some((std.path.join(site_packages, clean_path), norm_site.clone(), false))
+    }
+}
+
+priv fn ensure_under_dir(dest: str, norm_base: str) fails { uv.Error } {
+    let norm_dest: str = std.path.normalize(dest)
+    if !std.path.is_under_in(std.path.PathFlavor.Posix, norm_dest, norm_base) {
+        fail uv.Error { message: "refusing to write outside target directory: $dest" }
+    }
+}
+
+priv fn is_dist_info_control_file(clean_path: str, dist_info: str) -> bool {
+    let (head, rest): (view str, view str) = split_first_slash(clean_path)
+    if head != dist_info {
+        return false
+    }
+    rest == "INSTALLER" || rest == "REQUESTED" || rest == "RECORD"
+}
+
+priv fn first_segment_of(path: str) -> Option<view str> {
+    if path.is_empty() {
+        return .None
+    }
+    let (head, _): (view str, view str) = split_first_slash(path)
+    if head.is_empty() { .None } else { .Some(head) }
+}
+
+priv fn split_first_slash(s: view str) -> (view str, view str) {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] == 47u8 {
+            return (s[0u64..i], s[(i + 1u64)..s.len()])
+        }
+    }
+    (s, "")
+}
+
+priv fn make_parent_dir(path: str) needs { std.sys.Fs } fails { uv.Error } {
+    let p_res = try std.path.parent(path)
+    match p_res {
+        .Ok(parent) => {
+            if !parent.is_empty() {
+                uv.make_dir_all(parent)?
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+priv fn write_regular_file(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { uv.Error } {
+    make_parent_dir(path)?
+    uv.write_bytes_file(path, data)?
+}
+
+priv fn write_executable_file(path: str, data: [u8]) needs { std.sys.Fs } fails { uv.Error } {
+    make_parent_dir(path)?
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot open $p: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot write $p: ${kind.message()}" },
+    }
+    try {
+        std.sys.set_file_mode(fd, 493u32)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            // Virtual filesystems (MemFs, SimFs) do not track POSIX mode bits and report ENOTSUP.
+            let is_notsup: bool = match kind {
+                std.sys.IoKind.Other { code } => code == std.os.ENOTSUP,
+                _ => false,
+            }
+            if !is_notsup {
+                fail uv.Error { message: "cannot chmod $p: ${kind.message()}" }
+            }
+        },
+    }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } fails { uv.Error } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            if !(kind is std.sys.IoKind.NotFound) {
+                fail uv.Error { message: "cannot remove $p: ${kind.message()}" }
+            }
+        },
+    }
+}
+
+priv fn record_rel_path(norm_site: str, dest: str) -> str {
+    std.path.relative(norm_site, std.path.normalize(dest))
+}
+
+priv fn build_record_text(paths: Vec<str>) -> str {
+    let out: str = std.text.with_capacity(paths.len() * 32u64)
+    for p in paths {
+        push_csv_field(mut out, p)
+        out.push(",,\n")
+    }
+    out
+}
+
+priv fn push_csv_field(mut out: str, field: str) {
+    if field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r") {
+        out.push("\"")
+        out.push(field.replace("\"", "\"\""))
+        out.push("\"")
+    } else {
+        out.push(field)
+    }
+}
+
+priv fn parse_record_first_field(line: str) -> str {
+    let trimmed: str = strip_trailing_cr(line)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let b: [u8] = trimmed
+    if b[0u64] == 34u8 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let raw: str = loop (i: u64 = 1u64) {
+            if i >= b.len() {
+                break out.to_str() ?? ""
+            }
+            if b[i] == 34u8 {
+                if i + 1u64 < b.len() && b[i + 1u64] == 34u8 {
+                    out.push_byte(34u8)
+                    continue(i + 2u64)
+                }
+                break out.to_str() ?? ""
+            }
+            out.push_byte(b[i])
+            continue(i + 1u64)
+        }
+        raw
+    } else {
+        for i in 0u64..b.len() {
+            if b[i] == 44u8 {
+                return trimmed[0u64..i].clone()
+            }
+        }
+        trimmed
+    }
+}
+
+priv fn strip_trailing_cr(s: str) -> str {
+    if s.ends_with("\r") {
+        s[0u64..(s.len() - 1u64)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn parse_metadata_fields(text: str) -> (str, str, Vec<str>) fails { uv.Error } {
+    let name: str = ""
+    let version: str = ""
+    let requires_dist: Vec<str> = Vec.new<str>()
+    let cur_key: str = ""
+    let cur_val: str = ""
+    let has_cur: bool = false
+    let at: u64 = 0u64
+    let src: [u8] = text
+    while at < src.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(src, mut at)
+        let line: view str = text[start..end]
+        if line.is_empty() {
+            break
+        }
+        let lb: [u8] = line
+        if lb[0u64] == 32u8 || lb[0u64] == 9u8 {
+            if has_cur {
+                let cont: view str = std.text.trim_view(line)
+                if !cont.is_empty() {
+                    if !cur_val.is_empty() {
+                        cur_val.push(" ")
+                    }
+                    cur_val.push(cont)
+                }
+            }
+            continue
+        }
+        if has_cur {
+            apply_metadata_header(cur_key, cur_val, mut name, mut version, mut requires_dist)
+            has_cur = false
+        }
+        match find_colon(lb) {
+            .Some(colon) => {
+                cur_key = ascii_lower(std.text.trim_view(line[0u64..colon]))
+                cur_val = std.text.trim(line[(colon + 1u64)..line.len()])
+                has_cur = true
+            },
+            .None => {},
+        }
+    }
+    if has_cur {
+        apply_metadata_header(cur_key, cur_val, mut name, mut version, mut requires_dist)
+    }
+    if name.is_empty() {
+        fail uv.Error { message: "METADATA is missing Name header" }
+    }
+    if version.is_empty() {
+        fail uv.Error { message: "METADATA is missing Version header" }
+    }
+    (normalize_name_local(name), version, requires_dist)
+}
+
+priv fn apply_metadata_header(
+    key: str,
+    val: str,
+    mut name: str,
+    mut version: str,
+    mut requires_dist: Vec<str>,
+) {
+    match key {
+        "name" => {
+            if name.is_empty() {
+                name = val.clone()
+            }
+        },
+        "version" => {
+            if version.is_empty() {
+                version = val.clone()
+            }
+        },
+        "requires-dist" => {
+            if !val.is_empty() {
+                requires_dist.push(val.clone())
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn find_colon(b: [u8]) -> Option<u64> {
+    for i in 0u64..b.len() {
+        if b[i] == 58u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn normalize_name_local(name: str) -> str {
+    let out: str = std.text.with_capacity(name.len())
+    let prev_dash: bool = false
+    for c: u32 in name.chars() {
+        if c == 45u32 || c == 95u32 || c == 46u32 {
+            if !prev_dash && !out.is_empty() {
+                out.push("-")
+                prev_dash = true
+            }
+        } else if c >= 65u32 && c <= 90u32 {
+            out.push_byte((c + 32u32).to_u8())
+            prev_dash = false
+        } else {
+            out.push_scalar(c)
+            prev_dash = false
+        }
+    }
+    if out.ends_with("-") {
+        out[0u64..(out.len() - 1u64)].clone()
+    } else {
+        out
+    }
+}
+
+priv fn ascii_lower(s: view str) -> str {
+    let owned: str = s.to_owned()
+    let out: str = std.text.with_capacity(owned.len())
+    for c: u32 in owned.chars() {
+        if c >= 65u32 && c <= 90u32 {
+            out.push_byte((c + 32u32).to_u8())
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+priv fn is_ascii_alpha(ch: u8) -> bool {
+    (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+}
+
+priv fn has_nul_or_backslash(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] == 0u8 || b[i] == 92u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+    out
+}
