@@ -29,7 +29,7 @@ jobs:
         with:
           path: |
             ~/.blood
-            ~/.cache/blood/pkgs
+            ~/.cache/blood
           key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ hashFiles('package.lock') }}
           restore-keys: |
             blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-
@@ -45,6 +45,12 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
           blood --version | head -n 1 | grep -q "blood ${BLOOD_VERSION}"
+
+      - name: Fetch Blood packages
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
 
       - name: Check package
         run: |
