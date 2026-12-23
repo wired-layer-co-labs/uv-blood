@@ -937,45 +937,86 @@ priv fn extract_dep_names(requires_dist: Vec<str>, env: uv.markers.Environment) 
     out
 }
 
-priv fn find_dist_info_files(site_packages: str, pkg_norm: str) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    let names = try { uv.list_dir_names(site_packages)? } catch { _ => [] }
+priv struct ShowDist {
+    meta: uv.metadata.DistMetadata,
+    dist_dir: str,
+}
+
+/// Scans `<site-packages>/*.dist-info/METADATA` through `uv.metadata.parse_metadata`
+/// so `pip show` sees full descriptive metadata as well as dependency fields.
+priv fn show_installed_dists(site_packages: str) -> Vec<ShowDist> needs { std.sys.Fs } fails { uv.Error } {
+    let out: Vec<ShowDist> = []
+    if !uv.is_dir(site_packages)? {
+        return out
+    }
+    let names: Vec<str> = uv.list_dir_names(site_packages)?
     for entry in names {
         if !entry.ends_with(".dist-info") {
             continue
         }
         let dist_dir = std.path.join(site_packages, entry)
-        let meta_path = std.path.join(dist_dir, "METADATA")
-        let matches = try {
-            let text = uv.read_text_file(meta_path)?
-            let m = uv.metadata.parse_metadata(text)?
-            m.name == pkg_norm
-        } catch {
-            _ => false,
-        }
-        if !matches {
+        if !uv.is_dir(dist_dir)? {
             continue
         }
-        let record_path = std.path.join(dist_dir, "RECORD")
-        let rec_text = try { uv.read_text_file(record_path)? } catch { _ => "" }
-        for line in rec_text.lines() {
-            let trimmed = std.text.trim(line)
-            if trimmed.is_empty() {
-                continue
-            }
-            let path_part = try {
-                let p = std.text.split_once(trimmed, ",")?
-                p.before
-            } catch {
-                NotFound => trimmed,
-            }
-            if !path_part.is_empty() {
-                out.push(path_part)
-            }
+        let meta_path = std.path.join(dist_dir, "METADATA")
+        if !uv.file_exists(meta_path)? {
+            continue
         }
-        break
+        let parsed_opt: Option<uv.metadata.DistMetadata> = try {
+            let meta_text = uv.read_text_file(meta_path)?
+            Option.Some(uv.metadata.parse_metadata(meta_text)?)
+        } catch {
+            _ => .None,
+        }
+        if parsed_opt is .Some(meta) {
+            out.push(ShowDist { meta, dist_dir })
+        }
+    }
+    out.sort_by { (a: ShowDist, b: ShowDist) -> Ordering => std.text.cmp(a.meta.name, b.meta.name) }
+    out
+}
+
+priv fn read_record_files(dist_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let record_path = std.path.join(dist_dir, "RECORD")
+    let rec_text = try { uv.read_text_file(record_path)? } catch { _ => "" }
+    for line in rec_text.lines() {
+        let trimmed = std.text.trim(line)
+        if trimmed.is_empty() {
+            continue
+        }
+        let path_part = try {
+            let p = std.text.split_once(trimmed, ",")?
+            p.before
+        } catch {
+            NotFound => trimmed,
+        }
+        if !path_part.is_empty() {
+            out.push(path_part)
+        }
     }
     out
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn valid_package_name(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    if !is_ascii_alnum(raw.byte(0u64)) || !is_ascii_alnum(raw.byte(n - 1u64)) {
+        return false
+    }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if !is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+            return false
+        }
+    }
+    true
 }
 
 priv fn cmd_show(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
@@ -983,46 +1024,57 @@ priv fn cmd_show(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
         ctx.warn("Please provide a package name or names.")
         return 1
     }
+    for raw in ctx.args.positionals {
+        if !valid_package_name(raw) {
+            return uv.cmd.fail_usage(
+                "invalid value '$raw' for '[PACKAGE]...': Not a valid package or extra name: \"$raw\". Names must start and end with a letter or digit and may only contain -, _, ., and alphanumeric characters.\n\nFor more information, try '--help'.",
+            )
+        }
+    }
 
     let venv = resolve_pip_venv(ctx)?
     report_env(ctx, venv)
 
-    let dists = uv.install.installed_dists(venv)?
+    let dists = show_installed_dists(venv.site_packages)?
     let env = uv.markers.linux_x86_64(venv.python_version)
-    let by_name: Map<str, uv.install.InstalledDist> = Map.new<str, uv.install.InstalledDist>()
+    let by_name: Map<str, ShowDist> = Map.new<str, ShowDist>()
     let req_map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
     let req_by_map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
 
     for d in dists {
-        let deps = extract_dep_names(d.requires_dist, env)
+        let deps = extract_dep_names(d.meta.requires_dist, env)
         for dep in deps {
             let cur = req_by_map.lookup(dep) ?? []
-            if !cur.contains(d.name) {
-                cur.push(d.name.clone())
+            if !cur.contains(d.meta.name) {
+                cur.push(d.meta.name.clone())
             }
             req_by_map.insert(dep.clone(), move cur)
         }
-        req_map.insert(d.name.clone(), move deps)
-        by_name.insert(d.name.clone(), d.clone())
+        req_map.insert(d.meta.name.clone(), move deps)
+        by_name.insert(d.meta.name.clone(), d.clone())
     }
 
     let show_files = ctx.args.has_option("--files")
+    let seen: Set<str> = Set.new<str>()
     let missing: Vec<str> = []
     let shown: u64 = 0u64
 
     for raw in ctx.args.positionals {
         let norm = uv.pep508.normalize_name(raw)
-        match by_name.lookup(norm) {
+        if !seen.insert(norm.clone()) {
+            continue
+        }
+        match by_name.lookup(norm.clone()) {
             .Some(d) => {
                 let out = ""
                 if shown > 0u64 {
                     out.push("---\n")
                 }
-                let deps = req_map.lookup(d.name) ?? []
-                let rby = req_by_map.lookup(d.name) ?? []
+                let deps = req_map.lookup(d.meta.name) ?? []
+                let rby = req_by_map.lookup(d.meta.name) ?? []
                 rby.sort()
-                out.push("Name: ${d.name}\n")
-                out.push("Version: ${d.version}\n")
+                out.push("Name: ${d.meta.name}\n")
+                out.push("Version: ${d.meta.version}\n")
                 out.push("Location: ${venv.site_packages}\n")
                 if deps.is_empty() {
                     out.push("Requires:\n")
@@ -1036,7 +1088,7 @@ priv fn cmd_show(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
                 }
                 if show_files {
                     out.push("Files:\n")
-                    let files = find_dist_info_files(venv.site_packages, d.name)
+                    let files = read_record_files(d.dist_dir)
                     for f in files {
                         out.push("  $f\n")
                     }
@@ -1045,16 +1097,20 @@ priv fn cmd_show(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
                 shown += 1u64
             },
             .None => {
-                missing.push(raw.clone())
+                missing.push(norm)
             },
         }
     }
 
     if !missing.is_empty() {
+        missing.sort()
         ctx.warn("Package(s) not found for: ${std.text.join(missing, ", ")}")
-        return 1
     }
-    0
+    if shown == 0u64 {
+        1
+    } else {
+        0
+    }
 }
 
 priv fn latest_pip_version(
