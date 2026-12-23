@@ -1,0 +1,216 @@
+namespace uv.markers_tests
+
+priv fn env() -> uv.markers.Environment {
+    uv.markers.linux_x86_64("3.14.10")
+}
+
+priv fn holds(text: str, e: uv.markers.Environment, extra: str) -> bool fails { uv.Error } {
+    let m = uv.markers.Marker.parse(text)?
+    uv.markers.Marker.evaluate(m, e, extra)
+}
+
+priv fn render(text: str) -> str fails { uv.Error } {
+    let m = uv.markers.Marker.parse(text)?
+    uv.markers.Marker.to_str(m)
+}
+
+priv fn parse_fails(text: str) -> bool {
+    let attempt: Result<uv.markers.Marker, uv.Error> = try {
+        uv.markers.Marker.parse(text)?
+    }
+    match attempt {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "literal environment fields" {
+    let e = env()
+    assert e.python_version == "3.14"
+    assert e.python_full_version == "3.14.10"
+    assert e.os_name == "posix"
+    assert e.sys_platform == "linux"
+    assert e.platform_system == "Linux"
+    assert e.platform_machine == "x86_64"
+    assert e.platform_release.len() > 0u64
+    assert e.platform_version.len() > 0u64
+    assert e.implementation_name == "cpython"
+    assert e.implementation_version == "3.14.10"
+    assert e.platform_python_implementation == "CPython"
+}
+
+test "for_host derives python version" {
+    provide { std.sys.Env.Test } {
+        let e = uv.markers.Environment.for_host("3.12.1")
+        assert e.python_version == "3.12"
+        assert e.python_full_version == "3.12.1"
+        assert e.os_name.len() > 0u64
+        assert e.sys_platform.len() > 0u64
+        assert e.platform_machine.len() > 0u64
+    }
+}
+
+test "comparison operators on string variables" {
+    let e = env()
+    assert holds(r#"sys_platform == "linux""#, e, "")?
+    assert !holds(r#"sys_platform == "win32""#, e, "")?
+    assert holds(r#"sys_platform == 'linux'"#, e, "")?
+    assert holds(r#"sys_platform != "win32""#, e, "")?
+    assert !holds(r#"sys_platform != "linux""#, e, "")?
+    assert holds(r#"os_name < "win""#, e, "")?
+    assert holds(r#"os_name <= "posix""#, e, "")?
+    assert holds(r#"sys_platform > "darwin""#, e, "")?
+    assert holds(r#"sys_platform >= "linux""#, e, "")?
+    assert !holds(r#"sys_platform < "darwin""#, e, "")?
+    assert holds(r#"platform_system == "Linux""#, e, "")?
+    assert !holds(r#"platform_system == "linux""#, e, "")?
+    assert holds(r#"platform_machine == "x86_64""#, e, "")?
+    assert holds(r#"platform_release == "6.0.0""#, e, "")?
+    assert holds("platform_version == \"#1 SMP\"", e, "")?
+    assert holds(r#"implementation_name == "cpython""#, e, "")?
+    assert holds(r#"platform_python_implementation == "CPython""#, e, "")?
+}
+
+test "version comparisons for python_version" {
+    let e = env()
+    assert holds(r#"python_version == "3.14""#, e, "")?
+    assert holds(r#"python_version == "3.14.0""#, e, "")?
+    assert !holds(r#"python_version == "3.13""#, e, "")?
+    assert holds(r#"python_version != "3.13""#, e, "")?
+    assert holds(r#"python_version < "3.15""#, e, "")?
+    assert !holds(r#"python_version < "3.12""#, e, "")?
+    assert holds(r#"python_version >= "3.8""#, e, "")?
+    assert holds(r#"python_version >= "3.14""#, e, "")?
+    assert !holds(r#"python_version > "3.14""#, e, "")?
+    assert holds(r#"python_version <= "3.14""#, e, "")?
+    let old = uv.markers.linux_x86_64("3.11.2")
+    assert holds(r#"python_version < "3.12""#, old, "")?
+    assert holds(r#"python_version == "3.11""#, old, "")?
+    assert holds(r#"python_version ~= "3.10""#, e, "")?
+    assert holds(r#"python_version ~= "3.14""#, e, "")?
+    assert !holds(r#"python_version ~= "3.15""#, e, "")?
+    assert holds(r#"python_version === "3.14""#, e, "")?
+    assert !holds(r#"python_version === "3.14.0""#, e, "")?
+}
+
+test "version comparisons for full and implementation versions" {
+    let e = env()
+    assert holds(r#"python_full_version == "3.14.10""#, e, "")?
+    assert holds(r#"python_full_version >= "3.14.10""#, e, "")?
+    assert !holds(r#"python_full_version > "3.14.10""#, e, "")?
+    assert holds(r#"python_full_version <= "3.14.10""#, e, "")?
+    assert holds(r#"python_full_version < "3.14.11""#, e, "")?
+    assert holds(r#"implementation_version < "3.15""#, e, "")?
+    assert holds(r#"implementation_version == "3.14.10""#, e, "")?
+    assert holds(r#"python_full_version == "3.14.*""#, e, "")?
+    assert !holds(r#"python_full_version == "3.13.*""#, e, "")?
+    assert holds(r#"python_full_version != "3.13.*""#, e, "")?
+    assert holds(r#"python_version == "3.14.*""#, e, "")?
+    assert holds(r#"python_version != "3.13.*""#, e, "")?
+}
+
+test "version comparison with literal on the left" {
+    let e = env()
+    assert holds(r#""3.10" <= python_version"#, e, "")?
+    assert holds(r#""3.14" <= python_version"#, e, "")?
+    assert !holds(r#""3.15" <= python_version"#, e, "")?
+    assert holds(r#""3.15" > python_version"#, e, "")?
+    assert holds(r#""3.14" == python_version"#, e, "")?
+    assert !holds(r#""3.14" < python_version"#, e, "")?
+}
+
+test "in and not in are substring comparisons" {
+    let e = env()
+    assert holds(r#"python_version in "3.13 3.14 3.15""#, e, "")?
+    assert holds(r#"python_version not in "3.10 3.11""#, e, "")?
+    assert !holds(r#"python_version in "3.1""#, e, "")?
+    assert holds(r#""3.1" in python_version"#, e, "")?
+    assert holds(r#"sys_platform in "linux""#, e, "")?
+    assert holds(r#"sys_platform in "win32 linux""#, e, "")?
+    assert !holds(r#"sys_platform in "win32 darwin""#, e, "")?
+    assert holds(r#""lin" in sys_platform"#, e, "")?
+    assert holds(r#""win" not in sys_platform"#, e, "")?
+    assert holds(r#"sys_platform not in "darwin win32""#, e, "")?
+    assert !holds(r#"sys_platform not in "linux""#, e, "")?
+    assert holds(r#""linux" == sys_platform"#, e, "")?
+}
+
+test "and or precedence and parentheses" {
+    let e = env()
+    assert holds(r#"sys_platform == "linux" or os_name == "nt" and python_version < "3.0""#, e, "")?
+    assert !holds(r#"(sys_platform == "linux" or os_name == "nt") and python_version < "3.0""#, e, "")?
+    assert holds(r#"sys_platform == "win32" and os_name == "posix" or python_version >= "3.0""#, e, "")?
+    assert !holds(r#"sys_platform == "win32" or os_name == "posix" and python_version < "3.0""#, e, "")?
+    assert holds(r#"((sys_platform == "linux"))"#, e, "")?
+    assert holds(r#"sys_platform == "linux" and (os_name == "posix" or os_name == "nt")"#, e, "")?
+}
+
+test "extra marker semantics and normalization" {
+    let e = env()
+    assert !holds(r#"extra == "dev""#, e, "")?
+    assert holds(r#"extra == "dev""#, e, "dev")?
+    assert !holds(r#"extra == "dev""#, e, "prod")?
+    assert holds(r#"extra != "dev""#, e, "")?
+    assert !holds(r#"extra != "dev""#, e, "dev")?
+    assert holds(r#"extra != "dev""#, e, "prod")?
+    assert holds(r#"extra == "Dev_Test""#, e, "dev-test")?
+    assert holds(r#"extra == "Dev_Test""#, e, "dev_test")?
+    assert holds(r#"extra == "Dev_Test""#, e, "DEV..TEST")?
+    assert !holds(r#"extra == "Dev_Test""#, e, "dev")?
+    assert holds(r#"extra == "test""#, e, "Test")?
+    assert holds(r#""Dev" == extra"#, e, "dev")?
+    assert holds(r#"extra in "dev test""#, e, "dev")?
+    assert !holds(r#"extra in "dev test""#, e, "prod")?
+}
+
+test "to_str canonical rendering" {
+    assert render(r#"python_version >= "3.10" and sys_platform == "linux""#)? == r#"python_version >= "3.10" and sys_platform == "linux""#
+    assert render(r#"  python_version  >=  "3.10"   and   sys_platform=='linux'  "#)? == r#"python_version >= "3.10" and sys_platform == "linux""#
+    assert render(r#"(sys_platform == "linux" or os_name == "nt") and python_version >= "3.10""#)? == r#"(sys_platform == "linux" or os_name == "nt") and python_version >= "3.10""#
+    assert render(r#"((sys_platform == "linux"))"#)? == r#"sys_platform == "linux""#
+    assert render(r#"sys_platform == "linux" and (os_name == "posix" or sys_platform == "win32")"#)? == r#"sys_platform == "linux" and (os_name == "posix" or sys_platform == "win32")"#
+    assert render(r#"sys_platform == "linux" or os_name == "posix" and sys_platform == "win32""#)? == r#"sys_platform == "linux" or os_name == "posix" and sys_platform == "win32""#
+    assert render(r#"python_version not in "3.13 3.14""#)? == r#"python_version not in "3.13 3.14""#
+    assert render(r#"python_version ~= "3.10""#)? == r#"python_version ~= "3.10""#
+    assert render(r#"python_version === "3.14""#)? == r#"python_version === "3.14""#
+    assert render(r#"sys_platform == "a\"b""#)? == r#"sys_platform == "a\"b""#
+    assert render(r#"sys_platform == 'a"b'"#)? == r#"sys_platform == "a\"b""#
+    assert render(r#"os_name == "posix""#)? == r#"os_name == "posix""#
+}
+
+test "to_str round trips" {
+    let inputs: Vec<str> = [
+        r#"python_version >= "3.10""#,
+        r#"python_version >= "3.10" and sys_platform == "linux""#,
+        r#"(sys_platform == "linux" or os_name == "nt") and python_version >= "3.10""#,
+        r#"python_version not in "3.13 3.14""#,
+    ]
+    for input in inputs {
+        let first = render(input)?
+        let second = render(first)?
+        assert first == second
+    }
+}
+
+test "parse rejects malformed markers" {
+    assert parse_fails("")
+    assert parse_fails("   ")
+    assert parse_fails("python_version")
+    assert parse_fails("python_version ==")
+    assert parse_fails(r#"== "3.8""#)
+    assert parse_fails(r#"python_version == "3.8" and"#)
+    assert parse_fails(r#"(python_version == "3.8""#)
+    assert parse_fails(r#"python_version == "3.8")"#)
+    assert parse_fails(r#"foo == "bar""#)
+    assert parse_fails(r#"python_version = "3.8""#)
+    assert parse_fails(r#"python_version <> "3.8""#)
+    assert parse_fails(r#"not python_version == "3.8""#)
+    assert parse_fails(r#"python_version not "3.8""#)
+    assert parse_fails(r#"python_version == "3.8" ;"#)
+    assert parse_fails(r#"python_version == "3.8" or or os_name == "posix""#)
+    assert parse_fails(r#"python_version == "3.8" sys_platform == "linux""#)
+    assert parse_fails(r#"python_version == "unterminated"#)
+    assert parse_fails(r#"python_version == 'unterminated"#)
+    assert parse_fails(r#"python_version ~ "3.8""#)
+    assert parse_fails(r#"python_version ! "3.8""#)
+}

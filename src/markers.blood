@@ -1,0 +1,621 @@
+/// PEP 508 environment markers: parsing, evaluation and canonical rendering.
+namespace uv.markers
+
+pub struct Environment {
+    pub python_version: str,
+    pub python_full_version: str,
+    pub os_name: str,
+    pub sys_platform: str,
+    pub platform_system: str,
+    pub platform_machine: str,
+    pub platform_release: str,
+    pub platform_version: str,
+    pub implementation_name: str,
+    pub implementation_version: str,
+    pub platform_python_implementation: str,
+}
+
+pub fn linux_x86_64(python_full_version: str) -> Environment {
+    let pv = short_python_version(python_full_version)
+    Environment {
+        python_version: pv,
+        python_full_version: python_full_version.clone(),
+        os_name: "posix",
+        sys_platform: "linux",
+        platform_system: "Linux",
+        platform_machine: "x86_64",
+        platform_release: "6.0.0",
+        platform_version: "#1 SMP",
+        implementation_name: "cpython",
+        implementation_version: python_full_version.clone(),
+        platform_python_implementation: "CPython",
+    }
+}
+
+pub fn Environment.for_host(python_full_version: str) -> Environment needs { std.sys.Env } {
+    let ostype = std.sys.Env.var("OSTYPE") ?? ""
+    if ostype.starts_with("darwin") {
+        let machine = std.sys.Env.var("HOSTTYPE") ?? "arm64"
+        let pv = short_python_version(python_full_version)
+        Environment {
+            python_version: pv,
+            python_full_version: python_full_version.clone(),
+            os_name: "posix",
+            sys_platform: "darwin",
+            platform_system: "Darwin",
+            platform_machine: machine,
+            platform_release: "23.0.0",
+            platform_version: "Darwin Kernel Version 23.0.0",
+            implementation_name: "cpython",
+            implementation_version: python_full_version.clone(),
+            platform_python_implementation: "CPython",
+        }
+    } else if ostype.starts_with("msys") || ostype.starts_with("win") || ostype.starts_with("cygwin") {
+        let pv = short_python_version(python_full_version)
+        Environment {
+            python_version: pv,
+            python_full_version: python_full_version.clone(),
+            os_name: "nt",
+            sys_platform: "win32",
+            platform_system: "Windows",
+            platform_machine: "AMD64",
+            platform_release: "10",
+            platform_version: "10.0.19045",
+            implementation_name: "cpython",
+            implementation_version: python_full_version.clone(),
+            platform_python_implementation: "CPython",
+        }
+    } else {
+        linux_x86_64(python_full_version)
+    }
+}
+
+priv fn short_python_version(full: str) -> str {
+    let parts = full.split(".")
+    if parts.len() >= 2u64 {
+        "${parts[0]}.${parts[1]}"
+    } else if parts.len() == 1u64 {
+        full.clone()
+    } else {
+        full.clone()
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum Op {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Compatible,
+    ArbitraryEq,
+    In,
+    NotIn,
+}
+
+pub enum Operand {
+    Var { name: str },
+    Str { value: str },
+}
+
+priv enum Expr {
+    Compare { op: Op, left: Operand, right: Operand },
+    And { left: Expr, right: Expr },
+    Or { left: Expr, right: Expr },
+}
+
+pub struct Marker {
+    priv expr: Expr,
+}
+
+priv enum Token {
+    LParen,
+    RParen,
+    And,
+    Or,
+    In,
+    NotIn,
+    Compare { op: Op },
+    Var { name: str },
+    Str { value: str },
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 95u8
+}
+
+priv fn is_known_var(name: str) -> bool {
+    name == "python_version"
+        || name == "python_full_version"
+        || name == "implementation_version"
+        || name == "os_name"
+        || name == "sys_platform"
+        || name == "platform_system"
+        || name == "platform_machine"
+        || name == "platform_release"
+        || name == "platform_version"
+        || name == "implementation_name"
+        || name == "platform_python_implementation"
+        || name == "extra"
+}
+
+priv fn marker_error(message: str) -> uv.Error {
+    uv.Error { message: message.clone() }
+}
+
+priv fn lex(text: str) -> Vec<Token> fails { uv.Error } {
+    let tokens: Vec<Token> = []
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if is_space(b) {
+            i += 1u64
+        } else if b == 40u8 {
+            tokens.push(Token.LParen)
+            i += 1u64
+        } else if b == 41u8 {
+            tokens.push(Token.RParen)
+            i += 1u64
+        } else if b == 34u8 || b == 39u8 {
+            let quote = b
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = text.byte(i)
+                if c == quote {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                if c == 92u8 {
+                    i += 1u64
+                    if i >= n {
+                        fail marker_error("unterminated escape in marker string")
+                    }
+                    let e = text.byte(i)
+                    if e == 110u8 {
+                        buf.push_byte(10u8)
+                    } else if e == 116u8 {
+                        buf.push_byte(9u8)
+                    } else if e == 114u8 {
+                        buf.push_byte(13u8)
+                    } else {
+                        buf.push_byte(e)
+                    }
+                    i += 1u64
+                } else {
+                    buf.push_byte(c)
+                    i += 1u64
+                }
+            }
+            if !closed {
+                fail marker_error("unterminated string in marker")
+            }
+            let value = buf.into_str_lossy()
+            tokens.push(Token.Str { value })
+        } else if is_alpha(b) || b == 95u8 {
+            let start = i
+            while i < n && is_ident(text.byte(i)) {
+                i += 1u64
+            }
+            let word: view str = text[start..i]
+            if word == "and" {
+                tokens.push(Token.And)
+            } else if word == "or" {
+                tokens.push(Token.Or)
+            } else if word == "in" {
+                tokens.push(Token.In)
+            } else if word == "not" {
+                while i < n && is_space(text.byte(i)) {
+                    i += 1u64
+                }
+                if i >= n || !is_alpha(text.byte(i)) {
+                    fail marker_error("expected 'in' after 'not' in marker")
+                }
+                let start2 = i
+                while i < n && is_ident(text.byte(i)) {
+                    i += 1u64
+                }
+                let word2: view str = text[start2..i]
+                if word2 != "in" {
+                    fail marker_error("expected 'in' after 'not' in marker")
+                }
+                tokens.push(Token.NotIn)
+            } else if is_known_var(word) {
+                tokens.push(Token.Var { name: word.to_owned() })
+            } else {
+                fail marker_error("unknown marker variable '$word'")
+            }
+        } else if b == 61u8 {
+            if i + 2u64 < n && text.byte(i + 1u64) == 61u8 && text.byte(i + 2u64) == 61u8 {
+                tokens.push(Token.Compare { op: Op.ArbitraryEq })
+                i += 3u64
+            } else if i + 1u64 < n && text.byte(i + 1u64) == 61u8 {
+                tokens.push(Token.Compare { op: Op.Eq })
+                i += 2u64
+            } else {
+                fail marker_error("unexpected '=' in marker")
+            }
+        } else if b == 33u8 {
+            if i + 1u64 < n && text.byte(i + 1u64) == 61u8 {
+                tokens.push(Token.Compare { op: Op.NotEq })
+                i += 2u64
+            } else {
+                fail marker_error("unexpected '!' in marker")
+            }
+        } else if b == 60u8 {
+            if i + 1u64 < n && text.byte(i + 1u64) == 61u8 {
+                tokens.push(Token.Compare { op: Op.LtEq })
+                i += 2u64
+            } else {
+                tokens.push(Token.Compare { op: Op.Lt })
+                i += 1u64
+            }
+        } else if b == 62u8 {
+            if i + 1u64 < n && text.byte(i + 1u64) == 61u8 {
+                tokens.push(Token.Compare { op: Op.GtEq })
+                i += 2u64
+            } else {
+                tokens.push(Token.Compare { op: Op.Gt })
+                i += 1u64
+            }
+        } else if b == 126u8 {
+            if i + 1u64 < n && text.byte(i + 1u64) == 61u8 {
+                tokens.push(Token.Compare { op: Op.Compatible })
+                i += 2u64
+            } else {
+                fail marker_error("unexpected '~' in marker")
+            }
+        } else {
+            fail marker_error("unexpected character in marker at byte $i")
+        }
+    }
+    tokens
+}
+
+priv fn parse_operand(tokens: Vec<Token>, pos: u64) -> (Operand, u64) fails { uv.Error } {
+    if pos >= tokens.len() {
+        fail marker_error("expected marker operand")
+    }
+    match tokens[pos] {
+        Token.Var { name } => (Operand.Var { name: name.clone() }, pos + 1u64),
+        Token.Str { value } => (Operand.Str { value: value.clone() }, pos + 1u64),
+        _ => fail marker_error("expected marker variable or string"),
+    }
+}
+
+priv fn parse_comparison(tokens: Vec<Token>, pos: u64) -> (Expr, u64) fails { uv.Error } {
+    let (left, p1) = parse_operand(tokens, pos)?
+    if p1 >= tokens.len() {
+        fail marker_error("expected comparison operator in marker")
+    }
+    let op: Op = match tokens[p1] {
+        Token.Compare { op } => op,
+        Token.In => Op.In,
+        Token.NotIn => Op.NotIn,
+        _ => fail marker_error("expected comparison operator in marker"),
+    }
+    let (right, p2) = parse_operand(tokens, p1 + 1u64)?
+    (Expr.Compare { op, left, right }, p2)
+}
+
+priv fn parse_atom(tokens: Vec<Token>, pos: u64) -> (Expr, u64) fails { uv.Error } {
+    if pos >= tokens.len() {
+        fail marker_error("expected marker expression")
+    }
+    let is_open: bool = match tokens[pos] {
+        Token.LParen => true,
+        _ => false,
+    }
+    if is_open {
+        let (inner, p1) = parse_or(tokens, pos + 1u64)?
+        if p1 >= tokens.len() {
+            fail marker_error("missing ')' in marker")
+        }
+        let is_close: bool = match tokens[p1] {
+            Token.RParen => true,
+            _ => false,
+        }
+        if !is_close {
+            fail marker_error("missing ')' in marker")
+        }
+        (inner, p1 + 1u64)
+    } else {
+        parse_comparison(tokens, pos)?
+    }
+}
+
+priv fn parse_and(tokens: Vec<Token>, pos: u64) -> (Expr, u64) fails { uv.Error } {
+    let (first, p0) = parse_atom(tokens, pos)?
+    let acc = first
+    let p = p0
+    while p < tokens.len() {
+        let is_and: bool = match tokens[p] {
+            Token.And => true,
+            _ => false,
+        }
+        if !is_and {
+            break
+        }
+        let (right, p2) = parse_atom(tokens, p + 1u64)?
+        acc = Expr.And { left: acc, right }
+        p = p2
+    }
+    (acc, p)
+}
+
+priv fn parse_or(tokens: Vec<Token>, pos: u64) -> (Expr, u64) fails { uv.Error } {
+    let (first, p0) = parse_and(tokens, pos)?
+    let acc = first
+    let p = p0
+    while p < tokens.len() {
+        let is_or: bool = match tokens[p] {
+            Token.Or => true,
+            _ => false,
+        }
+        if !is_or {
+            break
+        }
+        let (right, p2) = parse_and(tokens, p + 1u64)?
+        acc = Expr.Or { left: acc, right }
+        p = p2
+    }
+    (acc, p)
+}
+
+pub fn Marker.parse(text: str) -> Marker fails { uv.Error } {
+    let tokens = lex(text)?
+    if tokens.len() == 0u64 {
+        fail marker_error("empty marker")
+    }
+    let (expr, p) = parse_or(tokens, 0u64)?
+    if p != tokens.len() {
+        fail marker_error("unexpected trailing token in marker")
+    }
+    Marker { expr }
+}
+
+priv fn normalize_extra(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0u64
+    let pending_sep = false
+    while i < n {
+        let b = s.byte(i)
+        if b == 45u8 || b == 95u8 || b == 46u8 {
+            if !pending_sep {
+                out.push_byte(45u8)
+                pending_sep = true
+            }
+        } else {
+            let lowered = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            out.push_byte(lowered)
+            pending_sep = false
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn var_value(name: str, env: Environment, extra: str) -> str {
+    if name == "python_version" {
+        env.python_version.clone()
+    } else if name == "python_full_version" {
+        env.python_full_version.clone()
+    } else if name == "implementation_version" {
+        env.implementation_version.clone()
+    } else if name == "os_name" {
+        env.os_name.clone()
+    } else if name == "sys_platform" {
+        env.sys_platform.clone()
+    } else if name == "platform_system" {
+        env.platform_system.clone()
+    } else if name == "platform_machine" {
+        env.platform_machine.clone()
+    } else if name == "platform_release" {
+        env.platform_release.clone()
+    } else if name == "platform_version" {
+        env.platform_version.clone()
+    } else if name == "implementation_name" {
+        env.implementation_name.clone()
+    } else if name == "platform_python_implementation" {
+        env.platform_python_implementation.clone()
+    } else {
+        normalize_extra(extra)
+    }
+}
+
+priv fn operand_value(o: Operand, env: Environment, extra: str) -> str {
+    match o {
+        Operand.Var { name } => var_value(name, env, extra),
+        Operand.Str { value } => value.clone(),
+    }
+}
+
+priv fn operand_is_extra(o: Operand) -> bool {
+    match o {
+        Operand.Var { name } => name == "extra",
+        _ => false,
+    }
+}
+
+priv fn is_version_var_name(name: str) -> bool {
+    name == "python_version" || name == "python_full_version" || name == "implementation_version"
+}
+
+priv fn operand_is_version_var(o: Operand) -> bool {
+    match o {
+        Operand.Var { name } => is_version_var_name(name),
+        _ => false,
+    }
+}
+
+priv fn op_text(op: Op) -> str {
+    match op {
+        Op.Eq => "==",
+        Op.NotEq => "!=",
+        Op.Lt => "<",
+        Op.LtEq => "<=",
+        Op.Gt => ">",
+        Op.GtEq => ">=",
+        Op.Compatible => "~=",
+        Op.ArbitraryEq => "===",
+        Op.In => "in",
+        Op.NotIn => "not in",
+    }
+}
+
+priv fn version_compare(op: Op, left_value: str, right_value: str) -> Option<bool> {
+    let attempt: Result<bool, uv.Error> = try {
+        let spec_text = "${op_text(op)}$right_value"
+        let specs = uv.pep440.Specifiers.parse(spec_text)?
+        let version = uv.pep440.Version.parse(left_value)?
+        uv.pep440.Specifiers.contains(specs, version)
+    }
+    match attempt {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn string_compare(op: Op, left: str, right: str) -> bool {
+    match op {
+        Op.Eq => left == right,
+        Op.NotEq => left != right,
+        Op.Lt => left < right,
+        Op.LtEq => left <= right,
+        Op.Gt => left > right,
+        Op.GtEq => left >= right,
+        Op.ArbitraryEq => left == right,
+        Op.Compatible => false,
+        Op.In => right.contains(left),
+        Op.NotIn => !right.contains(left),
+    }
+}
+
+priv fn eval_compare(op: Op, left: Operand, right: Operand, env: Environment, extra: str) -> bool {
+    let left_extra = operand_is_extra(left)
+    let right_extra = operand_is_extra(right)
+    let involves_extra = left_extra || right_extra
+    let raw_left = operand_value(left, env, extra)
+    let raw_right = operand_value(right, env, extra)
+    let left_value = if involves_extra { normalize_extra(raw_left) } else { raw_left }
+    let right_value = if involves_extra { normalize_extra(raw_right) } else { raw_right }
+    if op == Op.In {
+        return right_value.contains(left_value)
+    }
+    if op == Op.NotIn {
+        return !right_value.contains(left_value)
+    }
+    let versionish = operand_is_version_var(left) || operand_is_version_var(right)
+    if versionish {
+        let result = version_compare(op, left_value, right_value)
+        if result is .Some(value) {
+            return value
+        }
+    }
+    string_compare(op, left_value, right_value)
+}
+
+priv fn eval_expr(e: Expr, env: Environment, extra: str) -> bool {
+    match e {
+        Expr.Compare { op, left, right } => eval_compare(op, left, right, env, extra),
+        Expr.And { left, right } => {
+            if eval_expr(left, env, extra) {
+                eval_expr(right, env, extra)
+            } else {
+                false
+            }
+        },
+        Expr.Or { left, right } => {
+            if eval_expr(left, env, extra) {
+                true
+            } else {
+                eval_expr(right, env, extra)
+            }
+        },
+    }
+}
+
+pub fn Marker.evaluate(m: Marker, env: Environment, extra: str) -> bool {
+    eval_expr(m.expr, env, extra)
+}
+
+priv fn quote_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    out.into_str_lossy()
+}
+
+priv fn operand_to_str(o: Operand) -> str {
+    match o {
+        Operand.Var { name } => name.clone(),
+        Operand.Str { value } => quote_string(value),
+    }
+}
+
+priv fn expr_prec(e: Expr) -> u64 {
+    match e {
+        Expr.Compare { .. } => 3u64,
+        Expr.And { .. } => 2u64,
+        Expr.Or { .. } => 1u64,
+    }
+}
+
+priv fn expr_to_str(e: Expr, parent_prec: u64) -> str {
+    let body = match e {
+        Expr.Compare { op, left, right } => "${operand_to_str(left)} ${op_text(op)} ${operand_to_str(right)}",
+        Expr.And { left, right } => "${expr_to_str(left, 2u64)} and ${expr_to_str(right, 2u64)}",
+        Expr.Or { left, right } => "${expr_to_str(left, 1u64)} or ${expr_to_str(right, 1u64)}",
+    }
+    if expr_prec(e) < parent_prec {
+        "($body)"
+    } else {
+        body
+    }
+}
+
+pub fn Marker.to_str(m: Marker) -> str {
+    expr_to_str(m.expr, 0u64)
+}
