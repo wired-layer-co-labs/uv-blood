@@ -1,6 +1,135 @@
+/// uv-blood CLI entry point and top-level command dispatch.
 namespace uv
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("uv-blood")
-    0
+/// Preprocess argv so `uv run [flags] <CMD> [cmd-args...]` passes flags after `<CMD>`
+/// verbatim as positionals without colliding with `uv` global/command flags.
+priv fn preprocess_run_passthrough(argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = argv.len()
+    let found_run = false
+    let inserted_sep = false
+
+    while i < n {
+        let tok = argv[i].clone()
+        if tok == "--" {
+            while i < n {
+                out.push(argv[i].clone())
+                i += 1
+            }
+            break
+        }
+        if !found_run {
+            out.push(tok.clone())
+            i += 1
+            if tok == "run" {
+                found_run = true
+                continue
+            }
+            if tok.starts_with("-") && !tok.contains("=") && uv.cli.is_value_option("", .None, tok) && i < n {
+                out.push(argv[i].clone())
+                i += 1
+            }
+            continue
+        }
+        if !inserted_sep && tok.starts_with("-") && tok != "-" {
+            out.push(tok.clone())
+            i += 1
+            if !tok.contains("=") && uv.cli.is_value_option("run", .None, tok) && i < n {
+                out.push(argv[i].clone())
+                i += 1
+            }
+            continue
+        }
+        if !inserted_sep {
+            out.push("--")
+            inserted_sep = true
+        }
+        out.push(tok)
+        i += 1
+    }
+    out
+}
+
+priv fn dispatch_inner(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    if argv.is_empty() {
+        uv.cmd.eprintln_err(uv.cli.help_text(true, ""))
+        return 2
+    }
+
+    let prepared = preprocess_run_passthrough(argv)
+    let parsed = try {
+        uv.cli.parse(prepared)?
+    } catch {
+        uv.Error { message } => {
+            uv.cmd.eprintln_err("error: $message")
+            uv.cmd.eprintln_err("")
+            uv.cmd.eprintln_err("Usage: uv [OPTIONS] <COMMAND>")
+            uv.cmd.eprintln_err("")
+            uv.cmd.eprintln_err("For more information, try '--help'.")
+            return 2
+        },
+    }
+
+    // Top-level `-V` / `--version` (without a command).
+    if parsed.version && parsed.command == "version" && parsed.positionals.is_empty() && !parsed.has_option("--bump") && !parsed.has_option("--short") {
+        uv.cmd.println_out("uv ${uv.cmd.UV_VERSION} (${uv.cmd.UV_TARGET})")?
+        return 0
+    }
+
+    // `-h` / `--help` anywhere.
+    if parsed.help {
+        if parsed.command == "help" || parsed.command.is_empty() {
+            uv.cmd.write_stdout(uv.cli.help_text(true, ""))?
+        } else {
+            uv.cmd.write_stdout(uv.cli.help_text(false, parsed.command))?
+        }
+        return 0
+    }
+
+    // Reject unknown flags cleanly with exit code 2.
+    if !parsed.unknown.is_empty() {
+        let bad = parsed.unknown[0].clone()
+        uv.cmd.eprintln_err("error: unexpected argument '$bad' found")
+        uv.cmd.eprintln_err("")
+        uv.cmd.eprintln_err("Usage: uv [OPTIONS] <COMMAND>")
+        uv.cmd.eprintln_err("")
+        uv.cmd.eprintln_err("For more information, try '--help'.")
+        return 2
+    }
+
+    let ctx = uv.cmd.Context.from_parsed(move parsed)
+    match ctx.args.command {
+        "help" => uv.cmd_misc.run_help(ctx)?,
+        "self" => uv.cmd_misc.run_self(ctx)?,
+        "generate-shell-completion" => uv.cmd_misc.run_completion(ctx)?,
+        "venv" => uv.cmd_venv.run(ctx)?,
+        "init" | "add" | "remove" | "version" | "lock" | "sync" | "export" | "tree" | "run" => uv.cmd_project.run(ctx)?,
+        "pip" => uv.cmd_pip.run(ctx)?,
+        "python" => uv.cmd_python.run(ctx)?,
+        "tool" => uv.cmd_tool.run(ctx)?,
+        "cache" => uv.cmd_cache.run(ctx)?,
+        "auth" | "build" | "publish" | "format" | "check" | "audit" | "workspace" => {
+            uv.cmd.fail_usage("`uv ${ctx.args.command}` is not supported in uv-blood yet")
+        },
+        _ => uv.cmd.fail_usage("unrecognized subcommand '${ctx.args.command}'"),
+    }
+}
+
+/// Testable entry point taking argv (without program name).
+pub fn dispatch(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } {
+    try {
+        dispatch_inner(argv)?
+    } catch {
+        uv.Error { message } => {
+            uv.cmd.eprintln_err("error: $message")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        dispatch(std.os.args())
+    }
 }

@@ -182,7 +182,7 @@ priv fn global_flags() -> Vec<FlagSpec> {
         vflag("--default-index"),
         vflag("--allow-insecure-host"),
         flag("--offline"),
-        flag("--no-cache"),
+        sflag("--no-cache", "-n"),
         flag("--frozen"),
         flag("--no-config"),
         flag("--no-progress"),
@@ -218,6 +218,7 @@ priv fn base_value_flags() -> Vec<FlagSpec> {
         vflag("--allow-insecure-host"),
         vflag("--reinstall-package"),
         vflag("--refresh-package"),
+        vflag("--output-format"),
     ]
 }
 
@@ -495,6 +496,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
         flags_with(
             [
                 vflag("--name"),
+                vflag("--description"),
                 vflag("--author-from"),
                 vflag("--vcs"),
                 vflag("--build-backend"),
@@ -504,7 +506,10 @@ pub fn command_specs() -> Vec<CommandSpec> {
                 flag("--app"),
                 flag("--lib"),
                 flag("--package"),
+                flag("--no-package"),
+                flag("--script"),
                 flag("--no-readme"),
+                flag("--no-pin-python"),
                 flag("--no-workspace"),
                 flag("--workspace"),
             ],
@@ -566,8 +571,9 @@ pub fn command_specs() -> Vec<CommandSpec> {
                 vflag("--group"),
                 vflag("--package"),
                 vflag("--only-group"),
+                vflag("--script"),
             ],
-            [flag("--static")],
+            [flag("--static"), flag("--check-exists")],
         ),
         [],
     ))
@@ -594,8 +600,10 @@ pub fn command_specs() -> Vec<CommandSpec> {
         "tree",
         flags_with(
             [
-                vflag("--depth"),
+                svflag("--depth", "-d"),
+                vflag("--format"),
                 vflag("--package"),
+                vflag("--prune"),
                 vflag("--extra"),
                 vflag("--group"),
             ],
@@ -604,6 +612,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
                 flag("--outdated"),
                 flag("--no-dedupe"),
                 flag("--show-sizes"),
+                flag("--universal"),
             ],
         ),
         [],
@@ -670,10 +679,10 @@ pub fn command_specs() -> Vec<CommandSpec> {
                 ],
             )),
             sub("install", python_install_flags()),
-            sub("find", flags_with([], [flag("--resolve")])),
+            sub("find", flags_with([], [flag("--resolve"), flag("--resolve-links"), flag("--show-version")])),
             sub(
                 "pin",
-                flags_with([vflag("--python")], [flag("--unset"), flag("--global")]),
+                flags_with([vflag("--python")], [flag("--unset"), flag("--rm"), flag("--resolved"), flag("--global")]),
             ),
             sub("dir", flags_with([], [flag("--bin")])),
             sub("uninstall", flags_with([], [flag("--all")])),
@@ -771,7 +780,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
             sub("clean", flags_with([], [flag("--dry-run"), flag("--ci")])),
             sub("prune", flags_with([], [flag("--dry-run"), flag("--ci")])),
             sub("dir", flags_with([], [])),
-            sub("size", flags_with([], [])),
+            sub("size", flags_with([], [sflag("--human", "-H")])),
         ],
     ))
     specs.push(command(
@@ -779,7 +788,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
         flags_with([], []),
         [
             sub("update", flags_with([], [flag("--preview"), flag("--dry-run"), flag("--force")])),
-            sub("version", flags_with([], [])),
+            sub("version", flags_with([], [flag("--short")])),
         ],
     ))
     specs.push(command(
@@ -1083,6 +1092,8 @@ pub fn parse(argv: Vec<str>) -> ParsedArgs fails { uv.Error } {
             command = "version"
         } else if help {
             command = "help"
+        } else if !unknown.is_empty() {
+            fail uv.Error { message: "unexpected argument '${unknown[0]}' found" }
         } else {
             fail uv.Error { message: "no command provided" }
         }

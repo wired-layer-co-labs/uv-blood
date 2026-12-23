@@ -1,0 +1,136 @@
+/// Handlers for `uv self`, `uv help`, and `uv generate-shell-completion`.
+namespace uv.cmd_misc
+
+/// Handle `uv self <subcommand>`.
+pub fn run_self(ctx: uv.cmd.Context) -> u8 needs { std.sys.Stdio } fails { uv.Error } {
+    let sub = match ctx.args.subcommand {
+        .Some(s) => s,
+        .None => {
+            uv.cmd.write_stdout(uv.cli.help_text(false, "self"))?
+            return 2
+        },
+    }
+    if sub == "version" {
+        let fmt = ctx.args.option_value("--output-format") ?? "text"
+        if fmt == "json" {
+            let out = "{\n"
+            out.push("  \"package_name\": \"uv\",\n")
+            out.push("  \"version\": \"${uv.cmd.UV_VERSION}\",\n")
+            out.push("  \"commit_info\": null,\n")
+            out.push("  \"target_triple\": \"${uv.cmd.UV_TARGET}\"\n")
+            out.push("}\n")
+            uv.cmd.write_stdout(out)?
+            return 0
+        }
+        if fmt != "text" {
+            return uv.cmd.fail_usage("invalid value '$fmt' for '--output-format <OUTPUT_FORMAT>'")
+        }
+        if ctx.args.has_option("--short") {
+            uv.cmd.println_out(uv.cmd.UV_VERSION)?
+        } else {
+            uv.cmd.println_out("uv ${uv.cmd.UV_VERSION} (${uv.cmd.UV_TARGET})")?
+        }
+        return 0
+    }
+    if sub == "update" {
+        return uv.cmd.fail_usage("`uv self update` is not supported in uv-blood")
+    }
+    uv.cmd.fail_usage("unrecognized subcommand 'uv self $sub'")
+}
+
+/// Handle `uv help [COMMAND]`.
+pub fn run_help(ctx: uv.cmd.Context) -> u8 needs { std.sys.Stdio } fails { uv.Error } {
+    if ctx.args.positionals.is_empty() {
+        uv.cmd.write_stdout(uv.cli.help_text(true, ""))?
+        return 0
+    }
+    let target = ctx.args.positionals[0].clone()
+    if !uv.cli.is_known_command(target) {
+        return uv.cmd.fail_usage("unrecognized subcommand '$target'")
+    }
+    uv.cmd.write_stdout(uv.cli.help_text(false, target))?
+    0
+}
+
+priv fn bash_completion() -> str {
+    let out = "# uv-blood bash completion\n"
+    out.push("_uv_completions() {\n")
+    out.push("    local cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n")
+    out.push("    if [[ $${COMP_CWORD} -eq 1 ]]; then\n")
+    out.push("        COMPREPLY=( $$(compgen -W \"init add remove version sync lock export tree run venv pip python tool cache self help generate-shell-completion\" -- \"$$cur\") )\n")
+    out.push("    fi\n")
+    out.push("}\n")
+    out.push("complete -F _uv_completions uv\n")
+    out
+}
+
+priv fn zsh_completion() -> str {
+    let out = "#compdef uv\n"
+    out.push("_uv() {\n")
+    out.push("    local -a commands\n")
+    out.push("    commands=(\n")
+    out.push("        'init:Create a new project'\n")
+    out.push("        'add:Add dependencies to the project'\n")
+    out.push("        'remove:Remove dependencies from the project'\n")
+    out.push("        'version:Read or update the project version'\n")
+    out.push("        'sync:Update the project environment'\n")
+    out.push("        'lock:Update the project lockfile'\n")
+    out.push("        'export:Export the project lockfile'\n")
+    out.push("        'tree:Display the dependency tree'\n")
+    out.push("        'run:Run a command or script'\n")
+    out.push("        'venv:Create a virtual environment'\n")
+    out.push("        'pip:Manage packages with a pip-compatible interface'\n")
+    out.push("        'python:Manage Python versions and installations'\n")
+    out.push("        'tool:Run and install commands provided by Python packages'\n")
+    out.push("        'cache:Manage uv cache'\n")
+    out.push("        'self:Manage the uv executable'\n")
+    out.push("        'help:Display help'\n")
+    out.push("    )\n")
+    out.push("    _describe 'command' commands\n")
+    out.push("}\n")
+    out.push("compdef _uv uv\n")
+    out
+}
+
+priv fn fish_completion() -> str {
+    let out = "# uv-blood fish completion\n"
+    out.push("complete -c uv -n '__fish_use_subcommand' -a 'init add remove version sync lock export tree run venv pip python tool cache self help generate-shell-completion'\n")
+    out
+}
+
+priv fn powershell_completion() -> str {
+    let out = "# uv-blood PowerShell completion\n"
+    out.push("Register-ArgumentCompleter -Native -CommandName 'uv' -ScriptBlock {\n")
+    out.push("    param($$wordToComplete, $$commandAst, $$cursorPosition)\n")
+    out.push("    @('init','add','remove','version','sync','lock','export','tree','run','venv','pip','python','tool','cache','self','help') |\n")
+    out.push("        Where-Object { $$_ -like \"$$wordToComplete*\" }\n")
+    out.push("}\n")
+    out
+}
+
+priv fn elvish_completion() -> str {
+    "# uv-blood elvish completion\nset edit:completion:arg-completer[uv] = {|@words| put init add remove version sync lock export tree run venv pip python tool cache self help }\n"
+}
+
+priv fn nushell_completion() -> str {
+    "# uv-blood nushell completion\nexport extern uv [command?: string]\n"
+}
+
+/// Handle `uv generate-shell-completion <SHELL>`.
+pub fn run_completion(ctx: uv.cmd.Context) -> u8 needs { std.sys.Stdio } fails { uv.Error } {
+    if ctx.args.positionals.is_empty() {
+        return uv.cmd.fail_usage("the following required arguments were not provided: <SHELL>")
+    }
+    let shell = std.text.ascii_lower_str(ctx.args.positionals[0])
+    let script = match shell {
+        "bash" => bash_completion(),
+        "zsh" => zsh_completion(),
+        "fish" => fish_completion(),
+        "powershell" => powershell_completion(),
+        "elvish" => elvish_completion(),
+        "nushell" => nushell_completion(),
+        _ => return uv.cmd.fail_usage("invalid value '$shell' for '<SHELL>' [possible values: bash, elvish, fish, nushell, powershell, zsh]"),
+    }
+    uv.cmd.write_stdout(script)?
+    0
+}

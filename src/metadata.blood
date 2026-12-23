@@ -11,32 +11,6 @@ pub struct DistMetadata {
     pub provides_extras: Vec<str>,
 }
 
-/// PEP 503 name normalization: lowercase ASCII and collapse runs of `-`, `_`, `.` to `-`.
-/// Local temporary helper until `uv.pep508.normalize_name` is available.
-priv fn normalize_name(name: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(name.len())
-    let in_sep = false
-    for i in 0..name.len() {
-        let b = name.byte(i)
-        if b == '-' || b == '_' || b == '.' {
-            if !in_sep {
-                out.push_byte('-')
-                in_sep = true
-            }
-        } else {
-            in_sep = false
-            if b >= 'A' && b <= 'Z' {
-                out.push_byte(b + 32)
-            } else {
-                out.push_byte(b)
-            }
-        }
-    }
-    std.bytes.Bytes.into_str(move out) catch {
-        std.Malformed { .. } => name.clone(),
-    }
-}
-
 priv fn ascii_lower(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
@@ -67,7 +41,7 @@ priv fn commit_header(
         return
     }
     if k == "name" {
-        name = .Some(normalize_name(v))
+        name = .Some(uv.pep508.normalize_name(v))
     } else if k == "version" {
         version = .Some(move v)
     } else if k == "requires-python" {
@@ -75,7 +49,7 @@ priv fn commit_header(
     } else if k == "requires-dist" {
         requires_dist.push(move v)
     } else if k == "provides-extra" {
-        let norm = normalize_name(v)
+        let norm = uv.pep508.normalize_name(v)
         if !provides_extras.contains(norm) {
             provides_extras.push(move norm)
         }

@@ -1,0 +1,165 @@
+namespace uv.cmd_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+test "format_bytes formats bytes, KiB, MiB, GiB" {
+    assert uv.cmd.format_bytes(0) == "0B"
+    assert uv.cmd.format_bytes(512) == "512B"
+    assert uv.cmd.format_bytes(1024) == "1.0KiB"
+    assert uv.cmd.format_bytes(73728) == "72.0KiB"
+    assert uv.cmd.format_bytes(1048576) == "1.0MiB"
+    assert uv.cmd.format_bytes(1073741824) == "1.0GiB"
+}
+
+test "dispatch --version, self version, help, completion, unknown flag" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        assert uv.dispatch(["--version"]) == 0
+        let out1 = take_out()?
+        assert out1.contains("uv ${uv.cmd.UV_VERSION}")
+
+        assert uv.dispatch(["self", "version", "--short"]) == 0
+        let out2 = take_out()?
+        assert out2.trim() == uv.cmd.UV_VERSION
+
+        assert uv.dispatch(["self", "version", "--output-format", "json"]) == 0
+        let out3 = take_out()?
+        assert out3.contains("\"package_name\": \"uv\"")
+        assert out3.contains("\"version\": \"${uv.cmd.UV_VERSION}\"")
+
+        assert uv.dispatch(["help", "init"]) == 0
+        let out4 = take_out()?
+        assert out4.contains("Usage: uv init")
+
+        assert uv.dispatch(["generate-shell-completion", "bash"]) == 0
+        let out5 = take_out()?
+        assert out5.contains("complete -F _uv_completions uv")
+
+        assert uv.dispatch(["--bogus-flag"]) == 2
+        let err1 = take_err()?
+        assert err1.contains("unexpected argument '--bogus-flag'")
+
+        assert uv.dispatch([]) == 2
+        let _ = take_err()?
+    }
+}
+
+test "init, version bump, add, remove, lock, tree, export lifecycle in MemFs" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        // Missing project exits 2 with hint on `uv version`.
+        assert uv.dispatch(["--directory", "/empty", "version"]) == 2
+        let missing_err = take_err()?
+        assert missing_err.contains("pyproject.toml")
+        assert missing_err.contains("uv self version")
+
+        // Initialize project.
+        assert uv.dispatch(["init", "/work/demo", "--no-pin-python"]) == 0
+        let _ = take_err()?
+        assert uv.file_exists("/work/demo/pyproject.toml")?
+        assert uv.file_exists("/work/demo/README.md")?
+        assert uv.file_exists("/work/demo/main.py")?
+
+        // Read and bump version.
+        assert uv.dispatch(["--directory", "/work/demo", "version"]) == 0
+        assert take_out()?.trim() == "demo 0.1.0"
+
+        assert uv.dispatch(["--directory", "/work/demo", "version", "--bump", "minor"]) == 0
+        assert take_out()?.trim() == "demo 0.1.0 => 0.2.0"
+
+        assert uv.dispatch(["--directory", "/work/demo", "version", "--short"]) == 0
+        assert take_out()?.trim() == "0.2.0"
+
+        // Lock zero-dep project, inspect tree and export.
+        assert uv.dispatch(["--directory", "/work/demo", "lock"]) == 0
+        let _ = take_err()?
+        assert uv.file_exists("/work/demo/uv.lock")?
+
+        assert uv.dispatch(["--directory", "/work/demo", "lock", "--check"]) == 0
+
+        assert uv.dispatch(["--directory", "/work/demo", "tree"]) == 0
+        assert take_out()?.trim() == "demo v0.2.0"
+
+        assert uv.dispatch(["--directory", "/work/demo", "export", "--no-header"]) == 0
+        assert take_out()?.trim() == "-e ."
+
+        // Add and remove dependencies.
+        assert uv.dispatch(["--directory", "/work/demo", "add", "requests>=2.31", "--no-sync"]) == 0
+        let _ = take_err()?
+        let p1 = uv.project.load_project("/work/demo")?
+        assert p1.dependencies == ["requests>=2.31"]
+
+        assert uv.dispatch(["--directory", "/work/demo", "add", "--dev", "pytest>=8", "--no-sync"]) == 0
+        let _ = take_err()?
+        let p2 = uv.project.load_project("/work/demo")?
+        assert p2.dev_dependencies == ["pytest>=8"]
+
+        assert uv.dispatch(["--directory", "/work/demo", "remove", "requests", "--no-sync"]) == 0
+        let _ = take_err()?
+        let p3 = uv.project.load_project("/work/demo")?
+        assert p3.dependencies.is_empty()
+    }
+}
+
+test "lock, tree, and export resolve real dependencies from cached simple index + wheel" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        // Prepare an offline cache with simple index JSON and PEP 658 metadata for `tiny==1.0.0`.
+        let cache_root = "/cache"
+        uv.make_dir_all("/cache/simple")?
+        uv.make_dir_all("/cache/metadata/tiny")?
+        let simple_json = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"tiny\",\"files\":[{"
+        simple_json.push("\"filename\":\"tiny-1.0.0-py3-none-any.whl\",")
+        simple_json.push("\"url\":\"https://files.example.org/tiny-1.0.0-py3-none-any.whl\",")
+        simple_json.push("\"hashes\":{\"sha256\":\"abcdef0123456789\"},")
+        simple_json.push("\"core-metadata\":true")
+        simple_json.push("}]}")
+        uv.write_text_file("/cache/simple/tiny.json", simple_json)?
+        uv.write_text_file("/cache/metadata/tiny/1.0.0.metadata", "Metadata-Version: 2.1\nName: tiny\nVersion: 1.0.0\n")?
+
+        assert uv.dispatch(["init", "/work/app", "--no-pin-python"]) == 0
+        let _ = take_err()?
+        assert uv.dispatch(["--directory", "/work/app", "add", "tiny>=1.0", "--no-sync"]) == 0
+        let _ = take_err()?
+
+        // Offline lock resolves `tiny==1.0.0` from cache via uv.resolver!
+        assert uv.dispatch(["--directory", "/work/app", "--cache-dir", cache_root, "--offline", "lock"]) == 0
+        let lock_err = take_err()?
+        assert lock_err.contains("Resolved 2 packages")
+
+        assert uv.dispatch(["--directory", "/work/app", "tree"]) == 0
+        let tree_out = take_out()?
+        assert tree_out.contains("app v0.1.0")
+        assert tree_out.contains("tiny v1.0.0")
+
+        assert uv.dispatch(["--directory", "/work/app", "export", "--no-header"]) == 0
+        let exp_out = take_out()?
+        assert exp_out.contains("tiny==1.0.0")
+        assert exp_out.contains("--hash=sha256:abcdef0123456789")
+    }
+}

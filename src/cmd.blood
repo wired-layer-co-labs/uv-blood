@@ -1,0 +1,225 @@
+/// Shared CLI command context, output helpers, and exit code utilities.
+namespace uv.cmd
+
+pub const UV_VERSION: str = "0.13.6"
+pub const UV_TARGET: str = "x86_64-unknown-linux-gnu"
+
+pub struct Context {
+    pub settings: uv.settings.Settings,
+    pub args: uv.cli.ParsedArgs,
+    pub cwd: str,
+    pub index_url: str,
+}
+
+/// Resolve `rel` against `base` unless `rel` is already absolute.
+pub fn resolve_path(base: str, rel: str) -> str {
+    if rel.starts_with("/") {
+        std.path.normalize(rel)
+    } else if base.is_empty() || base == "." {
+        std.path.normalize(rel)
+    } else {
+        std.path.normalize(std.path.join(base, rel))
+    }
+}
+
+/// Build a command context by merging `UV_*` environment defaults with parsed CLI globals.
+pub fn Context.from_parsed(move args: uv.cli.ParsedArgs) -> Context needs { std.sys.Env } {
+    let settings = uv.settings.default_settings()
+    if args.globals.cache_dir is .Some(dir) {
+        settings = settings.with_flag_cache_dir(dir)
+    }
+    if args.globals.offline {
+        settings = settings.with_flag_offline(true)
+    }
+    if args.globals.no_cache {
+        settings = settings.with_flag_no_cache(true)
+    }
+    if args.globals.quiet {
+        settings = settings.with_flag_quiet(true)
+    }
+    if args.globals.verbose {
+        settings = settings.with_flag_verbose(true)
+    }
+    if args.globals.project is .Some(p) {
+        settings = settings.with_flag_project(.Some(p.clone()))
+    }
+    if args.globals.directory is .Some(d) {
+        settings = settings.with_flag_directory(.Some(d.clone()))
+    }
+    if args.globals.python is .Some(py) {
+        settings = settings.with_flag_python(.Some(py.clone()))
+    }
+    if args.globals.frozen {
+        settings = settings.with_flag_frozen(true)
+    }
+    if args.globals.no_config {
+        settings = settings.with_flag_no_config(true)
+    }
+
+    let base_cwd = uv.current_dir_hint()
+    let cwd = match settings.directory {
+        .Some(d) => resolve_path(base_cwd, d),
+        .None => base_cwd,
+    }
+
+    let index_url = match args.option_value("--index-url") {
+        .Some(u) => u,
+        .None => match args.option_value("--default-index") {
+            .Some(u) => u,
+            .None => match uv.env_var("UV_INDEX_URL") {
+                .Some(u) => if u.is_empty() { uv.index.default_index_url() } else { u },
+                .None => uv.index.default_index_url(),
+            },
+        },
+    }
+
+    Context {
+        settings: move settings,
+        args: move args,
+        cwd: move cwd,
+        index_url: move index_url,
+    }
+}
+
+/// Directory where project discovery should start (`--project` when set, else `cwd`).
+pub fn Context.project_start_dir(ctx: Context) -> str {
+    match ctx.settings.project {
+        .Some(p) => resolve_path(ctx.cwd, p),
+        .None => ctx.cwd.clone(),
+    }
+}
+
+/// Write raw UTF-8 text to stdout.
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { uv.Error } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "stdout write failed ($p): ${kind.message()}" },
+    }
+}
+
+/// Write a line to stdout.
+pub fn println_out(line: str) needs { std.sys.Stdio } fails { uv.Error } {
+    let out = line.clone()
+    out.push("\n")
+    write_stdout(out)?
+}
+
+/// Write a line to stderr.
+pub fn eprintln_err(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+/// Print a progress/status message to stderr unless `--quiet` is active.
+pub fn Context.status(ctx: Context, msg: str) needs { std.sys.Stdio } {
+    if !ctx.settings.quiet {
+        std.sys.Stdio.eprintln(msg)
+    }
+}
+
+/// Print a warning to stderr unless `--quiet` is active.
+pub fn Context.warn(ctx: Context, msg: str) needs { std.sys.Stdio } {
+    if !ctx.settings.quiet {
+        std.sys.Stdio.eprintln("warning: $msg")
+    }
+}
+
+/// Print a CLI usage error to stderr and return exit code 2.
+pub fn fail_usage(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $msg")
+    2
+}
+
+/// Print the standard missing `pyproject.toml` message (with optional hint) and return exit code 2.
+pub fn fail_missing_project(hint: Option<str>) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: No `pyproject.toml` found in current directory or any parent directory")
+    if hint is .Some(h) {
+        std.sys.Stdio.eprintln("")
+        std.sys.Stdio.eprintln("hint: $h")
+    }
+    2
+}
+
+/// Format a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`) with one decimal place.
+pub fn format_bytes(n: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    if n < kib {
+        let out = ""
+        std.text.push_u64(mut out, n)
+        out.push("B")
+        return out
+    }
+    let unit = "KiB"
+    let denom = kib
+    if n >= gib {
+        unit = "GiB"
+        denom = gib
+    } else if n >= mib {
+        unit = "MiB"
+        denom = mib
+    }
+    let tenths = (n * 10) / denom
+    let whole = tenths / 10
+    let frac = tenths % 10
+    let out = ""
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    std.text.push_u64(mut out, frac)
+    out.push(unit)
+    out
+}
+
+/// Convert a child `std.sys.Exit` status to a POSIX-style `u8` exit code.
+pub fn exit_code_from_status(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => {
+            if number < 128 {
+                128u8 + number
+            } else {
+                255u8
+            }
+        },
+        .Unknown => 1u8,
+    }
+}
+
+/// Build a child `KEY=VALUE` environment snapshot with `VIRTUAL_ENV` set and `venv.bin_dir` on `PATH`.
+pub fn build_venv_env(venv: uv.venv.Venv) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = []
+    let saw_path = false
+    for pair in vars {
+        let k = pair.0
+        let v = pair.1
+        if k == "VIRTUAL_ENV" || k == "PYTHONHOME" {
+            continue
+        }
+        if k == "PATH" {
+            saw_path = true
+            let entry = "PATH="
+            entry.push(venv.bin_dir)
+            if !v.is_empty() {
+                entry.push(":")
+                entry.push(v)
+            }
+            out.push(move entry)
+        } else {
+            let entry = k.clone()
+            entry.push("=")
+            entry.push(v)
+            out.push(move entry)
+        }
+    }
+    if !saw_path {
+        let entry = "PATH="
+        entry.push(venv.bin_dir)
+        out.push(move entry)
+    }
+    let venv_entry = "VIRTUAL_ENV="
+    venv_entry.push(venv.root)
+    out.push(move venv_entry)
+    out
+}

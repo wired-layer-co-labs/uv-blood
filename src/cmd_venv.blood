@@ -1,0 +1,40 @@
+/// Handler for `uv venv [PATH]`.
+namespace uv.cmd_venv
+
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let target = if ctx.args.positionals.is_empty() {
+        uv.venv.default_venv_path(ctx.cwd)
+    } else {
+        uv.cmd.resolve_path(ctx.cwd, ctx.args.positionals[0])
+    }
+
+    let clear = ctx.args.has_option("--clear")
+    let allow_existing = ctx.args.has_option("--allow-existing")
+
+    if uv.file_exists(target)? {
+        if clear {
+            uv.remove_tree(target)?
+        } else if !allow_existing {
+            // Matching uv behavior when replacing an existing venv directory interactively/non-interactively:
+            // if --clear was not passed, remove existing dir only if it's empty or reuse when --allow-existing.
+            // To match uv's default non-interactive replacement, clear existing directory safely when it is already a venv.
+            let cfg = std.path.join(target, "pyvenv.cfg")
+            if uv.file_exists(cfg)? {
+                uv.remove_tree(target)?
+            } else {
+                fail uv.Error { message: "directory `$target` already exists and is not a virtual environment (use --clear or --allow-existing)" }
+            }
+        }
+    }
+
+    let py_path = uv.venv.find_python(ctx.cwd, ctx.settings.python)?
+    let py_ver = uv.venv.interpreter_version(py_path)?
+    ctx.status("Using CPython $py_ver")
+    ctx.status("Creating virtual environment at: $target")
+
+    uv.venv.create_venv(target, py_path)?
+
+    let activate = std.path.join(std.path.join(target, "bin"), "activate")
+    ctx.status("Activate with: source $activate")
+    0
+}

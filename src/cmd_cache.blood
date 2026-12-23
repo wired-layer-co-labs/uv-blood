@@ -1,0 +1,12 @@
+/// Placeholder handler for `uv cache` — owned by p3 (`luotasss`).
+/// See `docs/COMMANDS.md` for the calling convention.
+namespace uv.cmd_cache
+
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let sub = ctx.args.subcommand ?? ""
+    if sub.is_empty() {
+        uv.cmd.write_stdout(uv.cli.help_text(false, "cache"))?
+        return 2
+    }
+    uv.cmd.fail_usage("`uv cache $sub` is not implemented yet")
+}
