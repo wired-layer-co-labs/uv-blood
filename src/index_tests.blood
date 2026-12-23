@@ -6,6 +6,61 @@ test "sha256_hex and default index url" {
     assert uv.index.default_index_url() == "https://pypi.org/simple"
 }
 
+test "path_to_file_url and file_url_to_path roundtrip with encoding" {
+    assert uv.index.path_to_file_url("/tmp/a b/requests-2.0.0-py3-none-any.whl") == "file:///tmp/a%20b/requests-2.0.0-py3-none-any.whl"
+    assert uv.index.file_url_to_path("file:///tmp/a%20b/requests-2.0.0-py3-none-any.whl") == .Some("/tmp/a b/requests-2.0.0-py3-none-any.whl")
+    assert uv.index.file_url_to_path("file://localhost/tmp/x.whl#sha256=abc") == .Some("/tmp/x.whl")
+    assert uv.index.file_url_to_path("https://example.test/x.whl") is .None
+    assert uv.index.file_url_to_path("file://remotehost/tmp/x.whl") is .None
+}
+
+test "download_file reads file:// urls offline and verifies hashes" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let data = "wheel-bytes"
+        let local_path = "/wheels/demo_pkg-1.0.0-py3-none-any.whl"
+        uv.write_text_file(local_path.clone(), data)?
+        let hashes: Vec<uv.index.FileHash> = [uv.index.FileHash {
+            algorithm: "sha256".clone(),
+            value: uv.index.sha256_hex(data),
+        }]
+        let entry: uv.index.FileEntry = uv.index.FileEntry {
+            filename: "demo_pkg-1.0.0-py3-none-any.whl".clone(),
+            url: uv.index.path_to_file_url(local_path),
+            hashes,
+            requires_python: .None,
+            size: .Some(data.len()),
+            yanked: false,
+            metadata_url: .None,
+        }
+        let cached_path = uv.index.download_file(entry, "/cache", true)?
+        assert cached_path == "/cache/wheels/demo-pkg/demo_pkg-1.0.0-py3-none-any.whl"
+        assert uv.read_text_file(cached_path)? == data
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let bad_hashes: Vec<uv.index.FileHash> = [uv.index.FileHash {
+            algorithm: "sha256".clone(),
+            value: "deadbeef".clone(),
+        }]
+        let bad_entry: uv.index.FileEntry = uv.index.FileEntry {
+            filename: "demo_pkg-2.0.0-py3-none-any.whl".clone(),
+            url: "file:///wheels/demo_pkg-2.0.0-py3-none-any.whl".clone(),
+            hashes: bad_hashes,
+            requires_python: .None,
+            size: .None,
+            yanked: false,
+            metadata_url: .None,
+        }
+        uv.write_text_file("/wheels/demo_pkg-2.0.0-py3-none-any.whl", "other")?
+        let failed = try {
+            let _ = uv.index.download_file(bad_entry, "/cache", true)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert failed
+    }
+}
+
 test "resolve_url handles relative, root-relative, absolute, and scheme-relative urls" {
     let base: str = "http://index.test/simple/demo/"
     assert uv.index.resolve_url(base, "../../packages/x.whl") == "http://index.test/packages/x.whl"

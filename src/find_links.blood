@@ -1,0 +1,199 @@
+/// Local `--find-links` scanning.
+///
+/// Scans directories (and `file://` directory URLs) for wheel/sdist files, parses their
+/// filenames with `uv.tags`, hashes each file with SHA-256, and represents them as
+/// `uv.index.FileEntry` values whose URL is an absolute `file://` URL.
+namespace uv.find_links
+
+@derive(std.Eq, std.Show)
+pub struct FindLinks {
+    pub entries: Vec<uv.index.FileEntry>,
+}
+
+priv fn resolve_link_dir(link: str) -> Option<str> needs { std.sys.Fs } fails { uv.Error } {
+    let trimmed: str = link.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return .None
+    }
+    let path: str = if trimmed.starts_with("file://") {
+        match uv.index.file_url_to_path(trimmed.clone()) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+    } else if trimmed.contains("://") {
+        return .None
+    } else {
+        trimmed
+    }
+    if path.is_empty() {
+        return .None
+    }
+    if !uv.file_exists(path.clone())? {
+        return .None
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path.clone())?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot stat $p: ${kind.message()}" },
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        return .None
+    }
+    let abs: str = try {
+        std.path.resolve(path.clone())?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot resolve $p: ${kind.message()}" },
+    }
+    .Some(abs)
+}
+
+priv fn collect_distribution_files(
+    dir: str,
+    recursive: bool,
+    mut out: Vec<(str, str)>,
+) needs { std.sys.Fs } fails { uv.Error } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot list $p: ${kind.message()}" },
+    }
+    for e in entries {
+        let child: str = std.path.join(dir, e.name)
+        if e.kind is std.sys.FileKind.Dir {
+            if recursive && !e.name.starts_with(".") {
+                collect_distribution_files(child, recursive, mut out)
+            }
+        } else if e.kind is std.sys.FileKind.File {
+            out.push((child, e.name.clone()))
+        }
+    }
+}
+
+/// Scan `links` directories non-recursively.
+///
+/// Missing paths, non-directories, and unsupported URL schemes are skipped. Unknown
+/// distribution filenames are ignored.
+pub fn scan(links: Vec<str>) -> FindLinks needs { std.sys.Fs } fails { uv.Error } {
+    scan_with_options(links, false)
+}
+
+/// Scan `links` directories recursively (skipping hidden subdirectories).
+pub fn scan_recursive(links: Vec<str>) -> FindLinks needs { std.sys.Fs } fails { uv.Error } {
+    scan_with_options(links, true)
+}
+
+/// Scan `links` directories, optionally descending into subdirectories.
+pub fn scan_with_options(links: Vec<str>, recursive: bool) -> FindLinks needs { std.sys.Fs } fails { uv.Error } {
+    let files: Vec<(str, str)> = []
+    for link in links {
+        match resolve_link_dir(link.clone())? {
+            .Some(dir) => collect_distribution_files(dir, recursive, mut files),
+            .None => {},
+        }
+    }
+    files.sort_by { (a: (str, str), b: (str, str)) -> Ordering =>
+        std.Ord.cmp(a.0, b.0)
+    }
+    let entries: Vec<uv.index.FileEntry> = []
+    for item in files {
+        let full_path: str = item.0.clone()
+        let filename: str = item.1.clone()
+        let is_wheel: bool = uv.tags.parse_wheel_filename(filename) is .Some(_)
+        let is_sdist: bool = uv.tags.parse_sdist_filename(filename) is .Some(_)
+        if !is_wheel && !is_sdist {
+            continue
+        }
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(full_path.clone())?
+        } catch {
+            std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot stat $p: ${kind.message()}" },
+        }
+        let data: Vec<u8> = uv.read_bytes_file(full_path.clone())?
+        let hashes: Vec<uv.index.FileHash> = [uv.index.FileHash {
+            algorithm: "sha256".clone(),
+            value: uv.index.sha256_hex(data.view_of()),
+        }]
+        entries.push(uv.index.FileEntry {
+            filename,
+            url: uv.index.path_to_file_url(full_path),
+            hashes,
+            requires_python: .None,
+            size: .Some(st.len),
+            yanked: false,
+            metadata_url: .None,
+        })
+    }
+    FindLinks { entries }
+}
+
+/// Entries from `links` whose distribution name matches `name` (PEP 503 normalized).
+pub fn entries_for(links: FindLinks, name: str) -> Vec<uv.index.FileEntry> {
+    let want: str = uv.pep508.normalize_name(name)
+    let out: Vec<uv.index.FileEntry> = []
+    for entry in links.entries {
+        let matched = false
+        if uv.tags.parse_wheel_filename(entry.filename) is .Some(wf) {
+            if wf.name == want {
+                matched = true
+            }
+        } else if uv.tags.parse_sdist_filename(entry.filename) is .Some(sp) {
+            if sp.0 == want {
+                matched = true
+            }
+        }
+        if matched {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+/// Merge `local` find-links files with `remote` index files.
+/// Local entries come first and take precedence; remote entries with a filename already
+/// supplied locally are dropped.
+pub fn merge_package_files(
+    remote: Vec<uv.index.FileEntry>,
+    local: Vec<uv.index.FileEntry>,
+) -> Vec<uv.index.FileEntry> {
+    let out: Vec<uv.index.FileEntry> = []
+    for l in local {
+        out.push(l.clone())
+    }
+    for r in remote {
+        let duplicate = false
+        for existing in out {
+            if existing.filename == r.filename {
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// Merge the find-links entries for `name` with `remote_files`.
+pub fn merge_package_files_for(
+    links: FindLinks,
+    name: str,
+    remote_files: Vec<uv.index.FileEntry>,
+) -> Vec<uv.index.FileEntry> {
+    let local: Vec<uv.index.FileEntry> = entries_for(links, name)
+    merge_package_files(remote_files, local)
+}
+
+/// Merge find-links entries for the package named by `remote` into a remote `PackageIndex`.
+pub fn merge_package_index(remote: uv.index.PackageIndex, links: FindLinks) -> uv.index.PackageIndex {
+    let local: Vec<uv.index.FileEntry> = entries_for(links, remote.name)
+    let files: Vec<uv.index.FileEntry> = merge_package_files(remote.files.clone(), local)
+    uv.index.PackageIndex {
+        name: remote.name.clone(),
+        files,
+        api_version: remote.api_version.clone(),
+    }
+}

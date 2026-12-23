@@ -43,6 +43,120 @@ pub fn sha256_hex(data: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(data))
 }
 
+priv fn url_hex_char(d: u8) -> u8 {
+    if d < 10u8 {
+        48u8 + d
+    } else {
+        65u8 + d - 10u8
+    }
+}
+
+priv fn is_file_url_path_safe(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8)
+        || (c >= 97u8 && c <= 122u8)
+        || (c >= 48u8 && c <= 57u8)
+        || c == 45u8
+        || c == 46u8
+        || c == 95u8
+        || c == 126u8
+        || c == 47u8
+}
+
+/// Builds a percent-encoded `file://` URL for an absolute local filesystem path.
+pub fn path_to_file_url(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    let b: [u8] = path
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if is_file_url_path_safe(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(url_hex_char(c / 16u8))
+            out.push_byte(url_hex_char(c % 16u8))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn url_hex_value(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        .Some(c - 48u8)
+    } else if c >= 65u8 && c <= 70u8 {
+        .Some(c - 65u8 + 10u8)
+    } else if c >= 97u8 && c <= 102u8 {
+        .Some(c - 97u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn percent_decode_url_path(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = raw
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 37u8 && i + 2u64 < b.len() {
+            let hi_opt: Option<u8> = url_hex_value(b[i + 1u64])
+            let lo_opt: Option<u8> = url_hex_value(b[i + 2u64])
+            let decoded = false
+            match hi_opt {
+                .Some(hi) => {
+                    match lo_opt {
+                        .Some(lo) => {
+                            out.push_byte(hi * 16u8 + lo)
+                            decoded = true
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if decoded {
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Decodes a `file://` URL into a local path (percent-decoded, query/fragment stripped).
+/// Returns `.None` for non-file URLs or remote hosts other than `localhost`.
+pub fn file_url_to_path(url: str) -> Option<str> {
+    let trimmed: str = url.trim()
+    if !trimmed.starts_with("file://") {
+        return .None
+    }
+    let rest: str = trimmed[7u64..trimmed.len()].clone()
+    let b: [u8] = rest
+    let cut: u64 = b.len()
+    for i in 0..b.len() {
+        if b[i] == 63u8 || b[i] == 35u8 {
+            cut = i
+            break
+        }
+    }
+    let raw: str = rest[0u64..cut].clone()
+    if raw.is_empty() {
+        return .None
+    }
+    let path_part: str = if raw.starts_with("/") {
+        raw
+    } else if raw.starts_with("localhost/") {
+        raw[9u64..raw.len()].clone()
+    } else if raw == "localhost" {
+        "/".clone()
+    } else {
+        return .None
+    }
+    .Some(percent_decode_url_path(path_part))
+}
+
 priv fn normalize_package_name(name: str) -> str {
     let lowered: str = std.text.lower(name).replace("_", "-").replace(".", "-")
     loop (s = lowered) {
@@ -1329,7 +1443,14 @@ pub fn download_file(entry: FileEntry, cache_root: str, offline: bool) -> str ne
         if offline {
             fail uv.Error { message: "cached file ${entry.filename} failed verification" }
         }
-    } else if offline {
+    }
+    if file_url_to_path(entry.url) is .Some(local_path) {
+        let data: Vec<u8> = uv.read_bytes_file(local_path)?
+        verify_file_data(entry, data.view_of(), entry.filename)?
+        cache_write_bytes(path, data)?
+        return path
+    }
+    if !cached && offline {
         fail uv.Error { message: "file ${entry.filename} is not cached for offline use" }
     }
     let resp: http.ClientResponse = http_get(entry.url, "*/*", MAX_RESPONSE_BYTES)?
