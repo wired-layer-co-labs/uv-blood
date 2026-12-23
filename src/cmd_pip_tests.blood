@@ -1,0 +1,274 @@
+namespace uv.cmd_pip_tests
+
+priv const TEST_INDEX: str = "https://index.test/simple"
+
+priv fn run_pip(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    let ctx = uv.cmd.Context.from_parsed(move parsed)
+    uv.cmd_pip.run(ctx)?
+}
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn make_wheel(pkg: str, version: str, metadata: str, module_code: str) -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    let dist_info = "$pkg-$version.dist-info"
+    let meta_bytes = std.bytes.of_str(metadata)
+    let mod_bytes = std.bytes.of_str(module_code)
+    arch.put("$pkg/__init__.py", mod_bytes.view_of(), zip.Method.Stored)?
+    arch.put("$dist_info/METADATA", meta_bytes.view_of(), zip.Method.Stored)?
+    arch.to_bytes()
+}
+
+priv fn file_json(filename: str, url: str, sha256: str) -> str {
+    "{\"filename\":\"$filename\",\"url\":\"$url\",\"hashes\":{\"sha256\":\"$sha256\"},\"yanked\":false}"
+}
+
+priv fn simple_json(name: str, files: Vec<str>) -> str {
+    let joined = std.text.join(files, ",")
+    "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"$name\",\"files\":[$joined]}"
+}
+
+priv fn route_json(name: str, body: str) -> http.StubRoute {
+    let headers = http.ClientHeaders.new()
+    let _ = try { headers.set("content-type", "application/vnd.pypi.simple.v1+json")? }
+    http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/simple/$name/" },
+        200u16,
+        move headers,
+        std.bytes.of_str(body),
+    )
+}
+
+priv fn route_bytes(path: str, move body: Vec<u8>) -> http.StubRoute {
+    http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: path.clone() },
+        200u16,
+        http.ClientHeaders.new(),
+        move body,
+    )
+}
+
+priv fn setup_fake_venv(root: str) needs { std.sys.Fs } fails { uv.Error } {
+    uv.make_dir_all("$root/bin")?
+    uv.make_dir_all("$root/lib/python3.12/site-packages")?
+    uv.write_text_file("$root/pyvenv.cfg", "home = /usr/bin\nversion = 3.12.8\n")?
+    uv.write_text_file("$root/bin/python", "#!/bin/sh\n")?
+}
+
+priv fn build_stub_index() -> http.ClientStubConfig fails { zip.Error } {
+    let dep_whl = make_wheel(
+        "dep_lib",
+        "0.5.0",
+        "Metadata-Version: 2.1\nName: dep-lib\nVersion: 0.5.0\n",
+        "DEP = 5\n",
+    )?
+    let dep_sha = uv.index.sha256_hex(dep_whl.view_of())
+
+    let app_whl = make_wheel(
+        "app_pkg",
+        "1.2.0",
+        "Metadata-Version: 2.1\nName: app-pkg\nVersion: 1.2.0\nRequires-Dist: dep-lib>=0.5\n",
+        "APP = 12\n",
+    )?
+    let app_sha = uv.index.sha256_hex(app_whl.view_of())
+
+    let extra_whl = make_wheel(
+        "extra_pkg",
+        "2.0.0",
+        "Metadata-Version: 2.1\nName: extra-pkg\nVersion: 2.0.0\n",
+        "EXTRA = 2\n",
+    )?
+    let extra_sha = uv.index.sha256_hex(extra_whl.view_of())
+
+    http.ClientStubConfig.empty()
+        .with_route(route_json("dep-lib", simple_json("dep-lib", [
+            file_json("dep_lib-0.5.0-py3-none-any.whl", "https://index.test/files/dep_lib-0.5.0-py3-none-any.whl", dep_sha),
+        ])))
+        .with_route(route_bytes("/files/dep_lib-0.5.0-py3-none-any.whl", move dep_whl))
+        .with_route(route_json("app-pkg", simple_json("app-pkg", [
+            file_json("app_pkg-1.2.0-py3-none-any.whl", "https://index.test/files/app_pkg-1.2.0-py3-none-any.whl", app_sha),
+        ])))
+        .with_route(route_bytes("/files/app_pkg-1.2.0-py3-none-any.whl", move app_whl))
+        .with_route(route_json("extra-pkg", simple_json("extra-pkg", [
+            file_json("extra_pkg-2.0.0-py3-none-any.whl", "https://index.test/files/extra_pkg-2.0.0-py3-none-any.whl", extra_sha),
+        ])))
+        .with_route(route_bytes("/files/extra_pkg-2.0.0-py3-none-any.whl", move extra_whl))
+}
+
+test "parse_requirements_text handles comments, includes, continuations, and hashes" {
+    let text = "# leading comment\n\n-r base.in\nfoo>=1.0 # inline comment\nbar==2.0 \\\n  --hash=sha256:deadbeef\n--index-url https://example.com\n"
+    let (reqs, incs) = uv.cmd_pip.parse_requirements_text(text)
+    assert incs.len() == 1u64
+    assert incs[0u64] == "base.in"
+    assert reqs.len() == 2u64
+    assert reqs[0u64] == "foo>=1.0"
+    assert reqs[1u64] == "bar==2.0"
+}
+
+test "pip compile resolves requirements with nested -r, header, annotations, and output file" {
+    let cfg = build_stub_index()?
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(move cfg),
+    } {
+        std.sys.Env.Test.set("UV_CACHE_DIR", "/cache")
+        uv.make_dir_all("/work")?
+        uv.write_text_file("/work/base.in", "app-pkg>=1.0\n")?
+        uv.write_text_file("/work/reqs.in", "# top\n-r base.in\n")?
+
+        assert run_pip([
+            "--directory", "/work",
+            "--index-url", TEST_INDEX,
+            "pip", "compile", "reqs.in",
+            "--python-version", "3.12",
+        ])? == 0
+        let out = take_out()?
+        let err = take_err()?
+        assert out.contains("# This file was autogenerated by uv")
+        assert out.contains("app-pkg==1.2.0\n")
+        assert out.contains("dep-lib==0.5.0\n")
+        assert out.contains("# via app-pkg")
+        assert err.contains("Resolved 2 packages")
+
+        // --no-header --no-annotate -o out.txt
+        assert run_pip([
+            "--directory", "/work",
+            "--index-url", TEST_INDEX,
+            "pip", "compile", "reqs.in",
+            "--python-version", "3.12",
+            "--no-header", "--no-annotate",
+            "-o", "out.txt",
+        ])? == 0
+        let _ = take_out()?
+        let _ = take_err()?
+        let written = uv.read_text_file("/work/out.txt")?
+        assert written == "app-pkg==1.2.0\ndep-lib==0.5.0\n"
+
+        // Missing inputs returns exit 2
+        assert run_pip(["--directory", "/work", "pip", "compile"])? == 2
+        let _ = take_err()?
+    }
+}
+
+test "pip install, list, freeze, show, tree, check, sync, and uninstall end-to-end" {
+    let cfg = build_stub_index()?
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(move cfg),
+    } {
+        let venv_root = "/work/.venv"
+        setup_fake_venv(venv_root)?
+        std.sys.Env.Test.set("VIRTUAL_ENV", venv_root)
+        std.sys.Env.Test.set("UV_CACHE_DIR", "/cache")
+
+        // install app-pkg (pulls dep-lib transitively)
+        assert run_pip([
+            "--directory", "/work",
+            "--index-url", TEST_INDEX,
+            "pip", "install", "app-pkg>=1.0",
+        ])? == 0
+        let inst_err = take_err()?
+        assert inst_err.contains("Installed 2 packages")
+        assert inst_err.contains("+ app-pkg==1.2.0")
+        assert inst_err.contains("+ dep-lib==0.5.0")
+
+        // Re-running install skips already-installed versions
+        assert run_pip([
+            "--directory", "/work",
+            "--index-url", TEST_INDEX,
+            "pip", "install", "app-pkg>=1.0",
+        ])? == 0
+        let audit_err = take_err()?
+        assert audit_err.contains("Audited")
+
+        // freeze
+        assert run_pip(["pip", "freeze"])? == 0
+        assert take_out()? == "app-pkg==1.2.0\ndep-lib==0.5.0\n"
+        let _ = take_err()?
+
+        // list columns & json
+        assert run_pip(["pip", "list"])? == 0
+        let list_out = take_out()?
+        assert list_out.contains("Package")
+        assert list_out.contains("app-pkg 1.2.0")
+        assert list_out.contains("dep-lib 0.5.0")
+        let _ = take_err()?
+
+        assert run_pip(["pip", "list", "--format", "json"])? == 0
+        assert take_out()? == "[{\"name\":\"app-pkg\",\"version\":\"1.2.0\"},{\"name\":\"dep-lib\",\"version\":\"0.5.0\"}]\n"
+        let _ = take_err()?
+
+        assert run_pip(["pip", "list", "--format", "bogus"])? == 2
+        let _ = take_err()?
+
+        // show (present + missing)
+        assert run_pip(["pip", "show", "dep-lib"])? == 0
+        let show_out = take_out()?
+        assert show_out.contains("Name: dep-lib\n")
+        assert show_out.contains("Version: 0.5.0\n")
+        assert show_out.contains("Required-by: app-pkg\n")
+        let _ = take_err()?
+
+        assert run_pip(["pip", "show", "no-such-pkg"])? == 1
+        let show_miss = take_err()?
+        assert show_miss.contains("Package(s) not found for: no-such-pkg")
+
+        // tree
+        assert run_pip(["pip", "tree"])? == 0
+        let tree_out = take_out()?
+        assert tree_out.contains("app-pkg v1.2.0\n")
+        assert tree_out.contains("└── dep-lib v0.5.0\n")
+        let _ = take_err()?
+
+        // check passes when all deps satisfied
+        assert run_pip(["pip", "check"])? == 0
+        let check_ok = take_err()?
+        assert check_ok.contains("All installed packages are compatible")
+
+        // uninstall dep-lib breaks check
+        assert run_pip(["pip", "uninstall", "dep-lib"])? == 0
+        let un_err = take_err()?
+        assert un_err.contains("Uninstalled 1 package")
+        assert un_err.contains("- dep-lib==0.5.0")
+
+        assert run_pip(["pip", "check"])? == 1
+        let check_bad = take_err()?
+        assert check_bad.contains("requires `dep-lib`")
+
+        // uninstall missing is a warning + exit 0
+        assert run_pip(["pip", "uninstall", "ghost-pkg"])? == 0
+        let ghost_err = take_err()?
+        assert ghost_err.contains("Skipping ghost-pkg as it is not installed")
+
+        // sync to extra-pkg removes app-pkg and installs extra-pkg
+        uv.write_text_file("/work/sync.txt", "extra-pkg==2.0.0\n")?
+        assert run_pip([
+            "--directory", "/work",
+            "--index-url", TEST_INDEX,
+            "pip", "sync", "sync.txt",
+        ])? == 0
+        let _ = take_err()?
+        assert run_pip(["pip", "freeze"])? == 0
+        assert take_out()? == "extra-pkg==2.0.0\n"
+        let _ = take_err()?
+    }
+}

@@ -1,5 +1,5 @@
-/// Placeholder handler for `uv python` — owned by p3 (`luotasss`).
-/// See `docs/COMMANDS.md` for the calling convention.
+/// `uv python` command handlers:
+/// `list`, `find`, `pin`, `dir`, plus explicit unsupported errors for `install`/`uninstall`/`update-shell`.
 namespace uv.cmd_python
 
 pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
@@ -8,5 +8,383 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         uv.cmd.write_stdout(uv.cli.help_text(false, "python"))?
         return 2
     }
-    uv.cmd.fail_usage("`uv python $sub` is not implemented yet")
+    match sub {
+        "list" => cmd_list(ctx)?,
+        "find" => cmd_find(ctx)?,
+        "pin" => cmd_pin(ctx)?,
+        "dir" => cmd_dir(ctx)?,
+        "install" => {
+            uv.cmd.eprintln_err("error: `uv python install` is not supported in uv-blood (managed Python downloads are unavailable; install Python via your system package manager)")
+            2
+        },
+        "uninstall" => {
+            uv.cmd.eprintln_err("error: `uv python uninstall` is not supported in uv-blood (managed Python installations are unavailable)")
+            2
+        },
+        "update-shell" => {
+            uv.cmd.eprintln_err("error: `uv python update-shell` is not supported in uv-blood")
+            2
+        },
+        _ => uv.cmd.fail_usage("unrecognized subcommand 'python $sub'"),
+    }
+}
+
+/// Pure validator for a `.python-version` pin value (plain version like `3.12` / `3.14.1` / `cpython-3.12` or a path).
+pub fn is_valid_pin_request(raw: str) -> bool {
+    let s = std.text.trim(raw)
+    if s.is_empty() || s.contains("\n") || s.contains("\r") || s.contains(" ") || s.contains("\t") {
+        return false
+    }
+    if s.starts_with("/") || s.starts_with("./") || s.starts_with("../") {
+        return true
+    }
+    let body = if s.starts_with("cpython-") {
+        s[8..s.len()].clone()
+    } else if s.starts_with("cpython@") {
+        s[8..s.len()].clone()
+    } else if s.starts_with("python") && s.len() > 6 {
+        s[6..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    if body.is_empty() {
+        return false
+    }
+    let parts = std.text.split(body, ".")
+    if parts.is_empty() || parts.len() > 3 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() {
+            return false
+        }
+        let ok = try {
+            let _ = std.text.parse_u64(part)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn python_install_dir(ctx: uv.cmd.Context) -> str needs { std.sys.Env } {
+    if uv.env_var("UV_PYTHON_INSTALL_DIR") is .Some(dir) {
+        if !dir.is_empty() {
+            return dir
+        }
+    }
+    if uv.env_var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return std.path.join(xdg, "uv/python")
+        }
+    }
+    if uv.env_var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(home, ".local/share/uv/python")
+        }
+    }
+    std.path.join(ctx.settings.cache_dir, "python")
+}
+
+priv fn python_bin_dir() -> str needs { std.sys.Env } {
+    if uv.env_var("UV_PYTHON_BIN_DIR") is .Some(dir) {
+        if !dir.is_empty() {
+            return dir
+        }
+    }
+    if uv.env_var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(home, ".local/bin")
+        }
+    }
+    ".local/bin"
+}
+
+priv fn cmd_dir(ctx: uv.cmd.Context) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let dir = if ctx.args.has_option("--bin") {
+        python_bin_dir()
+    } else {
+        python_install_dir(ctx)
+    }
+    uv.cmd.println_out(dir)?
+    0
+}
+
+priv fn cmd_find(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let req: Option<str> = if !ctx.args.positionals.is_empty() {
+        .Some(ctx.args.positionals[0].clone())
+    } else {
+        ctx.settings.python.clone()
+    }
+    let start_dir = if ctx.args.has_option("--no-project") {
+        ctx.cwd.clone()
+    } else {
+        ctx.project_start_dir()
+    }
+    let found = try {
+        Option.Some(uv.venv.find_python(start_dir, req)?)
+    } catch {
+        uv.Error { message } => {
+            uv.cmd.eprintln_err("error: $message")
+            return 1
+        },
+    }
+    let .Some(py_path) = found else {
+        return 1
+    }
+    if ctx.args.has_option("--show-version") {
+        let ver = try {
+            uv.venv.interpreter_version(py_path)?
+        } catch {
+            uv.Error { message } => {
+                uv.cmd.eprintln_err("error: $message")
+                return 1
+            },
+        }
+        uv.cmd.println_out(ver)?
+        return 0
+    }
+    let display = if ctx.args.has_option("--resolve-links") || ctx.args.has_option("--resolve") {
+        try {
+            std.sys.Fs.resolve(py_path)?
+        } catch {
+            _ => py_path,
+        }
+    } else {
+        py_path
+    }
+    uv.cmd.println_out(display)?
+    0
+}
+
+priv fn pin_target_dir(ctx: uv.cmd.Context) -> str needs { std.sys.Fs } fails { uv.Error } {
+    if !ctx.args.has_option("--no-project") {
+        if uv.project.find_project(ctx.project_start_dir())? is .Some(proj) {
+            return proj.root
+        }
+    }
+    ctx.cwd.clone()
+}
+
+priv fn cmd_pin(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let dir = pin_target_dir(ctx)?
+    let pin_path = std.path.join(dir, ".python-version")
+
+    if ctx.args.has_option("--rm") || ctx.args.has_option("--unset") {
+        if !uv.file_exists(pin_path)? {
+            uv.cmd.eprintln_err("error: No `.python-version` file found in `$dir`")
+            return 1
+        }
+        try {
+            std.sys.Fs.remove(pin_path)?
+        } catch {
+            std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot remove $p: ${kind.message()}" },
+        }
+        uv.cmd.println_out("Removed `.python-version`")?
+        return 0
+    }
+
+    if ctx.args.positionals.is_empty() {
+        if !uv.file_exists(pin_path)? {
+            uv.cmd.eprintln_err("error: No `.python-version` file found in `$dir`")
+            return 1
+        }
+        let text = uv.read_text_file(pin_path)?
+        let lines = text.lines()
+        for line in lines {
+            let trimmed = std.text.trim(line)
+            if !trimmed.is_empty() && !trimmed.starts_with("#") {
+                uv.cmd.println_out(trimmed)?
+                return 0
+            }
+        }
+        uv.cmd.eprintln_err("error: `.python-version` is empty")
+        return 1
+    }
+
+    let raw_req = std.text.trim(ctx.args.positionals[0])
+    if !is_valid_pin_request(raw_req) {
+        return uv.cmd.fail_usage("invalid Python version pin '$raw_req'")
+    }
+
+    let value_to_write = if ctx.args.has_option("--resolved") {
+        uv.venv.find_python(dir, .Some(raw_req.clone()))?
+    } else {
+        raw_req
+    }
+
+    uv.write_text_file(pin_path, "$value_to_write\n")?
+    uv.cmd.println_out("Pinned `.python-version` to `$value_to_write`")?
+    0
+}
+
+priv struct FoundPython {
+    key: str,
+    version: str,
+    path: str,
+}
+
+priv fn is_python_binary_name(name: str) -> bool {
+    if name == "python" || name == "python3" {
+        return true
+    }
+    if name.starts_with("python3.") {
+        let suffix = name[8..name.len()].clone()
+        if suffix.is_empty() {
+            return false
+        }
+        let ok = try {
+            let _ = std.text.parse_u64(suffix)?
+            true
+        } catch {
+            _ => false,
+        }
+        return ok
+    }
+    false
+}
+
+priv fn version_matches_filter(version: str, filter: Option<str>) -> bool {
+    let .Some(req) = filter else {
+        return true
+    }
+    let clean = if req.starts_with("cpython-") {
+        req[8..req.len()].clone()
+    } else if req.starts_with("python") && req.len() > 6 {
+        req[6..req.len()].clone()
+    } else {
+        req.clone()
+    }
+    if version == clean {
+        return true
+    }
+    version.starts_with("$clean.")
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let len = s.len()
+    while len < width {
+        out.push(" ")
+        len += 1u64
+    }
+    out
+}
+
+priv fn discover_system_pythons(ctx: uv.cmd.Context, filter: Option<str>) -> Vec<FoundPython> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let found: Vec<FoundPython> = []
+    let seen_paths: Set<str> = Set.new<str>()
+
+    let path_env = uv.env_var("PATH") ?? ""
+    let dirs = std.text.split(path_env, ":")
+    for dir in dirs {
+        if dir.is_empty() {
+            continue
+        }
+        let entries = try { uv.list_dir_names(dir)? } catch { _ => [] }
+        for name in entries {
+            if !is_python_binary_name(name) {
+                continue
+            }
+            let full = std.path.join(dir, name)
+            if !seen_paths.insert(full.clone()) {
+                continue
+            }
+            let is_d = try { uv.is_dir(full)? } catch { _ => true }
+            if is_d {
+                continue
+            }
+            let ver_opt: Option<str> = try {
+                Option.Some(uv.venv.interpreter_version(full)?)
+            } catch {
+                _ => .None,
+            }
+            if ver_opt is .Some(ver) {
+                if version_matches_filter(ver, filter) {
+                    found.push(FoundPython {
+                        key: "cpython-$ver-linux-x86_64-gnu",
+                        version: ver,
+                        path: full,
+                    })
+                }
+            }
+        }
+    }
+
+    // Also include project/cwd .venv python if present and not already listed.
+    let maybe_venv = uv.venv.detect_venv(ctx.project_start_dir())
+    if maybe_venv is .Some(v) {
+        if seen_paths.insert(v.python.clone()) {
+            if version_matches_filter(v.python_version, filter) {
+                found.push(FoundPython {
+                    key: "cpython-${v.python_version}-linux-x86_64-gnu",
+                    version: v.python_version,
+                    path: v.python,
+                })
+            }
+        }
+    }
+
+    found
+}
+
+priv fn cmd_list(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let fmt = ctx.args.option_value("--output-format") ?? "text"
+    if fmt != "text" && fmt != "json" {
+        return uv.cmd.fail_usage("invalid value '$fmt' for '--output-format <OUTPUT_FORMAT>' (expected text or json)")
+    }
+    if ctx.args.has_option("--only-downloads") {
+        if fmt == "json" {
+            uv.cmd.println_out("[]")?
+        }
+        return 0
+    }
+
+    let filter: Option<str> = if !ctx.args.positionals.is_empty() {
+        .Some(ctx.args.positionals[0].clone())
+    } else {
+        .None
+    }
+    let pythons = discover_system_pythons(ctx, filter)
+
+    if fmt == "json" {
+        if pythons.is_empty() {
+            uv.cmd.println_out("[]")?
+            return 0
+        }
+        let out = "["
+        let i: u64 = 0u64
+        for p in pythons {
+            if i > 0u64 {
+                out.push(",")
+            }
+            out.push("{\"key\":\"${p.key}\",\"version\":\"${p.version}\",\"path\":\"${p.path}\"}")
+            i += 1u64
+        }
+        out.push("]\n")
+        uv.cmd.write_stdout(out)?
+        return 0
+    }
+
+    if pythons.is_empty() {
+        return 0
+    }
+    let key_w: u64 = 0u64
+    for p in pythons {
+        if p.key.len() > key_w {
+            key_w = p.key.len()
+        }
+    }
+    let out = ""
+    for p in pythons {
+        out.push(pad_right(p.key, key_w + 4u64))
+        out.push(p.path)
+        out.push("\n")
+    }
+    uv.cmd.write_stdout(out)?
+    0
 }

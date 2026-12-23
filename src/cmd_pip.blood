@@ -1,5 +1,5 @@
-/// Placeholder handler for `uv pip` — owned by p3 (`luotasss`).
-/// See `docs/COMMANDS.md` for the calling convention.
+/// `uv pip` command handlers:
+/// `compile`, `install`, `sync`, `uninstall`, `list`, `freeze`, `show`, `tree`, `check`.
 namespace uv.cmd_pip
 
 pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
@@ -8,5 +8,1232 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         uv.cmd.write_stdout(uv.cli.help_text(false, "pip"))?
         return 2
     }
-    uv.cmd.fail_usage("`uv pip $sub` is not implemented yet")
+    match sub {
+        "compile" => cmd_compile(ctx)?,
+        "install" => cmd_install(ctx)?,
+        "sync" => cmd_sync(ctx)?,
+        "uninstall" => cmd_uninstall(ctx)?,
+        "list" => cmd_list(ctx)?,
+        "freeze" => cmd_freeze(ctx)?,
+        "show" => cmd_show(ctx)?,
+        "tree" => cmd_tree(ctx)?,
+        "check" => cmd_check(ctx)?,
+        _ => uv.cmd.fail_usage("unrecognized subcommand 'pip $sub'"),
+    }
+}
+
+/// Pure parser for requirements.txt / requirements.in text.
+/// Handles comments, blank lines, backslash line continuations, and strips `--hash=...` tokens.
+/// Returns `(requirements, included_files)`.
+pub fn parse_requirements_text(text: str) -> (Vec<str>, Vec<str>) {
+    let raw_lines: Vec<str> = []
+    let acc: str = ""
+    let continuing: bool = false
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let piece = text[start..end].clone()
+        let trimmed_end = std.text.trim_end(piece)
+        if trimmed_end.ends_with("\\") {
+            let without_bs = trimmed_end[0..(trimmed_end.len() - 1)].clone()
+            if continuing {
+                acc.push(" ")
+                acc.push(std.text.trim_start(without_bs))
+            } else {
+                acc = without_bs
+                continuing = true
+            }
+        } else {
+            if continuing {
+                acc.push(" ")
+                acc.push(std.text.trim_start(piece))
+                raw_lines.push(acc.clone())
+                acc = ""
+                continuing = false
+            } else {
+                raw_lines.push(piece)
+            }
+        }
+    }
+    if continuing && !acc.is_empty() {
+        raw_lines.push(acc)
+    }
+
+    let reqs: Vec<str> = []
+    let includes: Vec<str> = []
+    for raw in raw_lines {
+        let no_comment = strip_req_comment(raw)
+        let line = std.text.trim(no_comment)
+        if line.is_empty() {
+            continue
+        }
+        if parse_include_directive(line) is .Some(inc) {
+            includes.push(inc)
+            continue
+        }
+        if line.starts_with("-") {
+            continue
+        }
+        let cleaned = strip_inline_options(line)
+        if !cleaned.is_empty() {
+            reqs.push(cleaned)
+        }
+    }
+    (reqs, includes)
+}
+
+priv fn strip_req_comment(line: str) -> str {
+    let in_single = false
+    let in_double = false
+    let b: [u8] = line
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 39u8 && !in_double {
+            in_single = !in_single
+        } else if c == 34u8 && !in_single {
+            in_double = !in_double
+        } else if c == 35u8 && !in_single && !in_double {
+            if i == 0u64 || b[i - 1u64] == 32u8 || b[i - 1u64] == 9u8 {
+                return line[0u64..i].clone()
+            }
+        }
+    }
+    line.clone()
+}
+
+priv fn parse_include_directive(line: str) -> Option<str> {
+    if line.starts_with("-r ") || line.starts_with("-r\t") {
+        let rest = std.text.trim(line[2..line.len()])
+        if !rest.is_empty() { return .Some(rest) }
+    } else if line.starts_with("-r=") {
+        let rest = std.text.trim(line[3..line.len()])
+        if !rest.is_empty() { return .Some(rest) }
+    } else if line.starts_with("--requirement ") || line.starts_with("--requirement\t") {
+        let rest = std.text.trim(line[13..line.len()])
+        if !rest.is_empty() { return .Some(rest) }
+    } else if line.starts_with("--requirement=") {
+        let rest = std.text.trim(line[14..line.len()])
+        if !rest.is_empty() { return .Some(rest) }
+    }
+    .None
+}
+
+priv fn strip_inline_options(line: str) -> str {
+    // Strip trailing `--hash=...` or `--global-option=...` tokens while preserving PEP 508 text.
+    let idx_opt: Option<u64> = try {
+        Option.Some(std.text.find(line, " --hash")?)
+    } catch {
+        NotFound => .None,
+    }
+    let base = match idx_opt {
+        .Some(pos) => std.text.trim(line[0..pos]),
+        .None => line.clone(),
+    }
+    base
+}
+
+priv fn read_requirements_file_rec(path: str, depth: u64) -> Vec<str> needs { std.sys.Fs } fails { uv.Error } {
+    if depth > 16u64 {
+        fail uv.Error { message: "requirements file include depth exceeded at $path" }
+    }
+    let text = uv.read_text_file(path)?
+    let (reqs, includes) = parse_requirements_text(text)
+    let out: Vec<str> = []
+    for r in reqs {
+        out.push(r.clone())
+    }
+    let base_dir = try {
+        std.path.parent(path)?
+    } catch {
+        NotFound => ".",
+    }
+    for inc in includes {
+        let inc_path = uv.cmd.resolve_path(base_dir, inc)
+        let nested = read_requirements_file_rec(inc_path, depth + 1u64)?
+        for r in nested {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+priv fn load_requirements_from_file(path: str) -> Vec<str> needs { std.sys.Fs } fails { uv.Error } {
+    if path.ends_with("pyproject.toml") {
+        let parent = try {
+            std.path.parent(path)?
+        } catch {
+            NotFound => ".",
+        }
+        let proj = uv.project.load_project(parent)?
+        return proj.dependencies
+    }
+    read_requirements_file_rec(path, 0u64)?
+}
+
+priv fn parse_python_major_minor(ver: str) -> (u64, u64) {
+    let parts = std.text.split(ver, ".")
+    let major: u64 = if parts.len() >= 1 {
+        try { std.text.parse_u64(parts[0])? } catch { _ => 3u64 }
+    } else {
+        3u64
+    }
+    let minor: u64 = if parts.len() >= 2 {
+        try { std.text.parse_u64(parts[1])? } catch { _ => 12u64 }
+    } else {
+        12u64
+    }
+    (major, minor)
+}
+
+priv fn detect_python_version_for_compile(ctx: uv.cmd.Context) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if ctx.args.option_value("--python-version") is .Some(pv) {
+        let parts = std.text.split(pv, ".")
+        if parts.len() == 2 {
+            return "$pv.0"
+        }
+        return pv
+    }
+    if uv.venv.active_venv() is .Some(v) {
+        return v.python_version
+    }
+    try {
+        let py = uv.venv.find_python(ctx.project_start_dir(), ctx.settings.python)?
+        uv.venv.interpreter_version(py)?
+    } catch {
+        _ => "3.12.0",
+    }
+}
+
+priv fn venv_from_python_spec(ctx: uv.cmd.Context, spec: str) -> uv.venv.Venv needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { uv.Error } {
+    let resolved = uv.cmd.resolve_path(ctx.cwd, spec)
+    if uv.file_exists(std.path.join(resolved, "pyvenv.cfg"))? {
+        return uv.venv.open_venv(resolved)?
+    }
+    let py_path = if uv.file_exists(resolved)? && !uv.is_dir(resolved)? {
+        resolved
+    } else {
+        uv.venv.find_python(ctx.project_start_dir(), .Some(spec.clone()))?
+    }
+    // Check if `<py_path>` lives inside `<venv>/bin/python*`.
+    let maybe_bin = try { Option.Some(std.path.parent(py_path)?) } catch { NotFound => .None }
+    if maybe_bin is .Some(bin_dir) {
+        let maybe_root = try { Option.Some(std.path.parent(bin_dir)?) } catch { NotFound => .None }
+        if maybe_root is .Some(root_dir) {
+            if uv.file_exists(std.path.join(root_dir, "pyvenv.cfg"))? {
+                return uv.venv.open_venv(root_dir)?
+            }
+        }
+    }
+    fail uv.Error { message: "No virtual environment found for `--python $spec`; create one with `uv venv`" }
+}
+
+priv fn resolve_pip_venv(ctx: uv.cmd.Context) -> uv.venv.Venv needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { uv.Error } {
+    if ctx.args.option_value("--target") is .Some(target_raw) {
+        let target = uv.cmd.resolve_path(ctx.cwd, target_raw)
+        let py_ver = detect_python_version_for_compile(ctx)
+        let (maj, min) = parse_python_major_minor(py_ver)
+        let py_path = try {
+            uv.venv.find_python(ctx.project_start_dir(), ctx.settings.python)?
+        } catch {
+            _ => "/usr/bin/python3",
+        }
+        return uv.venv.Venv {
+            root: target.clone(),
+            python: py_path,
+            bin_dir: std.path.join(target, "bin"),
+            site_packages: target,
+            python_version: py_ver,
+            python_major: maj,
+            python_minor: min,
+        }
+    }
+    if ctx.settings.python is .Some(spec) {
+        return venv_from_python_spec(ctx, spec)?
+    }
+    if uv.venv.active_venv() is .Some(v) {
+        return v
+    }
+    let maybe_proj = uv.project.find_project(ctx.project_start_dir())?
+    if maybe_proj is .Some(proj) {
+        if uv.venv.detect_venv(proj.root) is .Some(v) {
+            return v
+        }
+    }
+    if uv.venv.detect_venv(ctx.cwd) is .Some(v) {
+        return v
+    }
+    fail uv.Error { message: "No virtual environment found; run `uv venv` to create an environment, or set `VIRTUAL_ENV`" }
+}
+
+priv fn report_env(ctx: uv.cmd.Context, venv: uv.venv.Venv) needs { std.sys.Stdio } {
+    ctx.status("Using Python ${venv.python_version} environment at: ${venv.root}")
+}
+
+priv fn effective_cache_root(ctx: uv.cmd.Context) -> str {
+    if ctx.settings.no_cache {
+        std.path.join(ctx.settings.cache_dir, ".ephemeral-nocache")
+    } else {
+        ctx.settings.cache_dir.clone()
+    }
+}
+
+priv fn cleanup_ephemeral_cache(ctx: uv.cmd.Context, cache_root: str) needs { std.sys.Fs } {
+    if ctx.settings.no_cache {
+        let _ = try uv.remove_tree(cache_root)
+    }
+}
+
+priv fn select_best_wheel(files: Vec<uv.index.FileEntry>, python_version: str) -> Option<uv.index.FileEntry> {
+    let supported = uv.tags.supported_tags_host(python_version)
+    let best_idx: Option<u64> = .None
+    let best_rank: u64 = 0u64
+    let best_yanked_idx: Option<u64> = .None
+    let best_yanked_rank: u64 = 0u64
+
+    let i: u64 = 0u64
+    for f in files {
+        if uv.tags.is_wheel_filename(f.filename) {
+            if uv.tags.wheel_rank(f.filename, supported) is .Some(rank) {
+                if !f.yanked {
+                    if best_idx.is_none() || rank < best_rank {
+                        best_idx = .Some(i)
+                        best_rank = rank
+                    }
+                } else {
+                    if best_yanked_idx.is_none() || rank < best_yanked_rank {
+                        best_yanked_idx = .Some(i)
+                        best_yanked_rank = rank
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if best_idx is .Some(idx) {
+        return .Some(files[idx].clone())
+    }
+    if best_yanked_idx is .Some(idx) {
+        return .Some(files[idx].clone())
+    }
+    .None
+}
+
+priv fn cmd_compile(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let input_files: Vec<str> = []
+    for p in ctx.args.positionals {
+        input_files.push(p.clone())
+    }
+    for r in ctx.args.option_values("--requirements") {
+        input_files.push(r.clone())
+    }
+    if input_files.is_empty() {
+        return uv.cmd.fail_usage("the following required arguments were not provided: <SRC_FILE>")
+    }
+
+    let reqs: Vec<uv.pep508.Requirement> = []
+    let direct_sources: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for f in input_files {
+        let resolved = uv.cmd.resolve_path(ctx.cwd, f)
+        let lines = load_requirements_from_file(resolved)?
+        for raw in lines {
+            let parsed = uv.pep508.Requirement.parse(raw)?
+            let key = parsed.name.clone()
+            let cur = direct_sources.lookup(key) ?? []
+            if !cur.contains(f) {
+                cur.push(f.clone())
+            }
+            direct_sources.insert(move key, move cur)
+            reqs.push(move parsed)
+        }
+    }
+
+    let py_ver = detect_python_version_for_compile(ctx)
+    let allow_pre = ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow"
+    let cache_root = effective_cache_root(ctx)
+    defer cleanup_ephemeral_cache(ctx, cache_root)
+
+    let opts = uv.resolver.ResolveOptions {
+        index_url: ctx.index_url.clone(),
+        cache_root: cache_root.clone(),
+        offline: ctx.settings.offline,
+        python_full_version: py_ver,
+        allow_prereleases: allow_pre,
+        root_extras: ctx.args.option_values("--extra"),
+    }
+    let res = uv.resolver.resolve(reqs, opts)?
+
+    // Build reverse dependency map for `# via ...` annotations.
+    let via_map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for pkg in res.packages {
+        for dep in pkg.dependencies {
+            let cur = via_map.lookup(dep) ?? []
+            if !cur.contains(pkg.name) {
+                cur.push(pkg.name.clone())
+            }
+            via_map.insert(dep.clone(), move cur)
+        }
+    }
+
+    let sorted: Vec<uv.resolver.ResolvedPackage> = res.packages
+    sorted.sort_by { (a: uv.resolver.ResolvedPackage, b: uv.resolver.ResolvedPackage) -> Ordering => std.text.cmp(a.name, b.name) }
+
+    let no_header = ctx.args.has_option("--no-header")
+    let no_annotate = ctx.args.has_option("--no-annotate")
+    let gen_hashes = ctx.args.has_option("--generate-hashes")
+
+    let out = ""
+    if !no_header {
+        out.push("# This file was autogenerated by uv via the following command:\n")
+        let cmd_line = ctx.args.option_value("--custom-compile-command") ?? "uv pip compile"
+        out.push("#    $cmd_line\n")
+    }
+    for pkg in sorted {
+        out.push("${pkg.name}==${pkg.version}")
+        if gen_hashes {
+            for f in pkg.files {
+                for h in f.hashes {
+                    if h.algorithm == "sha256" {
+                        out.push(" \\\n    --hash=sha256:${h.value}")
+                    }
+                }
+            }
+        }
+        out.push("\n")
+        if !no_annotate {
+            let sources: Vec<str> = []
+            if direct_sources.lookup(pkg.name) is .Some(ds) {
+                for s in ds {
+                    sources.push("-r $s")
+                }
+            }
+            if via_map.lookup(pkg.name) is .Some(vs) {
+                vs.sort()
+                for v in vs {
+                    sources.push(v.clone())
+                }
+            }
+            if sources.len() == 1 {
+                out.push("    # via ${sources[0]}\n")
+            } else if sources.len() > 1 {
+                out.push("    # via\n")
+                for s in sources {
+                    out.push("    #   $s\n")
+                }
+            }
+        }
+    }
+
+    let count = sorted.len()
+    let noun = if count == 1 { "package" } else { "packages" }
+    ctx.status("Resolved $count $noun")
+
+    match ctx.args.option_value("--output-file") {
+        .Some(out_file) => {
+            let dest = uv.cmd.resolve_path(ctx.cwd, out_file)
+            uv.write_text_file(dest, out)?
+        },
+        .None => uv.cmd.write_stdout(out)?,
+    }
+    0
+}
+
+priv fn installed_version_map(dists: Vec<uv.install.InstalledDist>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new<str, str>()
+    for d in dists {
+        m.insert(d.name.clone(), d.version.clone())
+    }
+    m
+}
+
+priv fn cmd_install(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let raw_specs: Vec<str> = []
+    for p in ctx.args.positionals {
+        raw_specs.push(p.clone())
+    }
+    for rf in ctx.args.option_values("--requirements") {
+        let path = uv.cmd.resolve_path(ctx.cwd, rf)
+        let lines = load_requirements_from_file(path)?
+        for line in lines {
+            raw_specs.push(line.clone())
+        }
+    }
+    if raw_specs.is_empty() {
+        return uv.cmd.fail_usage("the following required arguments were not provided: <PACKAGE|--requirements <REQUIREMENTS>>")
+    }
+
+    let venv = resolve_pip_venv(ctx)?
+    report_env(ctx, venv)
+
+    let dry_run = ctx.args.has_option("--dry-run")
+    let reinstall = ctx.args.has_option("--reinstall")
+    let no_deps = ctx.args.has_option("--no-deps")
+
+    let local_wheels: Vec<str> = []
+    let reqs: Vec<uv.pep508.Requirement> = []
+    let direct_names: Set<str> = Set.new<str>()
+
+    for spec in raw_specs {
+        if spec.ends_with(".whl") {
+            let resolved_whl = uv.cmd.resolve_path(ctx.cwd, spec)
+            if uv.file_exists(resolved_whl)? {
+                local_wheels.push(resolved_whl)
+                continue
+            }
+        }
+        let parsed = uv.pep508.Requirement.parse(spec)?
+        let _ = direct_names.insert(parsed.name.clone())
+        reqs.push(move parsed)
+    }
+
+    let existing_dists = uv.install.installed_dists(venv)?
+    let existing = installed_version_map(existing_dists)
+
+    let installed_lines: Vec<str> = []
+    let removed_lines: Vec<str> = []
+
+    for whl in local_wheels {
+        if !dry_run {
+            uv.install.install_wheel(venv, whl, true)?
+        }
+        installed_lines.push(" + $whl")
+    }
+
+    if !reqs.is_empty() {
+        let cache_root = effective_cache_root(ctx)
+        defer cleanup_ephemeral_cache(ctx, cache_root)
+        let allow_pre = ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow"
+        let opts = uv.resolver.ResolveOptions {
+            index_url: ctx.index_url.clone(),
+            cache_root: cache_root.clone(),
+            offline: ctx.settings.offline,
+            python_full_version: venv.python_version.clone(),
+            allow_prereleases: allow_pre,
+            root_extras: ctx.args.option_values("--extra"),
+        }
+        let res = uv.resolver.resolve(reqs, opts)?
+        let rcount = res.packages.len()
+        let rnoun = if rcount == 1 { "package" } else { "packages" }
+        ctx.status("Resolved $rcount $rnoun")
+
+        for rp in res.packages {
+            if no_deps && !direct_names.contains(rp.name) {
+                continue
+            }
+            if !reinstall {
+                if existing.lookup(rp.name) is .Some(cur_ver) {
+                    if cur_ver == rp.version {
+                        continue
+                    }
+                }
+            }
+            let .Some(wheel_entry) = select_best_wheel(rp.files, venv.python_version) else {
+                fail uv.Error { message: "no compatible wheel found for ${rp.name}==${rp.version}" }
+            }
+            let is_direct = direct_names.contains(rp.name)
+            if !dry_run {
+                let wheel_path = uv.index.download_file(wheel_entry, cache_root, ctx.settings.offline)?
+                if existing.lookup(rp.name) is .Some(old_ver) {
+                    uv.install.uninstall_dist(venv, rp.name)?
+                    removed_lines.push(" - ${rp.name}==$old_ver")
+                }
+                uv.install.install_wheel(venv, wheel_path, is_direct)?
+            } else if existing.lookup(rp.name) is .Some(old_ver) {
+                removed_lines.push(" - ${rp.name}==$old_ver")
+            }
+            installed_lines.push(" + ${rp.name}==${rp.version}")
+        }
+    }
+
+    if !removed_lines.is_empty() {
+        let n = removed_lines.len()
+        let noun = if n == 1 { "package" } else { "packages" }
+        ctx.status("Uninstalled $n $noun")
+    }
+    if installed_lines.is_empty() {
+        let n = direct_names.len()
+        let noun = if n == 1 { "package" } else { "packages" }
+        ctx.status("Audited $n $noun")
+    } else {
+        let n = installed_lines.len()
+        let noun = if n == 1 { "package" } else { "packages" }
+        if dry_run {
+            ctx.status("Would install $n $noun")
+        } else {
+            ctx.status("Installed $n $noun")
+        }
+        for line in removed_lines {
+            ctx.status(line)
+        }
+        for line in installed_lines {
+            ctx.status(line)
+        }
+    }
+    0
+}
+
+priv fn cmd_sync(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let input_files: Vec<str> = []
+    for p in ctx.args.positionals {
+        input_files.push(p.clone())
+    }
+    for rf in ctx.args.option_values("--requirements") {
+        input_files.push(rf.clone())
+    }
+    if input_files.is_empty() {
+        return uv.cmd.fail_usage("the following required arguments were not provided: <SRC_FILE>")
+    }
+
+    let reqs: Vec<uv.pep508.Requirement> = []
+    let direct_names: Set<str> = Set.new<str>()
+    for f in input_files {
+        let path = uv.cmd.resolve_path(ctx.cwd, f)
+        let lines = load_requirements_from_file(path)?
+        for raw in lines {
+            let parsed = uv.pep508.Requirement.parse(raw)?
+            let _ = direct_names.insert(parsed.name.clone())
+            reqs.push(move parsed)
+        }
+    }
+
+    let venv = resolve_pip_venv(ctx)?
+    report_env(ctx, venv)
+
+    let dry_run = ctx.args.has_option("--dry-run")
+    let reinstall = ctx.args.has_option("--reinstall")
+    let cache_root = effective_cache_root(ctx)
+    defer cleanup_ephemeral_cache(ctx, cache_root)
+
+    let allow_pre = ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow"
+    let opts = uv.resolver.ResolveOptions {
+        index_url: ctx.index_url.clone(),
+        cache_root: cache_root.clone(),
+        offline: ctx.settings.offline,
+        python_full_version: venv.python_version.clone(),
+        allow_prereleases: allow_pre,
+        root_extras: ctx.args.option_values("--extra"),
+    }
+    let res = uv.resolver.resolve(reqs, opts)?
+
+    let wanted: Map<str, str> = Map.new<str, str>()
+    for rp in res.packages {
+        wanted.insert(rp.name.clone(), rp.version.clone())
+    }
+
+    let existing_dists = uv.install.installed_dists(venv)?
+    let existing = installed_version_map(existing_dists)
+
+    let removed_lines: Vec<str> = []
+    let installed_lines: Vec<str> = []
+
+    // Remove extraneous or mismatched distributions.
+    for d in existing_dists {
+        let remove_it = match wanted.lookup(d.name) {
+            .None => true,
+            .Some(want_ver) => want_ver != d.version || reinstall,
+        }
+        if remove_it {
+            if !dry_run {
+                uv.install.uninstall_dist(venv, d.name)?
+            }
+            removed_lines.push(" - ${d.name}==${d.version}")
+        }
+    }
+
+    // Install missing or upgraded distributions.
+    for rp in res.packages {
+        let keep_existing = if !reinstall {
+            match existing.lookup(rp.name) {
+                .Some(cur_ver) => cur_ver == rp.version,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if keep_existing {
+            continue
+        }
+        let .Some(wheel_entry) = select_best_wheel(rp.files, venv.python_version) else {
+            fail uv.Error { message: "no compatible wheel found for ${rp.name}==${rp.version}" }
+        }
+        if !dry_run {
+            let wheel_path = uv.index.download_file(wheel_entry, cache_root, ctx.settings.offline)?
+            uv.install.install_wheel(venv, wheel_path, direct_names.contains(rp.name))?
+        }
+        installed_lines.push(" + ${rp.name}==${rp.version}")
+    }
+
+    if !removed_lines.is_empty() {
+        let n = removed_lines.len()
+        let noun = if n == 1 { "package" } else { "packages" }
+        ctx.status("Uninstalled $n $noun")
+    }
+    if !installed_lines.is_empty() {
+        let n = installed_lines.len()
+        let noun = if n == 1 { "package" } else { "packages" }
+        ctx.status("Installed $n $noun")
+    }
+    for line in removed_lines {
+        ctx.status(line)
+    }
+    for line in installed_lines {
+        ctx.status(line)
+    }
+    if removed_lines.is_empty() && installed_lines.is_empty() {
+        let n = res.packages.len()
+        let noun = if n == 1 { "package" } else { "packages" }
+        ctx.status("Audited $n $noun")
+    }
+    0
+}
+
+priv fn cmd_uninstall(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let targets: Vec<str> = []
+    for p in ctx.args.positionals {
+        targets.push(p.clone())
+    }
+    for rf in ctx.args.option_values("--requirements") {
+        let path = uv.cmd.resolve_path(ctx.cwd, rf)
+        let lines = load_requirements_from_file(path)?
+        for raw in lines {
+            let parsed = uv.pep508.Requirement.parse(raw)?
+            targets.push(parsed.name)
+        }
+    }
+    if targets.is_empty() {
+        return uv.cmd.fail_usage("the following required arguments were not provided: <PACKAGE|--requirements <REQUIREMENTS>>")
+    }
+
+    let venv = resolve_pip_venv(ctx)?
+    report_env(ctx, venv)
+
+    let dry_run = ctx.args.has_option("--dry-run")
+    let dists = uv.install.installed_dists(venv)?
+    let existing = installed_version_map(dists)
+
+    let removed_lines: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    for raw in targets {
+        let norm = uv.pep508.normalize_name(raw)
+        if !seen.insert(norm.clone()) {
+            continue
+        }
+        match existing.lookup(norm) {
+            .Some(ver) => {
+                if !dry_run {
+                    uv.install.uninstall_dist(venv, norm)?
+                }
+                removed_lines.push(" - $norm==$ver")
+            },
+            .None => {
+                ctx.warn("Skipping $raw as it is not installed")
+            },
+        }
+    }
+
+    if removed_lines.is_empty() {
+        ctx.warn("No packages to uninstall")
+    } else {
+        let n = removed_lines.len()
+        let noun = if n == 1 { "package" } else { "packages" }
+        if dry_run {
+            ctx.status("Would uninstall $n $noun")
+        } else {
+            ctx.status("Uninstalled $n $noun")
+        }
+        for line in removed_lines {
+            ctx.status(line)
+        }
+    }
+    0
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let len = s.len()
+    while len < width {
+        out.push(" ")
+        len += 1u64
+    }
+    out
+}
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < count {
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+priv fn cmd_list(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let fmt = ctx.args.option_value("--format") ?? "columns"
+    if fmt != "columns" && fmt != "freeze" && fmt != "requirements" && fmt != "json" {
+        return uv.cmd.fail_usage("invalid value '$fmt' for '--format <FORMAT>' (expected columns, freeze, requirements, or json)")
+    }
+
+    let venv = resolve_pip_venv(ctx)?
+    report_env(ctx, venv)
+
+    let dists = uv.install.installed_dists(venv)?
+    if fmt == "json" {
+        if dists.is_empty() {
+            uv.cmd.println_out("[]")?
+            return 0
+        }
+        let out = "["
+        let i: u64 = 0u64
+        for d in dists {
+            if i > 0u64 {
+                out.push(",")
+            }
+            let n = json_escape(d.name)
+            let v = json_escape(d.version)
+            out.push("{\"name\":\"$n\",\"version\":\"$v\"}")
+            i += 1u64
+        }
+        out.push("]\n")
+        uv.cmd.write_stdout(out)?
+        return 0
+    }
+
+    if fmt == "freeze" || fmt == "requirements" {
+        let out = ""
+        for d in dists {
+            out.push("${d.name}==${d.version}\n")
+        }
+        if !out.is_empty() {
+            uv.cmd.write_stdout(out)?
+        }
+        return 0
+    }
+
+    // Default: columns format
+    if dists.is_empty() {
+        return 0
+    }
+    let name_w: u64 = 7u64 // "Package".len()
+    let ver_w: u64 = 7u64  // "Version".len()
+    for d in dists {
+        if d.name.len() > name_w {
+            name_w = d.name.len()
+        }
+        if d.version.len() > ver_w {
+            ver_w = d.version.len()
+        }
+    }
+    let out = ""
+    out.push(pad_right("Package", name_w))
+    out.push(" ")
+    out.push("Version\n")
+    out.push(repeat_char("-", name_w))
+    out.push(" ")
+    out.push(repeat_char("-", ver_w))
+    out.push("\n")
+    for d in dists {
+        out.push(pad_right(d.name, name_w))
+        out.push(" ")
+        out.push(d.version)
+        out.push("\n")
+    }
+    uv.cmd.write_stdout(out)?
+    0
+}
+
+priv fn cmd_freeze(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let venv = resolve_pip_venv(ctx)?
+    report_env(ctx, venv)
+
+    let dists = uv.install.installed_dists(venv)?
+    let out = ""
+    for d in dists {
+        out.push("${d.name}==${d.version}\n")
+    }
+    if !out.is_empty() {
+        uv.cmd.write_stdout(out)?
+    }
+    0
+}
+
+priv fn extract_dep_names(requires_dist: Vec<str>, env: uv.markers.Environment) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in requires_dist {
+        let parsed_opt: Option<uv.pep508.Requirement> = try {
+            Option.Some(uv.pep508.Requirement.parse(raw)?)
+        } catch {
+            uv.Error { .. } => .None,
+        }
+        if parsed_opt is .Some(req) {
+            if uv.pep508.Requirement.evaluate(req, env, "") {
+                if !out.contains(req.name) {
+                    out.push(req.name)
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn find_dist_info_files(site_packages: str, pkg_norm: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let names = try { uv.list_dir_names(site_packages)? } catch { _ => [] }
+    for entry in names {
+        if !entry.ends_with(".dist-info") {
+            continue
+        }
+        let dist_dir = std.path.join(site_packages, entry)
+        let meta_path = std.path.join(dist_dir, "METADATA")
+        let matches = try {
+            let text = uv.read_text_file(meta_path)?
+            let m = uv.metadata.parse_metadata(text)?
+            m.name == pkg_norm
+        } catch {
+            _ => false,
+        }
+        if !matches {
+            continue
+        }
+        let record_path = std.path.join(dist_dir, "RECORD")
+        let rec_text = try { uv.read_text_file(record_path)? } catch { _ => "" }
+        for line in rec_text.lines() {
+            let trimmed = std.text.trim(line)
+            if trimmed.is_empty() {
+                continue
+            }
+            let path_part = try {
+                let p = std.text.split_once(trimmed, ",")?
+                p.before
+            } catch {
+                NotFound => trimmed,
+            }
+            if !path_part.is_empty() {
+                out.push(path_part)
+            }
+        }
+        break
+    }
+    out
+}
+
+priv fn cmd_show(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    if ctx.args.positionals.is_empty() {
+        ctx.warn("Please provide a package name or names.")
+        return 1
+    }
+
+    let venv = resolve_pip_venv(ctx)?
+    report_env(ctx, venv)
+
+    let dists = uv.install.installed_dists(venv)?
+    let env = uv.markers.linux_x86_64(venv.python_version)
+    let by_name: Map<str, uv.install.InstalledDist> = Map.new<str, uv.install.InstalledDist>()
+    let req_map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let req_by_map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+
+    for d in dists {
+        let deps = extract_dep_names(d.requires_dist, env)
+        for dep in deps {
+            let cur = req_by_map.lookup(dep) ?? []
+            if !cur.contains(d.name) {
+                cur.push(d.name.clone())
+            }
+            req_by_map.insert(dep.clone(), move cur)
+        }
+        req_map.insert(d.name.clone(), move deps)
+        by_name.insert(d.name.clone(), d.clone())
+    }
+
+    let show_files = ctx.args.has_option("--files")
+    let missing: Vec<str> = []
+    let shown: u64 = 0u64
+
+    for raw in ctx.args.positionals {
+        let norm = uv.pep508.normalize_name(raw)
+        match by_name.lookup(norm) {
+            .Some(d) => {
+                let out = ""
+                if shown > 0u64 {
+                    out.push("---\n")
+                }
+                let deps = req_map.lookup(d.name) ?? []
+                let rby = req_by_map.lookup(d.name) ?? []
+                rby.sort()
+                out.push("Name: ${d.name}\n")
+                out.push("Version: ${d.version}\n")
+                out.push("Location: ${venv.site_packages}\n")
+                if deps.is_empty() {
+                    out.push("Requires:\n")
+                } else {
+                    out.push("Requires: ${std.text.join(deps, ", ")}\n")
+                }
+                if rby.is_empty() {
+                    out.push("Required-by:\n")
+                } else {
+                    out.push("Required-by: ${std.text.join(rby, ", ")}\n")
+                }
+                if show_files {
+                    out.push("Files:\n")
+                    let files = find_dist_info_files(venv.site_packages, d.name)
+                    for f in files {
+                        out.push("  $f\n")
+                    }
+                }
+                uv.cmd.write_stdout(out)?
+                shown += 1u64
+            },
+            .None => {
+                missing.push(raw.clone())
+            },
+        }
+    }
+
+    if !missing.is_empty() {
+        ctx.warn("Package(s) not found for: ${std.text.join(missing, ", ")}")
+        return 1
+    }
+    0
+}
+
+priv fn render_tree_node(
+    name: str,
+    prefix: str,
+    is_root: bool,
+    is_last: bool,
+    depth: u64,
+    max_depth: u64,
+    no_dedupe: bool,
+    versions: Map<str, str>,
+    adj: Map<str, Vec<str>>,
+    mut visited: Set<str>,
+    mut stack: Set<str>,
+    mut out: str,
+) {
+    let ver = versions.lookup(name) ?? ""
+    let label = if ver.is_empty() { name.clone() } else { "$name v$ver" }
+    let already_shown = !no_dedupe && visited.contains(name)
+    let in_cycle = stack.contains(name)
+
+    if is_root {
+        out.push(label)
+    } else {
+        out.push(prefix)
+        if is_last {
+            out.push("└── ")
+        } else {
+            out.push("├── ")
+        }
+        out.push(label)
+    }
+
+    let children = adj.lookup(name) ?? []
+    if (already_shown || in_cycle) && !children.is_empty() {
+        out.push(" (*)\n")
+        return
+    }
+    out.push("\n")
+    let _ = visited.insert(name.clone())
+
+    if depth >= max_depth || children.is_empty() {
+        return
+    }
+
+    let _ = stack.insert(name.clone())
+    let child_prefix = if is_root {
+        ""
+    } else if is_last {
+        "${prefix}    "
+    } else {
+        "${prefix}│   "
+    }
+    let count = children.len()
+    let i: u64 = 0u64
+    for child in children {
+        let last = i + 1u64 == count
+        render_tree_node(
+            child,
+            child_prefix,
+            false,
+            last,
+            depth + 1u64,
+            max_depth,
+            no_dedupe,
+            versions,
+            adj,
+            mut visited,
+            mut stack,
+            mut out,
+        )
+        i += 1u64
+    }
+    let _ = stack.remove(name)
+}
+
+priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let venv = resolve_pip_venv(ctx)?
+    report_env(ctx, venv)
+
+    let max_depth: u64 = match ctx.args.option_value("--depth") {
+        .Some(d) => try {
+            std.text.parse_u64(d)?
+        } catch {
+            _ => return uv.cmd.fail_usage("invalid value '$d' for '--depth <DEPTH>'"),
+        },
+        .None => 255u64,
+    }
+    let no_dedupe = ctx.args.has_option("--no-dedupe")
+    let invert = ctx.args.has_option("--invert")
+
+    let dists = uv.install.installed_dists(venv)?
+    let env = uv.markers.linux_x86_64(venv.python_version)
+    let versions: Map<str, str> = Map.new<str, str>()
+    let adj: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let incoming: Set<str> = Set.new<str>()
+
+    for d in dists {
+        versions.insert(d.name.clone(), d.version.clone())
+    }
+
+    for d in dists {
+        let deps = extract_dep_names(d.requires_dist, env)
+        if !invert {
+            let filtered: Vec<str> = []
+            for dep in deps {
+                if versions.contains(dep) {
+                    filtered.push(dep.clone())
+                    let _ = incoming.insert(dep.clone())
+                }
+            }
+            adj.insert(d.name.clone(), move filtered)
+        } else {
+            for dep in deps {
+                if versions.contains(dep) {
+                    let cur = adj.lookup(dep) ?? []
+                    if !cur.contains(d.name) {
+                        cur.push(d.name.clone())
+                    }
+                    cur.sort()
+                    adj.insert(dep.clone(), move cur)
+                    let _ = incoming.insert(d.name.clone())
+                }
+            }
+        }
+    }
+
+    let roots: Vec<str> = []
+    let pkg_filter = ctx.args.option_values("--package")
+    if !pkg_filter.is_empty() {
+        for pf in pkg_filter {
+            let norm = uv.pep508.normalize_name(pf)
+            if versions.contains(norm) {
+                roots.push(norm)
+            }
+        }
+    } else {
+        for d in dists {
+            if !incoming.contains(d.name) {
+                roots.push(d.name.clone())
+            }
+        }
+        // If all packages are in cycles, show all packages as roots.
+        if roots.is_empty() {
+            for d in dists {
+                roots.push(d.name.clone())
+            }
+        }
+    }
+
+    let visited: Set<str> = Set.new<str>()
+    let stack: Set<str> = Set.new<str>()
+    let out = ""
+    for r in roots {
+        render_tree_node(r, "", true, true, 0u64, max_depth, no_dedupe, versions, adj, mut visited, mut stack, mut out)
+    }
+    if !out.is_empty() {
+        uv.cmd.write_stdout(out)?
+    }
+    0
+}
+
+priv fn cmd_check(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let venv = resolve_pip_venv(ctx)?
+    report_env(ctx, venv)
+
+    let dists = uv.install.installed_dists(venv)?
+    let env = uv.markers.linux_x86_64(venv.python_version)
+    let installed_vers: Map<str, str> = installed_version_map(dists)
+    let issues: Vec<str> = []
+
+    for d in dists {
+        for raw in d.requires_dist {
+            let parsed_opt: Option<uv.pep508.Requirement> = try {
+                Option.Some(uv.pep508.Requirement.parse(raw)?)
+            } catch {
+                uv.Error { .. } => .None,
+            }
+            let .Some(req) = parsed_opt else {
+                continue
+            }
+            if !uv.pep508.Requirement.evaluate(req, env, "") {
+                continue
+            }
+            match installed_vers.lookup(req.name) {
+                .None => {
+                    issues.push("The package `${d.name}` requires `${req.name}`, but it's not installed")
+                },
+                .Some(inst_ver_str) => {
+                    if !uv.pep440.Specifiers.is_empty(req.specifiers) {
+                        let parsed_ver: Option<uv.pep440.Version> = try {
+                            Option.Some(uv.pep440.Version.parse(inst_ver_str)?)
+                        } catch {
+                            uv.Error { .. } => .None,
+                        }
+                        if parsed_ver is .Some(v) {
+                            if !uv.pep440.Specifiers.contains_with_prereleases(req.specifiers, v, true) {
+                                let spec_s = uv.pep440.Specifiers.to_str(req.specifiers)
+                                issues.push("The package `${d.name}` requires `${req.name}$spec_s`, but `${inst_ver_str}` is installed")
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    if issues.is_empty() {
+        let n = dists.len()
+        let noun = if n == 1 { "package" } else { "packages" }
+        ctx.status("All installed packages are compatible ($n $noun checked)")
+        0
+    } else {
+        let n = issues.len()
+        let noun = if n == 1 { "incompatibility" } else { "incompatibilities" }
+        uv.cmd.eprintln_err("Found $n $noun")
+        for issue in issues {
+            uv.cmd.eprintln_err(issue)
+        }
+        1
+    }
 }

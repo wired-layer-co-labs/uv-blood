@@ -1,0 +1,135 @@
+namespace uv.cmd_python_tests
+
+priv fn run_python(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    let ctx = uv.cmd.Context.from_parsed(move parsed)
+    uv.cmd_python.run(ctx)?
+}
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+test "is_valid_pin_request accepts versions and paths and rejects junk" {
+    assert uv.cmd_python.is_valid_pin_request("3")
+    assert uv.cmd_python.is_valid_pin_request("3.12")
+    assert uv.cmd_python.is_valid_pin_request("3.14.10")
+    assert uv.cmd_python.is_valid_pin_request("cpython-3.12")
+    assert uv.cmd_python.is_valid_pin_request("/usr/bin/python3")
+    assert !uv.cmd_python.is_valid_pin_request("")
+    assert !uv.cmd_python.is_valid_pin_request("   ")
+    assert !uv.cmd_python.is_valid_pin_request("not-a-version")
+    assert !uv.cmd_python.is_valid_pin_request("3.12 extra")
+    assert !uv.cmd_python.is_valid_pin_request("1.2.3.4")
+}
+
+test "python dir honors UV_PYTHON_INSTALL_DIR, XDG_DATA_HOME, HOME, and --bin" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert run_python(["python", "dir"])? == 0
+        assert take_out()?.trim() == "/home/tester/.local/share/uv/python"
+
+        assert run_python(["python", "dir", "--bin"])? == 0
+        assert take_out()?.trim() == "/home/tester/.local/bin"
+
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg/data")
+        assert run_python(["python", "dir"])? == 0
+        assert take_out()?.trim() == "/xdg/data/uv/python"
+
+        std.sys.Env.Test.set("UV_PYTHON_INSTALL_DIR", "/custom/pythons")
+        assert run_python(["python", "dir"])? == 0
+        assert take_out()?.trim() == "/custom/pythons"
+    }
+}
+
+test "python pin writes, reads, validates, and removes .python-version" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        uv.make_dir_all("/proj")?
+
+        // Reading when absent returns exit 1
+        assert run_python(["--directory", "/proj", "python", "pin"])? == 1
+        let _ = take_err()?
+
+        // Invalid pin returns exit 2
+        assert run_python(["--directory", "/proj", "python", "pin", "bogus-ver"])? == 2
+        let _ = take_err()?
+
+        // Pin 3.12
+        assert run_python(["--directory", "/proj", "python", "pin", "3.12"])? == 0
+        assert take_out()?.trim() == "Pinned `.python-version` to `3.12`"
+        assert uv.read_text_file("/proj/.python-version")? == "3.12\n"
+
+        // Read back pin
+        assert run_python(["--directory", "/proj", "python", "pin"])? == 0
+        assert take_out()?.trim() == "3.12"
+
+        // Remove pin
+        assert run_python(["--directory", "/proj", "python", "pin", "--rm"])? == 0
+        assert take_out()?.trim() == "Removed `.python-version`"
+        assert !uv.file_exists("/proj/.python-version")?
+    }
+}
+
+test "python install and uninstall report unsupported with exit 2" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        assert run_python(["python", "install", "3.12"])? == 2
+        assert take_err()?.contains("not supported")
+        assert run_python(["python", "uninstall", "3.12"])? == 2
+        assert take_err()?.contains("not supported")
+    }
+}
+
+test "python find and list discover real host Python interpreters" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+    } {
+        let rc = run_python(["python", "find"])?
+        assert rc == 0
+        let py_path = take_out()?.trim()
+        assert !py_path.is_empty()
+
+        assert run_python(["python", "find", "--show-version"])? == 0
+        let py_ver = take_out()?.trim()
+        assert py_ver.starts_with("3.")
+
+        // Impossible version returns exit 1
+        assert run_python(["python", "find", "9.99"])? == 1
+        let _ = take_err()?
+
+        // list --only-installed finds at least one interpreter
+        assert run_python(["python", "list", "--only-installed"])? == 0
+        let list_out = take_out()?
+        assert list_out.contains("cpython-3.")
+
+        // list --output-format json returns JSON array
+        assert run_python(["python", "list", "--only-installed", "--output-format", "json"])? == 0
+        let json_out = take_out()?.trim()
+        assert json_out.starts_with("[") && json_out.ends_with("]")
+    }
+}
