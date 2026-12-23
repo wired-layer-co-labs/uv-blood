@@ -1,0 +1,178 @@
+{
+  "generated_at": "2026-12-23T18:04:38Z",
+  "environment": {
+    "cpu": "AMD Ryzen 7 3700U with Radeon Vega Mobile Gfx",
+    "cores": 8,
+    "os": "Linux 7.3.9-arch1-1 (x86_64)",
+    "python": "Python 3.12.8",
+    "blood_compiler": "blood 0.0.20 (#46d1449e, store vintage #c0ae8ad1)",
+    "real_uv": "uv 0.13.6 (x86_64-unknown-linux-gnu)",
+    "build_flags": "blood build --release uv.main"
+  },
+  "binary_size": {
+    "blood_bytes": 3778888,
+    "real_bytes": 37784096,
+    "blood_mb": 3.6,
+    "real_mb": 36.03,
+    "ratio": 10.0
+  },
+  "benchmarks": [
+    {
+      "category": "startup",
+      "id": "version-flag",
+      "label": "uv --version",
+      "detail": "cold process startup & exit",
+      "blood_ms": 4.27,
+      "real_ms": 15.5,
+      "blood_min_ms": 3.53,
+      "real_min_ms": 11.04,
+      "runs": 30,
+      "ratio": 3.63
+    },
+    {
+      "category": "startup",
+      "id": "help-flag",
+      "label": "uv --help",
+      "detail": "root CLI help render",
+      "blood_ms": 2.75,
+      "real_ms": 19.56,
+      "blood_min_ms": 2.29,
+      "real_min_ms": 13.89,
+      "runs": 30,
+      "ratio": 7.11
+    },
+    {
+      "category": "startup",
+      "id": "self-version",
+      "label": "uv self version",
+      "detail": "subcommand dispatch + version",
+      "blood_ms": 6.25,
+      "real_ms": 21.27,
+      "blood_min_ms": 3.59,
+      "real_min_ms": 15.54,
+      "runs": 30,
+      "ratio": 3.4
+    },
+    {
+      "category": "startup",
+      "id": "completion",
+      "label": "generate-shell-completion",
+      "detail": "bash completion script output",
+      "blood_ms": 3.44,
+      "real_ms": 37.79,
+      "blood_min_ms": 3.0,
+      "real_min_ms": 31.18,
+      "runs": 25,
+      "ratio": 10.99
+    },
+    {
+      "category": "project",
+      "id": "init",
+      "label": "uv init <dir>",
+      "detail": "scaffold new pyproject.toml project",
+      "blood_ms": 54.43,
+      "real_ms": 33.53,
+      "blood_min_ms": 45.85,
+      "real_min_ms": 29.93,
+      "runs": 15,
+      "ratio": 0.62
+    },
+    {
+      "category": "project",
+      "id": "version-read",
+      "label": "uv version --short",
+      "detail": "discover & parse pyproject.toml",
+      "blood_ms": 7.48,
+      "real_ms": 20.67,
+      "blood_min_ms": 5.4,
+      "real_min_ms": 16.37,
+      "runs": 25,
+      "ratio": 2.76
+    },
+    {
+      "category": "project",
+      "id": "version-bump",
+      "label": "uv version --bump patch --dry-run",
+      "detail": "PEP 440 parse & bump",
+      "blood_ms": 7.86,
+      "real_ms": 20.79,
+      "blood_min_ms": 7.01,
+      "real_min_ms": 15.47,
+      "runs": 25,
+      "ratio": 2.65
+    },
+    {
+      "category": "project",
+      "id": "tree",
+      "label": "uv tree",
+      "detail": "render 6-package dependency tree",
+      "blood_ms": 7.49,
+      "real_ms": 25.86,
+      "blood_min_ms": 4.46,
+      "real_min_ms": 18.83,
+      "runs": 20,
+      "ratio": 3.45
+    },
+    {
+      "category": "project",
+      "id": "export",
+      "label": "uv export --format requirements-txt",
+      "detail": "export locked deps + sha256 hashes",
+      "blood_ms": 11.55,
+      "real_ms": 22.73,
+      "blood_min_ms": 7.55,
+      "real_min_ms": 18.4,
+      "runs": 20,
+      "ratio": 1.97
+    },
+    {
+      "category": "resolve",
+      "id": "lock-check",
+      "label": "uv lock --check",
+      "detail": "verify lockfile matches pyproject",
+      "blood_ms": 127.56,
+      "real_ms": 24.46,
+      "blood_min_ms": 105.14,
+      "real_min_ms": 17.45,
+      "runs": 15,
+      "ratio": 0.19
+    },
+    {
+      "category": "resolve",
+      "id": "lock-offline",
+      "label": "uv lock --offline (6 pkgs)",
+      "detail": "resolve six + requests from warm cache",
+      "blood_ms": 123.31,
+      "real_ms": 28.26,
+      "blood_min_ms": 114.09,
+      "real_min_ms": 20.82,
+      "runs": 15,
+      "ratio": 0.23
+    },
+    {
+      "category": "resolve",
+      "id": "sync-noop",
+      "label": "uv sync --offline (audit)",
+      "detail": "verify synced 6-pkg .venv",
+      "blood_ms": 7.01,
+      "real_ms": 21.97,
+      "blood_min_ms": 5.75,
+      "real_min_ms": 19.93,
+      "runs": 15,
+      "ratio": 3.13
+    },
+    {
+      "category": "resolve",
+      "id": "sync-fresh",
+      "label": "uv sync --offline (fresh .venv)",
+      "detail": "create .venv + extract 6 wheels from cache",
+      "blood_ms": 4084.24,
+      "real_ms": 48.72,
+      "blood_min_ms": 563.28,
+      "real_min_ms": 44.71,
+      "runs": 5,
+      "ratio": 0.01
+    }
+  ],
+  "methodology": "Measured locally on idle scratch directories with isolated UV_CACHE_DIR, NO_COLOR=1, UV_NO_PROGRESS=1. Warmup iterations discarded; reported values are medians of repeated subprocess runs via Python time.perf_counter(). Real PyPI packages (six + requests + transitive deps = 6 packages) pre-cached before offline resolve/sync runs."
+}
