@@ -136,7 +136,9 @@ priv fn dispatch_inner(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
         "python" => uv.cmd_python.run(ctx)?,
         "tool" => uv.cmd_tool.run(ctx)?,
         "cache" => uv.cmd_cache.run(ctx)?,
-        "auth" | "build" | "publish" | "format" | "check" | "audit" | "workspace" => {
+        "check" => uv.cmd_check.run(ctx)?,
+        "audit" => uv.cmd_audit.run(ctx)?,
+        "auth" | "build" | "publish" | "format" | "workspace" => {
             uv.cmd.fail_usage("`uv ${ctx.args.command}` is not supported in uv-blood yet")
         },
         _ => uv.cmd.fail_usage("unrecognized subcommand '${ctx.args.command}'"),

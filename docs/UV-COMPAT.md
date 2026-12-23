@@ -42,6 +42,8 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `src/cmd_tool.blood` | `uv.cmd_tool` | **Implemented** | `tool` (`run`, `install`, `list`, `uninstall`, `dir`) with `entry_points.txt` console script wrappers and shims. |
 | `src/cmd_cache.blood` | `uv.cmd_cache` | **Implemented** | `cache` (`dir`, `size`, `clean`, `prune`). |
 | `src/cmd_misc.blood` | `uv.cmd_misc` | **Implemented** | `self version`, honest `self update`, `help`, `generate-shell-completion`. |
+| `src/cmd_check.blood` | `uv.cmd_check` | **Implemented** | `check` — validates `pyproject.toml`, `uv.lock` consistency, and installed environment dependency constraints. |
+| `src/cmd_audit.blood` | `uv.cmd_audit` | **Implemented** | `audit` — audits project/lockfile dependencies against OSV vulnerability advisories (text/json, `--ignore`, `--output-file`, `--offline`). |
 
 ---
 
@@ -63,8 +65,8 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `uv build` | **Unsupported** | Pending separate handler branch (`wt/cmd-build`). |
 | `uv publish` | **Unsupported** | Pending separate handler branch (`wt/cmd-publish-auth`). |
 | `uv format` | **Unsupported** | Pending separate handler branch (`wt/cmd-workspace-format`). |
-| `uv check` | **Unsupported** | Pending separate handler branch (`wt/cmd-check-audit`). |
-| `uv audit` | **Unsupported** | Pending separate handler branch (`wt/cmd-check-audit`). |
+| `uv check` | **Implemented** | Validates `pyproject.toml`, `uv.lock`, and installed environment dependency consistency (`src/cmd_check.blood`). |
+| `uv audit` | **Implemented** | Audits project/lockfile packages against OSV advisories (`--format`, `-o/--output-file`, `--ignore`, `--offline`, `src/cmd_audit.blood`). |
 
 ### Virtual Environments
 
