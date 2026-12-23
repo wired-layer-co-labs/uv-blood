@@ -282,3 +282,291 @@ test "malformed TOML and invalid lockfile shapes fail uv.Error" {
     assert parse_fails("package = \"nope\"")
     assert parse_fails("[[package]]\nname = \"x\"")
 }
+
+test "parse real uv 0.13.6 lockfile shape with markers, metadata, groups, conflicts and upload-time" {
+    let text: str = r#"version = 1
+revision = 5
+requires-python = ">=3.11"
+resolution-markers = [
+    "python_full_version < '3.12'",
+    "python_full_version >= '3.12'",
+]
+conflicts = [[
+    { package = "demo", extra = "new" },
+    { package = "demo", extra = "old" },
+]]
+
+[options]
+exclude-newer = "2026-01-01T00:00:00Z"
+
+[options.exclude-newer-package]
+requests = "2026-01-01T00:00:00Z"
+
+[manifest]
+members = ["demo"]
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "urllib3", version = "1.26.20", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "urllib3", version = "2.8.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "requests", extra = ["socks"] },
+]
+
+[package.optional-dependencies]
+secure = [
+    { name = "certifi" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest", marker = "sys_platform == 'linux'" },
+]
+
+[package.group-requires-python]
+dev = ">=3.11"
+
+[package.metadata]
+requires-dist = [
+    { name = "certifi", marker = "extra == 'secure'", specifier = ">=2024" },
+    { name = "idna", extras = ["foo"], marker = "sys_platform == 'linux'", specifier = ">=3" },
+    { name = "requests", extras = ["socks"], specifier = ">=2.31" },
+    { name = "urllib3", marker = "python_version >= '3.11'" },
+    { name = "ext-lib", editable = "extlib" },
+]
+provides-extras = ["secure"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8" },
+]
+
+[[package]]
+name = "urllib3"
+version = "2.8.1"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version >= '3.12'",
+]
+sdist = { url = "https://files.pythonhosted.org/packages/urllib3-2.8.1.tar.gz", hash = "sha256:aaa", size = 538743, upload-time = "2026-12-15T06:58:42.355Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/urllib3-2.8.1-py3-none-any.whl", hash = "sha256:bbb", size = 137362, upload-time = "2026-12-15T06:58:41.065Z" },
+]
+
+[[package]]
+name = "requests"
+version = "2.34.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "urllib3", version = "2.8.1", source = { registry = "https://pypi.org/simple" } },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/requests-2.34.2.tar.gz", hash = "sha256:ccc", size = 142856 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/requests-2.34.2-py3-none-any.whl", hash = "sha256:ddd", size = 73075 },
+]
+
+[package.optional-dependencies]
+socks = [
+    { name = "pysocks" },
+]
+"#
+    let lock = uv.lockfile.parse_lockfile(text)?
+    assert lock.version == 1u64
+    assert lock.revision == 5u64
+    assert lock.requires_python is .Some(rp) && rp == ">=3.11"
+    assert lock.resolution_markers == ["python_full_version < '3.12'", "python_full_version >= '3.12'"]
+    assert lock.conflicts.len() == 1u64
+    let conflict_set = lock.conflicts[0]
+    assert conflict_set.len() == 2u64
+    assert conflict_set[0].package is .Some("demo")
+    assert conflict_set[0].extra is .Some("new")
+    assert lock.options is .Some(_)
+    assert lock.manifest is .Some(_)
+    assert lock.root_package() is .Some(ri) && ri == 0u64
+
+    let root = lock.packages[0]
+    assert root.name == "demo"
+    assert root.source == ""
+    assert root.source_detail is .None
+    assert root.dependencies == ["urllib3", "urllib3", "requests"]
+    assert root.dependency_details.len() == 3u64
+    let d0 = root.dependency_details[0]
+    assert d0.name == "urllib3"
+    assert d0.version is .Some(v0) && v0 == "1.26.20"
+    assert d0.marker is .Some(m0) && m0 == "python_full_version < '3.12'"
+    assert d0.source is .Some(s0) && s0.kind == "registry" && s0.value == "https://pypi.org/simple"
+    let d2 = root.dependency_details[2]
+    assert d2.name == "requests"
+    assert d2.extra == ["socks"]
+
+    assert root.optional_dependencies.len() == 1u64
+    assert root.optional_dependencies[0].name == "secure"
+    assert root.optional_dependencies[0].dependencies[0].name == "certifi"
+    assert root.dev_dependencies.len() == 1u64
+    assert root.dev_dependencies[0].name == "dev"
+    assert root.dev_dependencies[0].dependencies[0].marker is .Some(dm) && dm == "sys_platform == 'linux'"
+    assert root.group_requires_python.len() == 1u64
+    assert root.group_requires_python[0].group == "dev"
+    assert root.group_requires_python[0].specifier == ">=3.11"
+
+    let .Some(md) = root.metadata else {
+        assert false
+        return
+    }
+    assert md.requires_dist.len() == 5u64
+    let r1 = md.requires_dist[1]
+    assert r1.name == "idna"
+    assert r1.extras == ["foo"]
+    assert r1.marker is .Some(rm1) && rm1 == "sys_platform == 'linux'"
+    assert r1.specifier is .Some(rs1) && rs1 == ">=3"
+    let r4 = md.requires_dist[4]
+    assert r4.name == "ext-lib"
+    assert r4.editable is .Some(ed) && ed == "extlib"
+    assert md.provides_extras == ["secure"]
+    assert md.requires_dev.len() == 1u64
+    assert md.requires_dev[0].name == "dev"
+    assert md.requires_dev[0].requirements[0].name == "pytest"
+    assert md.requires_dev[0].requirements[0].specifier is .Some(pv) && pv == ">=8"
+
+    let urllib3 = lock.packages[1]
+    assert urllib3.resolution_markers == ["python_full_version >= '3.12'"]
+    assert urllib3.sdist is .Some(us) && us.upload_time is .Some(ut) && ut == "2026-12-15T06:58:42.355Z"
+    assert urllib3.wheels[0].upload_time is .Some(wt) && wt == "2026-12-15T06:58:41.065Z"
+
+    let requests = lock.packages[2]
+    assert requests.optional_dependencies.len() == 1u64
+    assert requests.optional_dependencies[0].name == "socks"
+    assert requests.sdist is .Some(rs) && rs.upload_time is .None
+    assert requests.wheels[0].upload_time is .None
+
+    let rendered = uv.lockfile.render_lockfile(lock)
+    assert rendered.contains("revision = 5")
+    assert rendered.contains("conflicts = [[")
+    assert rendered.contains("resolution-markers = [")
+    assert rendered.contains("upload-time = \"2026-12-15T06:58:42.355Z\"")
+    assert rendered.contains("extra = [\"socks\"]")
+    assert rendered.contains("[package.metadata.requires-dev]")
+    assert rendered.contains("[options.exclude-newer-package]")
+    assert rendered.contains("[manifest]")
+    let reparsed = uv.lockfile.parse_lockfile(rendered)?
+    assert reparsed == lock
+    assert uv.lockfile.render_lockfile(reparsed) == rendered
+}
+
+test "parse and render all source variants and preserve unknown fields" {
+    let text: str = r#"version = 1
+revision = 5
+
+[[package]]
+name = "root"
+version = "0.1.0"
+source = { virtual = "." }
+unknown-package-key = "kept"
+
+[[package]]
+name = "reg"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "edit-lib"
+version = "0.2.0"
+source = { editable = "libs/edit" }
+
+[[package]]
+name = "dir-lib"
+version = "0.3.0"
+source = { directory = "libs/dir" }
+
+[[package]]
+name = "path-lib"
+version = "0.4.0"
+source = { path = "wheels/path_lib-0.4.0-py3-none-any.whl" }
+
+[[package]]
+name = "git-lib"
+version = "0.5.0"
+source = { git = "https://github.com/example/git-lib.git?tag=v0.5.0#abcdef" }
+
+[[package]]
+name = "url-lib"
+version = "0.6.0"
+source = { url = "https://example.com/url_lib-0.6.0-py3-none-any.whl" }
+"#
+    let lock = uv.lockfile.parse_lockfile(text)?
+    assert lock.packages.len() == 7u64
+    assert lock.root_package() is .Some(ri) && ri == 0u64
+    assert lock.packages[0].source_detail is .None
+    assert lock.packages[0].extra_fields.len() == 1u64
+    assert lock.packages[0].extra_fields[0].key == "unknown-package-key"
+    assert lock.packages[1].source == "https://pypi.org/simple"
+    assert lock.packages[1].source_detail is .None
+
+    let edit = lock.packages[2]
+    assert edit.source == ""
+    assert edit.source_detail is .Some(es) && es.kind == "editable" && es.value == "libs/edit"
+    let dir = lock.packages[3]
+    assert dir.source == ""
+    assert dir.source_detail is .Some(ds) && ds.kind == "directory" && ds.value == "libs/dir"
+    let path = lock.packages[4]
+    assert path.source == ""
+    assert path.source_detail is .Some(ps) && ps.kind == "path" && ps.value == "wheels/path_lib-0.4.0-py3-none-any.whl"
+    let git = lock.packages[5]
+    assert git.source == ""
+    assert git.source_detail is .Some(gs) && gs.kind == "git" && gs.value == "https://github.com/example/git-lib.git?tag=v0.5.0#abcdef"
+    let url = lock.packages[6]
+    assert url.source == ""
+    assert url.source_detail is .Some(us) && us.kind == "url" && us.value == "https://example.com/url_lib-0.6.0-py3-none-any.whl"
+
+    let rendered = uv.lockfile.render_lockfile(lock)
+    assert rendered.contains("source = { editable = \"libs/edit\" }")
+    assert rendered.contains("source = { directory = \"libs/dir\" }")
+    assert rendered.contains("source = { path = \"wheels/path_lib-0.4.0-py3-none-any.whl\" }")
+    assert rendered.contains("source = { git = \"https://github.com/example/git-lib.git?tag=v0.5.0#abcdef\" }")
+    assert rendered.contains("source = { url = \"https://example.com/url_lib-0.6.0-py3-none-any.whl\" }")
+    assert rendered.contains("unknown-package-key = \"kept\"")
+    let reparsed = uv.lockfile.parse_lockfile(rendered)?
+    assert reparsed == lock
+    assert uv.lockfile.render_lockfile(reparsed) == rendered
+}
+
+test "string extra form is parsed canonically and metadata unknown fields round-trip" {
+    let text: str = r#"version = 1
+revision = 3
+
+[[package]]
+name = "legacy"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "certifi", extra = "secure" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "certifi", specifier = ">=2024" }]
+provides-extras = ["secure"]
+custom-metadata = "kept"
+
+[package.metadata.custom-table]
+enabled = true
+count = 2
+"#
+    let lock = uv.lockfile.parse_lockfile(text)?
+    let root = lock.packages[0]
+    assert root.dependency_details[0].extra == ["secure"]
+    let .Some(md) = root.metadata else {
+        assert false
+        return
+    }
+    assert md.provides_extras == ["secure"]
+    assert md.extra_fields.len() == 2u64
+    let rendered = uv.lockfile.render_lockfile(lock)
+    assert rendered.contains("extra = [\"secure\"]")
+    assert rendered.contains("custom-metadata = \"kept\"")
+    assert rendered.contains("[package.metadata.custom-table]")
+    let reparsed = uv.lockfile.parse_lockfile(rendered)?
+    assert reparsed == lock
+    assert uv.lockfile.render_lockfile(reparsed) == rendered
+}
