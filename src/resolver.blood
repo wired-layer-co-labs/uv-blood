@@ -8,6 +8,9 @@ pub struct ResolveOptions {
     pub python_full_version: str,
     pub allow_prereleases: bool,
     pub root_extras: Vec<str>,
+    pub extra_index_urls: Vec<str> = [],
+    pub find_links: Vec<str> = [],
+    pub no_index: bool = false,
 }
 
 pub struct ResolvedPackage {
@@ -64,6 +67,7 @@ priv struct ResolveCache {
     indexes: Map<str, uv.index.PackageIndex>,
     candidates: Map<str, Vec<VersionCandidate>>,
     metadata: Map<str, uv.metadata.DistMetadata>,
+    find_links: uv.find_links.FindLinks,
     steps: u64,
 }
 
@@ -358,6 +362,73 @@ priv fn build_candidates(
     result
 }
 
+priv fn fetch_combined_index(
+    pkg_name: str,
+    local_links: uv.find_links.FindLinks,
+    opts: ResolveOptions,
+) -> uv.index.PackageIndex needs { http.Client, std.sys.Fs } fails { uv.Error } {
+    let local_files = uv.find_links.entries_for(local_links, pkg_name)
+    let remote_files: Vec<uv.index.FileEntry> = []
+    let primary_err: Option<str> = .None
+    let api_version = ""
+
+    if !opts.no_index {
+        let urls: Vec<str> = []
+        if !opts.index_url.is_empty() {
+            urls.push(opts.index_url.clone())
+        }
+        for u in opts.extra_index_urls {
+            if !u.is_empty() && !urls.contains(u) {
+                urls.push(u.clone())
+            }
+        }
+        for idx_url in urls {
+            let fetched_opt: Option<uv.index.PackageIndex> = try {
+                Option.Some(uv.index.fetch_package(idx_url, pkg_name, opts.cache_root, opts.offline)?)
+            } catch {
+                uv.Error { message } => {
+                    if primary_err is .None {
+                        primary_err = .Some(message)
+                    }
+                    .None
+                },
+            }
+            if fetched_opt is .Some(idx) {
+                if api_version.is_empty() {
+                    api_version = idx.api_version.clone()
+                }
+                for f in idx.files {
+                    let dup = false
+                    for existing in remote_files {
+                        if existing.filename == f.filename {
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup {
+                        remote_files.push(f.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    let merged = uv.find_links.merge_package_files(remote_files, local_files)
+    if merged.is_empty() {
+        if opts.no_index {
+            fail uv.Error { message: "package '$pkg_name' not found in --find-links (--no-index is set)" }
+        }
+        if primary_err is .Some(msg) {
+            fail uv.Error { message: msg }
+        }
+    }
+    uv.index.PackageIndex {
+        name: pkg_name.clone(),
+        files: merged,
+        api_version,
+    }
+}
+
 priv fn get_candidates(
     pkg_name: str,
     mut cache: ResolveCache,
@@ -370,7 +441,7 @@ priv fn get_candidates(
     let index = match cache.indexes.get_cloned_str(pkg_name) {
         .Some(idx) => idx,
         .None => {
-            let fetched = uv.index.fetch_package(opts.index_url, pkg_name, opts.cache_root, opts.offline)?
+            let fetched = fetch_combined_index(pkg_name, cache.find_links, opts)?
             cache.indexes.insert(pkg_name.clone(), fetched.clone())
             fetched
         },
@@ -911,10 +982,17 @@ pub fn resolve(
         return Resolution { packages: [] }
     }
 
+    let scanned_links = if opts.find_links.is_empty() {
+        uv.find_links.FindLinks { entries: [] }
+    } else {
+        uv.find_links.scan(opts.find_links)?
+    }
+
     let cache = ResolveCache {
         indexes: Map.new(),
         candidates: Map.new(),
         metadata: Map.new(),
+        find_links: scanned_links,
         steps: 0,
     }
 

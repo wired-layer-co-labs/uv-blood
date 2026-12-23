@@ -726,6 +726,9 @@ priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool,
             python_full_version: move py_full,
             allow_prereleases: allow_pre,
             root_extras: ctx.args.option_values("--extra"),
+            extra_index_urls: ctx.extra_index_urls.clone(),
+            find_links: ctx.find_links.clone(),
+            no_index: ctx.no_index,
         }
         let res = uv.resolver.resolve(reqs, opts)?
         for rp in res.packages {
@@ -1732,6 +1735,9 @@ priv fn prepare_script_venv(
         python_full_version: py_ver.clone(),
         allow_prereleases: ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow",
         root_extras: [],
+        extra_index_urls: ctx.extra_index_urls.clone(),
+        find_links: ctx.find_links.clone(),
+        no_index: ctx.no_index,
     }
     let res = uv.resolver.resolve(reqs, opts)?
 

@@ -337,7 +337,7 @@ priv fn command(name: str, flags: Vec<FlagSpec>, subcommands: Vec<SubcommandSpec
 priv fn run_flags() -> Vec<FlagSpec> {
     flags_with(
         [
-            vflag("--with"),
+            svflag("--with", "-w"),
             vflag("--with-editable"),
             vflag("--with-requirements"),
             vflag("--env-file"),
@@ -707,10 +707,11 @@ pub fn command_specs() -> Vec<CommandSpec> {
                         vflag("--format"),
                         svflag("--output-file", "-o"),
                         vflag("--ignore"),
+                        vflag("--ignore-until-fixed"),
                         vflag("--service-url"),
                         vflag("--service-format"),
                     ],
-                    [flag("--fix")],
+                    [flag("--fix"), flag("--all")],
                 ),
             ),
         ],
@@ -806,6 +807,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
                 flag("--wheel"),
                 flag("--all-packages"),
                 flag("--no-create-gitignore"),
+                flag("--force-pep517"),
             ],
         ),
         [],
@@ -853,7 +855,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
         "self",
         flags_with([], []),
         [
-            sub("update", flags_with([], [flag("--preview"), flag("--dry-run"), flag("--force")])),
+            sub("update", flags_with([svflag("--token", "-t")], [flag("--preview"), flag("--dry-run"), flag("--force")])),
             sub("version", flags_with([], [flag("--short")])),
         ],
     ))

@@ -75,6 +75,56 @@ pub fn resolve_path(base: str, rel: str) -> str {
     }
 }
 
+priv fn env_bool_opt(name: str) -> Option<bool> needs { std.sys.Env } {
+    match uv.env_var(name) {
+        .Some(raw) => {
+            let v = std.text.ascii_lower_str(raw.trim())
+            if v.is_empty() {
+                .None
+            } else if v == "1" || v == "true" || v == "yes" || v == "on" {
+                .Some(true)
+            } else if v == "0" || v == "false" || v == "no" || v == "off" {
+                .Some(false)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn push_unique_str(mut out: Vec<str>, item: str) {
+    let trimmed = item.trim().clone()
+    if trimmed.is_empty() {
+        return
+    }
+    if !out.contains(trimmed) {
+        out.push(trimmed)
+    }
+}
+
+priv fn normalize_find_link(cwd: str, raw: str) -> str {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() || trimmed.contains("://") {
+        trimmed
+    } else {
+        resolve_path(cwd, trimmed)
+    }
+}
+
+priv fn parse_find_links_env(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        for tok in part.split(" ") {
+            let trimmed = tok.trim().clone()
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+        }
+    }
+    out
+}
+
 priv fn build_context(move args: uv.cli.ParsedArgs, cfg: uv.config.ConfigData, cwd: str) -> Context needs { std.sys.Env } {
     // Precedence: CLI flags > UV_* env vars > config files > defaults.
     let settings = uv.settings.default_settings()
@@ -117,6 +167,17 @@ priv fn build_context(move args: uv.cli.ParsedArgs, cfg: uv.config.ConfigData, c
         settings = settings.with_flag_cache_dir(nocache_temp_dir())
     }
 
+    let no_index = if args.has_option("--no-index") {
+        true
+    } else {
+        match env_bool_opt("UV_NO_INDEX") {
+            .Some(v) => v,
+            .None => cfg.no_index ?? false,
+        }
+    }
+
+    let cli_indexes = args.option_values("--index")
+    let cfg_default_index = uv.config.effective_default_index(cfg)
     let index_url = match args.option_value("--index-url") {
         .Some(u) => u,
         .None => match args.option_value("--default-index") {
@@ -125,16 +186,56 @@ priv fn build_context(move args: uv.cli.ParsedArgs, cfg: uv.config.ConfigData, c
                 .Some(u) => if !u.is_empty() {
                     u
                 } else {
-                    uv.config.effective_index_url(cfg) ?? uv.index.default_index_url()
+                    match uv.env_var("UV_DEFAULT_INDEX") {
+                        .Some(du) => if !du.is_empty() { du } else { cfg_default_index ?? uv.index.default_index_url() },
+                        .None => cfg_default_index ?? uv.index.default_index_url(),
+                    }
                 },
-                .None => uv.config.effective_index_url(cfg) ?? uv.index.default_index_url(),
+                .None => match uv.env_var("UV_DEFAULT_INDEX") {
+                    .Some(du) => if !du.is_empty() { du } else { cfg_default_index ?? uv.index.default_index_url() },
+                    .None => cfg_default_index ?? uv.index.default_index_url(),
+                },
             },
         },
     }
 
-    let extra_index_urls = args.option_values("--extra-index-url")
-    let find_links = args.option_values("--find-links")
-    let no_index = args.has_option("--no-index")
+    let extra_index_urls: Vec<str> = []
+    for u in args.option_values("--extra-index-url") {
+        if u != index_url {
+            push_unique_str(mut extra_index_urls, u)
+        }
+    }
+    for raw_idx in cli_indexes {
+        // `--index` may be `[name=]url`
+        let url_only = try {
+            let p = std.text.split_once(raw_idx, "=")?
+            if p.after.contains("://") { p.after } else { raw_idx.clone() }
+        } catch {
+            NotFound => raw_idx.clone(),
+        }
+        if url_only != index_url {
+            push_unique_str(mut extra_index_urls, url_only)
+        }
+    }
+    for entry in uv.config.index_entries(cfg) {
+        if !entry.explicit && entry.url != index_url {
+            push_unique_str(mut extra_index_urls, entry.url)
+        }
+    }
+
+    let find_links: Vec<str> = []
+    for fl in args.option_values("--find-links") {
+        push_unique_str(mut find_links, normalize_find_link(cwd, fl))
+    }
+    if uv.env_var("UV_FIND_LINKS") is .Some(env_fl) {
+        for fl in parse_find_links_env(env_fl) {
+            push_unique_str(mut find_links, normalize_find_link(cwd, fl))
+        }
+    }
+    for fl in uv.config.effective_find_links(cfg) {
+        push_unique_str(mut find_links, normalize_find_link(cwd, fl))
+    }
+
     let color = use_color(args.globals.color)
 
     Context {

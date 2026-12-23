@@ -360,6 +360,9 @@ priv fn cmd_compile(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, 
         python_full_version: py_ver,
         allow_prereleases: allow_pre,
         root_extras: ctx.args.option_values("--extra"),
+        extra_index_urls: ctx.extra_index_urls.clone(),
+        find_links: ctx.find_links.clone(),
+        no_index: ctx.no_index,
     }
     let res = uv.resolver.resolve(reqs, opts)?
 
@@ -519,6 +522,9 @@ priv fn cmd_install(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, 
             python_full_version: venv.python_version.clone(),
             allow_prereleases: allow_pre,
             root_extras: ctx.args.option_values("--extra"),
+            extra_index_urls: ctx.extra_index_urls.clone(),
+            find_links: ctx.find_links.clone(),
+            no_index: ctx.no_index,
         }
         let res = uv.resolver.resolve(reqs, opts)?
         let rcount = res.packages.len()
@@ -638,6 +644,9 @@ priv fn cmd_sync(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
         python_full_version: venv.python_version.clone(),
         allow_prereleases: allow_pre,
         root_extras: ctx.args.option_values("--extra"),
+        extra_index_urls: ctx.extra_index_urls.clone(),
+        find_links: ctx.find_links.clone(),
+        no_index: ctx.no_index,
     }
     let res = uv.resolver.resolve(reqs, opts)?
 
