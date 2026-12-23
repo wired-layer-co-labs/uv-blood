@@ -279,9 +279,13 @@ priv fn credential_label(service: str, username: Option<str>) -> str {
     }
 }
 
-priv fn missing_service() -> u8 needs { std.sys.Stdio } {
+priv fn missing_service(sub: str) -> u8 needs { std.sys.Stdio } {
     uv.cmd.eprintln_err("error: the following required arguments were not provided:")
     uv.cmd.eprintln_err("  <SERVICE>")
+    uv.cmd.eprintln_err("")
+    uv.cmd.eprintln_err("Usage: uv auth $sub <SERVICE>")
+    uv.cmd.eprintln_err("")
+    uv.cmd.eprintln_err("For more information, try '--help'.")
     2
 }
 
@@ -366,7 +370,7 @@ priv fn cmd_token(args: uv.cli.ParsedArgs, service_raw: str) -> u8 needs { std.s
         .None => {
             let label = credential_label(service, username_opt)
             uv.cmd.eprintln_err("error: Failed to fetch credentials for `$label`")
-            1
+            2
         },
     }
 }
@@ -382,7 +386,7 @@ priv fn cmd_logout(args: uv.cli.ParsedArgs, service_raw: str) -> u8 needs { std.
     let label = credential_label(service, username_opt)
     if !removed {
         uv.cmd.eprintln_err("error: No matching entry found for `$label`")
-        return 1
+        return 2
     }
     write_credentials_file(credentials_path(), credentials_dir(), render_credentials(remaining))?
     if !args.globals.quiet {
@@ -419,19 +423,19 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         "dir" => cmd_dir()?,
         "login" => {
             if rest.is_empty() {
-                return missing_service()
+                return missing_service("login")
             }
             cmd_login(ctx.args, rest[0].clone())?
         },
         "token" => {
             if rest.is_empty() {
-                return missing_service()
+                return missing_service("token")
             }
             cmd_token(ctx.args, rest[0].clone())?
         },
         "logout" => {
             if rest.is_empty() {
-                return missing_service()
+                return missing_service("logout")
             }
             cmd_logout(ctx.args, rest[0].clone())?
         },

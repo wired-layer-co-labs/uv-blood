@@ -179,7 +179,7 @@ test "auth login, token, logout preserve multiple services and report missing en
         assert uv.cmd_auth.run(ctx_out)? == 0
         assert take_err()?.contains("Removed credentials for https://other.example/")
         let ctx_missing_tok = auth_ctx(Option.Some("token"), ["other.example"], [])
-        assert uv.cmd_auth.run(ctx_missing_tok)? == 1
+        assert uv.cmd_auth.run(ctx_missing_tok)? == 2
         assert take_err()?.contains("Failed to fetch credentials for `https://other.example/`")
         let ctx_tok_still = auth_ctx(Option.Some("token"), ["pypi.org"], [])
         assert uv.cmd_auth.run(ctx_tok_still)? == 0
@@ -189,12 +189,12 @@ test "auth login, token, logout preserve multiple services and report missing en
         assert uv.cmd_auth.run(ctx_out2)? == 0
         assert take_err()?.contains("Removed credentials for https://pypi.org/")
         let ctx_tok_gone = auth_ctx(Option.Some("token"), ["pypi.org"], [])
-        assert uv.cmd_auth.run(ctx_tok_gone)? == 1
+        assert uv.cmd_auth.run(ctx_tok_gone)? == 2
         assert take_err()?.contains("Failed to fetch credentials for `https://pypi.org/`")
 
-        // Logout of a missing service fails with exit 1.
+        // Logout of a missing stored service fails with exit 2 (matching real uv).
         let ctx_logout_missing = auth_ctx(Option.Some("logout"), ["missing.example"], [])
-        assert uv.cmd_auth.run(ctx_logout_missing)? == 1
+        assert uv.cmd_auth.run(ctx_logout_missing)? == 2
         assert take_err()?.contains("No matching entry found for `https://missing.example/`")
 
         // Non-interactive login requirements report clear usage errors.
@@ -206,6 +206,12 @@ test "auth login, token, logout preserve multiple services and report missing en
         assert take_err()?.contains("No password provided")
         let ctx_noservice = auth_ctx(Option.Some("login"), [], [("--token", "tok")])
         assert uv.cmd_auth.run(ctx_noservice)? == 2
+        assert take_err()?.contains("<SERVICE>")
+        let ctx_token_noservice = auth_ctx(Option.Some("token"), [], [])
+        assert uv.cmd_auth.run(ctx_token_noservice)? == 2
+        assert take_err()?.contains("<SERVICE>")
+        let ctx_logout_noservice = auth_ctx(Option.Some("logout"), [], [])
+        assert uv.cmd_auth.run(ctx_logout_noservice)? == 2
         assert take_err()?.contains("<SERVICE>")
 
         // Token `-` reads the secret from stdin.
