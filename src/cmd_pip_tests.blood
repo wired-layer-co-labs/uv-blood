@@ -233,11 +233,23 @@ test "pip install, list, freeze, show, tree, check, sync, and uninstall end-to-e
         let show_miss = take_err()?
         assert show_miss.contains("Package(s) not found for: no-such-pkg")
 
-        // tree
+        // tree (text + --format json + invalid format)
         assert run_pip(["pip", "tree"])? == 0
         let tree_out = take_out()?
         assert tree_out.contains("app-pkg v1.2.0\n")
         assert tree_out.contains("└── dep-lib v0.5.0\n")
+        let _ = take_err()?
+
+        assert run_pip(["pip", "tree", "--format", "json"])? == 0
+        let tree_json = take_out()?
+        let _ = take_err()?
+        let tj_bytes: [u8] = tree_json
+        let tj_root = std.json.Cursor.new(tj_bytes)
+        assert !tj_root.field("inverted")?.as_bool()?
+        let tj_res = tj_root.field("resolution")?
+        assert tj_res.field("app-pkg==1.2.0")?.field("version")?.as_str()? == "1.2.0"
+
+        assert run_pip(["pip", "tree", "--format", "xml"])? == 2
         let _ = take_err()?
 
         // check passes when all deps satisfied
