@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.13.6); tag must already exist"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.20"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "${INPUT_TAG:-}" ]; then
+              TAG="$INPUT_TAG"
+            else
+              pkg_version="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+              TAG="v${pkg_version}"
+            fi
+            git fetch --tags --force origin
+            case "$TAG" in
+              v[0-9]*) ;;
+              *) echo "::error::invalid release tag: ${TAG} (expected vX.Y.Z)"; exit 1 ;;
+            esac
+            case "$TAG" in
+              *[!0-9A-Za-z.+-]*) echo "::error::invalid release tag: ${TAG}"; exit 1 ;;
+            esac
+            git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || {
+              echo "::error::tag ${TAG} does not exist; push the tag first"
+              exit 1
+            }
+            git checkout --detach "$TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::release tag must start with v and a digit: ${TAG}"; exit 1 ;;
+          esac
+          case "$TAG" in
+            *[!0-9A-Za-z.+-]*) echo "::error::invalid release tag: ${TAG}"; exit 1 ;;
+          esac
+          tag_version="${TAG#v}"
+
+          pkg_version="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+          cli_version="$(sed -n 's/^[[:space:]]*pub const UV_VERSION: str = "\([^"]*\)".*/\1/p' src/cmd.blood | head -n 1)"
+          [ -n "$pkg_version" ] || { echo "::error::package.blood has no version"; exit 1; }
+          [ -n "$cli_version" ] || { echo "::error::src/cmd.blood has no UV_VERSION"; exit 1; }
+          if [ "$pkg_version" != "$cli_version" ]; then
+            echo "::error::version mismatch: package.blood=${pkg_version}, uv.cmd.UV_VERSION=${cli_version}"
+            exit 1
+          fi
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "::error::tag version ${tag_version} does not match package/CLI version ${pkg_version}"
+            exit 1
+          fi
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "VERSION=${pkg_version}" >> "$GITHUB_ENV"
+          echo "Releasing ${TAG} (version ${pkg_version})"
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood/pkgs
+          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 30 --max-time 120 \
+            -o "$RUNNER_TEMP/blood-install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          blood --version | head -n 1 | grep -q "blood ${BLOOD_VERSION}"
+
+      - name: Check package
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check src/
+
+      - name: Run test suite
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood test src/*_tests.blood
+
+      - name: Build release binary
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          mkdir -p bin
+          blood build --release uv.main -o bin/uv
+
+      - name: Smoke test binary
+        run: |
+          set -euo pipefail
+          ./bin/uv --version
+          ./bin/uv --help >/dev/null
+          version_line="$(./bin/uv --version | head -n 1)"
+          test "$version_line" = "uv ${VERSION} (x86_64-unknown-linux-gnu)"
+
+      - name: Create release archive and checksums
+        run: |
+          set -euo pipefail
+          archive="uv-blood-${VERSION}-linux-x86_64.tar.gz"
+          stage="$RUNNER_TEMP/release-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/docs"
+          cp bin/uv "$stage/uv"
+          cp bin/uv "$stage/uvx"
+          chmod 0755 "$stage/uv" "$stage/uvx"
+          cp README.md CHANGELOG.md "$stage/"
+          cp docs/UV-COMPAT.md "$stage/docs/"
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='UTC 2026-12-23' \
+            -czf "$archive" -C "$stage" uv uvx README.md CHANGELOG.md docs/UV-COMPAT.md
+          sha256sum "$archive" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          tools/release-notes.sh CHANGELOG.md "$TAG" > release-notes.md
+          test -s release-notes.md
+          echo "--- release notes ---"
+          cat release-notes.md
+          echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          archive="$ARCHIVE"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$archive" SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$archive" SHA256SUMS.txt \
+              --title "uv-blood ${TAG}" \
+              --notes-file release-notes.md
+          fi
+          gh release view "$TAG" --json url,assets --jq '{url: .url, assets: [.assets[].name]}'
