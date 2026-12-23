@@ -88,6 +88,107 @@ test "discover merges user, pyproject.toml, uv.toml, UV_CONFIG_FILE, and explici
     }
 }
 
+test "ConfigData.parse parses uv.toml index config, find-links, no-index, and no-sources" {
+    let uv_toml = "default-index = \"https://default.example/simple\"\nfind-links = [\"./wheels\", \"file:///srv/packages\", \"https://files.example/links\"]\nno-index = false\nno-sources = true\n\n[[index]]\nname = \"internal\"\nurl = \"https://internal.example/simple\"\ndefault = true\nexplicit = false\n\n[[index]]\nname = \"pytorch\"\nurl = \"https://download.pytorch.org/whl/cpu\"\nexplicit = true\n\n[future]\nunknown = \"ignored\"\n"
+    let cfg = uv.config.ConfigData.parse(uv_toml, false)?
+    assert cfg.default_index == .Some("https://default.example/simple")
+    assert cfg.no_index == .Some(false)
+    assert cfg.no_sources == .Some(true)
+    assert cfg.find_links.len() == 3u64
+    assert cfg.find_links[0] == "./wheels"
+    assert cfg.find_links[1] == "file:///srv/packages"
+    assert cfg.find_links[2] == "https://files.example/links"
+    assert cfg.index.len() == 2u64
+    assert cfg.index[0].name == .Some("internal")
+    assert cfg.index[0].url == "https://internal.example/simple"
+    assert cfg.index[0].default
+    assert !cfg.index[0].explicit
+    assert cfg.index[1].name == .Some("pytorch")
+    assert cfg.index[1].url == "https://download.pytorch.org/whl/cpu"
+    assert !cfg.index[1].default
+    assert cfg.index[1].explicit
+
+    assert uv.config.effective_index_url(cfg) == .Some("https://default.example/simple")
+    assert uv.config.effective_default_index(cfg) == .Some("https://internal.example/simple")
+    let links = uv.config.effective_find_links(cfg)
+    assert links.len() == 3u64
+    assert links[0] == "./wheels"
+
+    let entries = uv.config.index_entries(cfg)
+    assert entries.len() == 2u64
+    assert entries[0].url == "https://internal.example/simple"
+    assert entries[0].default
+    assert entries[1].url == "https://download.pytorch.org/whl/cpu"
+    assert entries[1].explicit
+}
+
+test "ConfigData.parse parses pyproject [tool.uv] index config and respects no-index" {
+    let pyproject = "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[tool.uv]\nindex-url = \"https://legacy.example/simple\"\nfind-links = [\"./dist\"]\nno-index = true\n\n[[tool.uv.index]]\nname = \"team\"\nurl = \"https://team.example/simple\"\nexplicit = true\n"
+    let cfg = uv.config.ConfigData.parse(pyproject, true)?
+    assert cfg.index_url == .Some("https://legacy.example/simple")
+    assert cfg.no_index == .Some(true)
+    assert cfg.find_links.len() == 1u64
+    assert cfg.find_links[0] == "./dist"
+    assert cfg.index.len() == 1u64
+    assert cfg.index[0].name == .Some("team")
+    assert cfg.index[0].explicit
+    assert uv.config.effective_default_index(cfg) is .None
+    assert uv.config.index_entries(cfg).is_empty()
+    assert uv.config.effective_find_links(cfg).len() == 1u64
+
+    let py_default = "[tool.uv]\ndefault-index = \"https://py-default.example/simple\"\nfind-links = \"../wheels\"\n"
+    let cfg2 = uv.config.ConfigData.parse(py_default, true)?
+    assert uv.config.effective_default_index(cfg2) == .Some("https://py-default.example/simple")
+    assert uv.config.effective_find_links(cfg2).len() == 1u64
+    assert uv.config.effective_find_links(cfg2)[0] == "../wheels"
+    let implicit = uv.config.index_entries(cfg2)
+    assert implicit.len() == 1u64
+    assert implicit[0].url == "https://py-default.example/simple"
+    assert implicit[0].default
+    assert implicit[0].name is .None
+}
+
+test "ConfigData.merge replaces index arrays when overlay defines them" {
+    let pyproject = "[tool.uv]\ndefault-index = \"https://py-default.example/simple\"\nfind-links = [\"./py-wheels\"]\n[[tool.uv.index]]\nname = \"py\"\nurl = \"https://py.example/simple\"\n"
+    let uv_toml = "default-index = \"https://uv-default.example/simple\"\nfind-links = [\"./uv-wheels\"]\nno-sources = true\n[[index]]\nname = \"uv\"\nurl = \"https://uv.example/simple\"\ndefault = true\n"
+    let base = uv.config.ConfigData.parse(pyproject, true)?
+    let overlay = uv.config.ConfigData.parse(uv_toml, false)?
+    let merged = uv.config.ConfigData.merge(base, overlay)
+    assert merged.find_links.len() == 1u64
+    assert merged.find_links[0] == "./uv-wheels"
+    assert merged.index.len() == 1u64
+    assert merged.index[0].name == .Some("uv")
+    assert merged.no_sources == .Some(true)
+    assert uv.config.effective_default_index(merged) == .Some("https://uv.example/simple")
+    let entries = uv.config.index_entries(merged)
+    assert entries.len() == 1u64
+    assert entries[0].name == .Some("uv")
+}
+
+test "discover merges project uv.toml index settings over pyproject" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/dev/.xdg")
+        uv.make_dir_all("/repo/sub")?
+        uv.write_text_file(
+            "/repo/pyproject.toml",
+            "[project]\nname = \"demo\"\n[tool.uv]\nfind-links = [\"./py-wheels\"]\nindex-url = \"https://py.example/simple\"\n",
+        )?
+        uv.write_text_file(
+            "/repo/uv.toml",
+            "find-links = [\"./uv-wheels\"]\n[[index]]\nname = \"local\"\nurl = \"https://local.example/simple\"\ndefault = true\nexplicit = true\n",
+        )?
+        let cfg = uv.config.discover("/repo/sub", .None, false)?
+        assert cfg.find_links.len() == 1u64
+        assert cfg.find_links[0] == "./uv-wheels"
+        assert uv.config.effective_default_index(cfg) == .Some("https://local.example/simple")
+        let entries = uv.config.index_entries(cfg)
+        assert entries.len() == 1u64
+        assert entries[0].name == .Some("local")
+        assert entries[0].explicit
+    }
+}
+
 test "apply_with_env_precedence keeps UV_* env vars over config values" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("HOME", "/home/dev")

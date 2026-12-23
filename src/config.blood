@@ -11,6 +11,15 @@
 /// precedence over config files, and CLI flags applied afterwards take precedence over both.
 namespace uv.config
 
+/// One `[[index]]` table from `uv.toml` or `[tool.uv]` in `pyproject.toml`.
+@derive(std.Eq, std.Show)
+pub struct IndexEntry {
+    pub name: Option<str> = .None,
+    pub url: str,
+    pub default: bool = false,
+    pub explicit: bool = false,
+}
+
 @derive(std.Eq, std.Show)
 pub struct ConfigData {
     pub offline: Option<bool> = .None,
@@ -18,6 +27,10 @@ pub struct ConfigData {
     pub cache_dir: Option<str> = .None,
     pub index_url: Option<str> = .None,
     pub default_index: Option<str> = .None,
+    pub no_index: Option<bool> = .None,
+    pub find_links: Vec<str> = [],
+    pub no_sources: Option<bool> = .None,
+    pub index: Vec<IndexEntry> = [],
     pub python: Option<str> = .None,
     pub frozen: Option<bool> = .None,
     pub no_config: Option<bool> = .None,
@@ -40,7 +53,16 @@ priv fn pick_opt_str(base: Option<str>, overlay: Option<str>) -> Option<str> {
     if overlay.is_some() { overlay.clone() } else { base.clone() }
 }
 
-/// Merge two configs where non-`.None` fields in `overlay` override `base`.
+priv fn pick_vec_str(base: Vec<str>, overlay: Vec<str>) -> Vec<str> {
+    if overlay.is_empty() { base.clone() } else { overlay.clone() }
+}
+
+priv fn pick_index_entries(base: Vec<IndexEntry>, overlay: Vec<IndexEntry>) -> Vec<IndexEntry> {
+    if overlay.is_empty() { base.clone() } else { overlay.clone() }
+}
+
+/// Merge two configs where non-`.None`/non-empty fields in `overlay` override `base`.
+/// `find-links` and `[[index]]` lists are replaced wholesale when the overlay defines them.
 pub fn ConfigData.merge(base: ConfigData, overlay: ConfigData) -> ConfigData {
     ConfigData {
         offline: pick_opt_bool(base.offline, overlay.offline),
@@ -48,6 +70,10 @@ pub fn ConfigData.merge(base: ConfigData, overlay: ConfigData) -> ConfigData {
         cache_dir: pick_opt_str(base.cache_dir, overlay.cache_dir),
         index_url: pick_opt_str(base.index_url, overlay.index_url),
         default_index: pick_opt_str(base.default_index, overlay.default_index),
+        no_index: pick_opt_bool(base.no_index, overlay.no_index),
+        find_links: pick_vec_str(base.find_links, overlay.find_links),
+        no_sources: pick_opt_bool(base.no_sources, overlay.no_sources),
+        index: pick_index_entries(base.index, overlay.index),
         python: pick_opt_str(base.python, overlay.python),
         frozen: pick_opt_bool(base.frozen, overlay.frozen),
         no_config: pick_opt_bool(base.no_config, overlay.no_config),
@@ -68,6 +94,64 @@ priv fn parse_toml_with_label(text: str, label: str) -> toml.Value fails { uv.Er
     }
 }
 
+priv fn parse_find_links(table: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match table.get_array("find-links") {
+        .Some(items) => {
+            for item in items {
+                if item is toml.Value.Str { v: s } {
+                    let trimmed = s.trim().clone()
+                    if !trimmed.is_empty() {
+                        out.push(trimmed)
+                    }
+                }
+            }
+        },
+        .None => match table.get_str("find-links") {
+            .Some(s) => {
+                let trimmed = s.trim().clone()
+                if !trimmed.is_empty() {
+                    out.push(trimmed)
+                }
+            },
+            .None => {},
+        },
+    }
+    out
+}
+
+priv fn parse_index_entries(table: toml.Value) -> Vec<IndexEntry> {
+    let out: Vec<IndexEntry> = []
+    match table.get_array("index") {
+        .Some(items) => {
+            for item in items {
+                let .Some(url) = item.get_str("url") else {
+                    continue
+                }
+                let trimmed_url = url.trim().clone()
+                if trimmed_url.is_empty() {
+                    continue
+                }
+                let name: Option<str> = match item.get_str("name") {
+                    .Some(n) => {
+                        let trimmed = n.trim().clone()
+                        if trimmed.is_empty() { .None } else { .Some(trimmed) }
+                    },
+                    .None => .None,
+                }
+                out.push(IndexEntry {
+                    name,
+                    url: trimmed_url,
+                    default: item.get_bool("default") ?? false,
+                    explicit: item.get_bool("explicit") ?? false,
+                })
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
 priv fn extract_table_config(table: toml.Value) -> ConfigData {
     let py: Option<str> = match table.get_str("python") {
         .Some(v) => .Some(v),
@@ -79,6 +163,10 @@ priv fn extract_table_config(table: toml.Value) -> ConfigData {
         cache_dir: table.get_str("cache-dir"),
         index_url: table.get_str("index-url"),
         default_index: table.get_str("default-index"),
+        no_index: table.get_bool("no-index"),
+        find_links: parse_find_links(table),
+        no_sources: table.get_bool("no-sources"),
+        index: parse_index_entries(table),
         python: py,
         frozen: table.get_bool("frozen"),
         no_config: table.get_bool("no-config"),
@@ -279,4 +367,70 @@ pub fn effective_index_url(cfg: ConfigData) -> Option<str> {
     } else {
         cfg.index_url.clone()
     }
+}
+
+/// Effective default package index URL for `cfg`.
+///
+/// Precedence: an `[[index]]` entry with `default = true`, then `default-index`, then
+/// `index-url`. Returns `.None` when `no-index = true` or when no default is configured.
+pub fn effective_default_index(cfg: ConfigData) -> Option<str> {
+    if cfg.no_index == .Some(true) {
+        return .None
+    }
+    for entry in cfg.index {
+        if entry.default {
+            return .Some(entry.url.clone())
+        }
+    }
+    if cfg.default_index is .Some(u) {
+        .Some(u.clone())
+    } else {
+        cfg.index_url.clone()
+    }
+}
+
+/// Find-links locations (paths or `file://` URLs) configured in `cfg`.
+/// `no-index` does not disable find-links.
+pub fn effective_find_links(cfg: ConfigData) -> Vec<str> {
+    cfg.find_links.clone()
+}
+
+/// Ordered configured indexes for `cfg`.
+///
+/// Returns `[[index]]` entries in configuration order. When none of them is marked
+/// `default = true`, an implicit default entry synthesized from `default-index` or
+/// `index-url` is prepended. Returns an empty list when `no-index = true` or when no
+/// indexes are configured.
+pub fn index_entries(cfg: ConfigData) -> Vec<IndexEntry> {
+    if cfg.no_index == .Some(true) {
+        return []
+    }
+    let out: Vec<IndexEntry> = []
+    let has_default = false
+    for entry in cfg.index {
+        if entry.default {
+            has_default = true
+        }
+        out.push(entry.clone())
+    }
+    if !has_default {
+        let default_url: Option<str> = if cfg.default_index is .Some(u) {
+            .Some(u.clone())
+        } else {
+            cfg.index_url.clone()
+        }
+        if default_url is .Some(url) {
+            let entries: Vec<IndexEntry> = [IndexEntry {
+                name: .None,
+                url,
+                default: true,
+                explicit: false,
+            }]
+            for entry in out {
+                entries.push(entry.clone())
+            }
+            return entries
+        }
+    }
+    out
 }

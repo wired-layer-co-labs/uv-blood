@@ -1,0 +1,136 @@
+namespace uv.find_links_tests
+
+test "scan collects wheels and sdists with hashes, sizes, and file urls" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-find-links-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let wheels: str = "$root/wheels"
+        uv.make_dir_all(wheels.clone())?
+        uv.write_text_file("$wheels/Requests-2.0.0-py3-none-any.whl", "wheel")?
+        uv.write_text_file("$wheels/My-Package-1.2.3.tar.gz", "sdist")?
+        uv.write_text_file("$wheels/README.txt", "ignore me")?
+        uv.write_text_file("$wheels/not-a-dist.whl", "bad")?
+
+        let abs_wheels: str = std.path.resolve(wheels.clone())?
+        let links = uv.find_links.scan([wheels.clone()])?
+        assert links.entries.len() == 2u64
+
+        let first: uv.index.FileEntry = links.entries[0]
+        assert first.filename == "My-Package-1.2.3.tar.gz"
+        assert first.url == uv.index.path_to_file_url("$abs_wheels/My-Package-1.2.3.tar.gz")
+        assert first.url.starts_with("file:///")
+        assert first.hashes.len() == 1u64
+        assert first.hashes[0].algorithm == "sha256"
+        assert first.hashes[0].value == uv.index.sha256_hex("sdist")
+        assert first.size == .Some(5u64)
+        assert first.requires_python is .None
+        assert !first.yanked
+        assert first.metadata_url is .None
+
+        let second: uv.index.FileEntry = links.entries[1]
+        assert second.filename == "Requests-2.0.0-py3-none-any.whl"
+        assert second.url == uv.index.path_to_file_url("$abs_wheels/Requests-2.0.0-py3-none-any.whl")
+        assert second.hashes[0].value == uv.index.sha256_hex("wheel")
+        assert second.size == .Some(5u64)
+
+        let reqs = uv.find_links.entries_for(links, "Requests")
+        assert reqs.len() == 1u64
+        assert reqs[0].filename == "Requests-2.0.0-py3-none-any.whl"
+        let my = uv.find_links.entries_for(links, "my_package")
+        assert my.len() == 1u64
+        assert my[0].filename == "My-Package-1.2.3.tar.gz"
+        assert uv.find_links.entries_for(links, "other").is_empty()
+
+        // A file:// URL to the same directory scans identically.
+        let file_links = uv.find_links.scan([uv.index.path_to_file_url(abs_wheels.clone())])?
+        assert file_links.entries.len() == 2u64
+        assert file_links.entries[1].url == second.url
+    }
+}
+
+test "scan skips missing and non-directory paths and supports recursion" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-find-links-rec-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let missing: str = "$root/does-not-exist"
+        uv.make_dir_all("$root/sub")?
+        uv.make_dir_all("$root/.hidden")?
+        let top_file: str = "$root/demo_pkg-1.0.0-py3-none-any.whl"
+        uv.write_text_file(top_file.clone(), "top")?
+        uv.write_text_file("$root/sub/other_pkg-2.0.0.tar.gz", "nested")?
+        uv.write_text_file("$root/.hidden/hidden_pkg-3.0.0-py3-none-any.whl", "hidden")?
+
+        let missing_only = uv.find_links.scan([missing.clone()])?
+        assert missing_only.entries.is_empty()
+        let non_dir = uv.find_links.scan([top_file.clone()])?
+        assert non_dir.entries.is_empty()
+
+        let flat = uv.find_links.scan([missing.clone(), root.clone()])?
+        assert flat.entries.len() == 1u64
+        assert flat.entries[0].filename == "demo_pkg-1.0.0-py3-none-any.whl"
+
+        let rec = uv.find_links.scan_recursive([root.clone()])?
+        assert rec.entries.len() == 2u64
+        let names: Vec<str> = []
+        for e in rec.entries {
+            names.push(e.filename.clone())
+        }
+        assert names.contains_str("other_pkg-2.0.0.tar.gz")
+        assert !names.contains_str("hidden_pkg-3.0.0-py3-none-any.whl")
+    }
+}
+
+test "merge_package_files prefers local find-links entries and drops remote duplicates" {
+    let no_hashes: Vec<uv.index.FileHash> = []
+    let local_entry: uv.index.FileEntry = uv.index.FileEntry {
+        filename: "demo_pkg-1.0.0-py3-none-any.whl",
+        url: "file:///wheels/demo_pkg-1.0.0-py3-none-any.whl",
+        hashes: no_hashes.clone(),
+        requires_python: .None,
+        size: .Some(10u64),
+        yanked: false,
+        metadata_url: .None,
+    }
+    let remote_same: uv.index.FileEntry = uv.index.FileEntry {
+        filename: "demo_pkg-1.0.0-py3-none-any.whl",
+        url: "https://index.test/files/demo_pkg-1.0.0-py3-none-any.whl",
+        hashes: no_hashes.clone(),
+        requires_python: .None,
+        size: .Some(10u64),
+        yanked: false,
+        metadata_url: .None,
+    }
+    let remote_other: uv.index.FileEntry = uv.index.FileEntry {
+        filename: "demo_pkg-2.0.0-py3-none-any.whl",
+        url: "https://index.test/files/demo_pkg-2.0.0-py3-none-any.whl",
+        hashes: no_hashes.clone(),
+        requires_python: .None,
+        size: .Some(20u64),
+        yanked: false,
+        metadata_url: .None,
+    }
+    let links = uv.find_links.FindLinks { entries: [local_entry.clone()] }
+    let local_for = uv.find_links.entries_for(links, "Demo_Pkg")
+    assert local_for.len() == 1u64
+    let merged = uv.find_links.merge_package_files([remote_same.clone(), remote_other.clone()], local_for)
+    assert merged.len() == 2u64
+    assert merged[0].url == "file:///wheels/demo_pkg-1.0.0-py3-none-any.whl"
+    assert merged[1].url == "https://index.test/files/demo_pkg-2.0.0-py3-none-any.whl"
+
+    let merged_for = uv.find_links.merge_package_files_for(links, "demo-pkg", [remote_same.clone()])
+    assert merged_for.len() == 1u64
+    assert merged_for[0].url == local_entry.url
+
+    let remote_index = uv.index.PackageIndex {
+        name: "demo-pkg".clone(),
+        files: [remote_same.clone(), remote_other.clone()],
+        api_version: .Some("1.1".clone()),
+    }
+    let merged_index = uv.find_links.merge_package_index(remote_index, links)
+    assert merged_index.name == "demo-pkg"
+    assert merged_index.api_version == .Some("1.1")
+    assert merged_index.files.len() == 2u64
+    assert merged_index.files[0].url == local_entry.url
+}
