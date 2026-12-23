@@ -1,0 +1,437 @@
+namespace uv.cmd_build_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { uv.Error } {
+    uv.make_dir_all(std.path.parent(path) ?? ".")?
+    uv.write_text_file(path, text)?
+}
+
+priv fn make_uv_build_project(root: str) -> () needs { std.sys.Fs } fails { uv.Error } {
+    let py = """
+[project]
+name = "Demo-Pkg"
+version = "1.2.3"
+description = "demo package"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Ada", email = "ada@example.com" }]
+keywords = ["demo", "pkg"]
+classifiers = ["Topic :: Software Development"]
+requires-python = ">=3.9"
+dependencies = ["requests>=2"]
+urls = { Homepage = "https://example.com" }
+
+[project.optional-dependencies]
+extra1 = ["foo>=1"]
+
+[project.scripts]
+demo = "demo_pkg:main"
+
+[project.gui-scripts]
+mygui = "demo_pkg:gui"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+"""
+    write_file("${root}/pyproject.toml", py)?
+    write_file("${root}/README.md", "# Demo\n\nHello world.\n")?
+    write_file("${root}/src/demo_pkg/__init__.py", "def main():\n    return 1\n\ndef gui():\n    return 2\n")?
+    write_file("${root}/src/demo_pkg/sub/mod.py", "VALUE = 7\n")?
+}
+
+priv fn make_ctx(argv: Vec<str>) -> uv.cmd.Context needs { std.sys.Env, std.sys.Fs } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    uv.cmd.Context.from_parsed(move parsed)
+}
+
+priv fn run_build(root: str, extra: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let argv: Vec<str> = ["--directory", root.clone(), "build"]
+    for a in extra {
+        argv.push(a.clone())
+    }
+    let ctx = make_ctx(argv)?
+    uv.cmd_build.run(ctx)?
+}
+
+priv fn read_wheel(path: str) -> zip.Archive needs { std.sys.Fs } fails { uv.Error } {
+    let raw = uv.read_bytes_file(path)?
+    try {
+        zip.Archive.from_bytes(raw.view_of())?
+    } catch {
+        e => fail uv.Error { message: "invalid wheel `$path`: $e" },
+    }
+}
+
+priv fn read_zip_text(arch: zip.Archive, name: str) -> str needs { std.sys.Fs } fails { uv.Error } {
+    let data = try {
+        zip.Archive.bytes(arch, name, zip.Options.default())?
+    } catch {
+        e => fail uv.Error { message: "missing wheel entry `$name`: $e" },
+    }
+    try {
+        std.bytes.to_str(data.view_of())?
+    } catch {
+        std.Malformed { .. } => fail uv.Error { message: "wheel entry `$name` is not UTF-8" },
+    }
+}
+
+priv fn read_sdist(path: str) -> Vec<uv.cmd_build.FileEntry> needs { std.sys.Fs } fails { uv.Error } {
+    let raw = uv.read_bytes_file(path)?
+    let tar_bytes = try {
+        std.compress.gzip.decompress(raw.view_of(), std.u64.MAX)?
+    } catch {
+        e => fail uv.Error { message: "invalid sdist gzip: $e" },
+    }
+    let r = tar.Reader.new()
+    r.push(tar_bytes.view_of())
+    r.finish()
+    let out: Vec<uv.cmd_build.FileEntry> = []
+    let cur_path = ""
+    let cur_data: Vec<u8> = []
+    let cur_valid = false
+    let done = false
+    while !done {
+        let step = try {
+            r.next()?
+        } catch {
+            e => fail uv.Error { message: "invalid sdist tar: $e" },
+        }
+        match step {
+            .Entry { header } => {
+                cur_path = header.path.clone()
+                cur_data.clear()
+                cur_valid = header.kind is .Regular
+            },
+            .Data { at, len } => {
+                let view: [u8] = r.buffer()
+                cur_data.push_bytes(view[at..at + len])
+            },
+            .EntryEnd => {
+                if cur_valid {
+                    out.push(uv.cmd_build.FileEntry { rel: cur_path.clone(), data: cur_data.clone() })
+                }
+            },
+            .End => done = true,
+            .NeedMore => fail uv.Error { message: "truncated sdist tar" },
+        }
+    }
+    out
+}
+
+priv fn sdist_text(entries: Vec<uv.cmd_build.FileEntry>, rel: str) -> str needs { std.sys.Fs } fails { uv.Error } {
+    for f in entries {
+        if f.rel == rel {
+            try {
+                return std.bytes.to_str(f.data.view_of())?
+            } catch {
+                std.Malformed { .. } => fail uv.Error { message: "sdist entry `$rel` is not UTF-8" },
+            }
+        }
+    }
+    fail uv.Error { message: "missing sdist entry `$rel`" }
+}
+
+test "parse_project_config, metadata, entry points, and filenames" {
+    let py = """
+[project]
+name = "Demo-Pkg"
+version = "1.2.3"
+description = "demo package"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = { text = "MIT" }
+authors = [{ name = "Ada", email = "ada@example.com" }]
+keywords = ["demo", "pkg"]
+classifiers = ["Topic :: Software Development"]
+requires-python = ">=3.9"
+dependencies = ["requests>=2"]
+
+[project.optional-dependencies]
+Extra_One = ["foo>=1"]
+
+[project.scripts]
+demo = "demo_pkg:main"
+
+[project.gui-scripts]
+mygui = "demo_pkg:gui"
+
+[tool.uv.build-backend]
+module-name = "demo_pkg"
+"""
+    let cfg = uv.cmd_build.parse_project_config(py, "pyproject.toml")?
+    assert cfg.info.name == "Demo-Pkg"
+    assert cfg.info.version == "1.2.3"
+    assert cfg.info.summary == .Some("demo package")
+    assert cfg.info.requires_python == .Some(">=3.9")
+    assert cfg.info.requires_dist.len() == 2
+    assert cfg.info.requires_dist[0] == "requests>=2"
+    assert cfg.info.requires_dist[1].contains("foo>=1")
+    assert cfg.info.requires_dist[1].contains("extra == 'extra-one'")
+    assert cfg.info.provides_extras == ["extra-one"]
+    assert cfg.info.author == .Some("Ada")
+    assert cfg.info.author_email == .Some("Ada <ada@example.com>")
+    assert cfg.info.keywords == .Some("demo,pkg")
+    assert cfg.info.license == .Some("MIT")
+    assert cfg.info.project_urls.is_empty()
+    assert cfg.modules == ["demo_pkg"]
+    assert cfg.backend is .Setuptools
+    assert cfg.scripts.len() == 1
+    assert cfg.gui_scripts.len() == 1
+
+    assert uv.cmd_build.wheel_filename("Demo-Pkg", "1.2.3") == "demo_pkg-1.2.3-py3-none-any.whl"
+    assert uv.cmd_build.sdist_filename("Demo-Pkg", "1.2.3") == "demo_pkg-1.2.3.tar.gz"
+    assert uv.cmd_build.normalized_dist_name("Foo.Bar_baz") == "foo_bar_baz"
+
+    let md = uv.cmd_build.render_metadata(cfg.info)
+    assert md.contains("Metadata-Version: 2.1\n")
+    assert md.contains("Name: Demo-Pkg\n")
+    assert md.contains("Version: 1.2.3\n")
+    assert md.contains("Summary: demo package\n")
+    assert md.contains("Requires-Python: >=3.9\n")
+    assert md.contains("Requires-Dist: requests>=2\n")
+    assert md.contains("Requires-Dist: foo>=1 ; extra == 'extra-one'\n")
+    assert md.contains("Provides-Extra: extra-one\n")
+    assert md.contains("Author-email: Ada <ada@example.com>\n")
+    assert md.contains("License: MIT\n")
+    assert md.contains("Classifier: Topic :: Software Development\n")
+    assert md.contains("Keywords: demo,pkg\n")
+
+    let ep_text = match uv.cmd_build.render_entry_points(cfg.scripts, cfg.gui_scripts) {
+        .Some(e) => e,
+        .None => "",
+    }
+    assert ep_text.contains("[console_scripts]\ndemo = demo_pkg:main\n")
+    assert ep_text.contains("[gui_scripts]\nmygui = demo_pkg:gui\n")
+}
+
+test "uv build default both artifacts in MemFs, optional flags, and sdist->wheel" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let root = "/work/demo"
+        make_uv_build_project(root)?
+
+        // Default builds sdist and wheel into <root>/dist.
+        assert run_build(root, [])? == 0
+        let err = take_err()?
+        assert take_out()?.is_empty()
+        assert err.contains("Building source distribution...")
+        assert err.contains("Building wheel from source distribution...")
+        assert err.contains("Successfully built dist/demo_pkg-1.2.3.tar.gz")
+        assert err.contains("Successfully built dist/demo_pkg-1.2.3-py3-none-any.whl")
+
+        let whl_path = "${root}/dist/demo_pkg-1.2.3-py3-none-any.whl"
+        let sdist_path = "${root}/dist/demo_pkg-1.2.3.tar.gz"
+        assert uv.file_exists(whl_path.clone())?
+        assert uv.file_exists(sdist_path.clone())?
+        assert uv.read_text_file("${root}/dist/.gitignore")?.trim() == "*"
+
+        // Wheel contents and metadata.
+        let arch = read_wheel(whl_path)?
+        let entries = zip.Archive.entries(arch)
+        let names: Vec<str> = []
+        for e in entries {
+            names.push(e.path.clone())
+        }
+        assert names.contains("demo_pkg/__init__.py")
+        assert names.contains("demo_pkg/sub/mod.py")
+        assert names.contains("demo_pkg-1.2.3.dist-info/METADATA")
+        assert names.contains("demo_pkg-1.2.3.dist-info/WHEEL")
+        assert names.contains("demo_pkg-1.2.3.dist-info/RECORD")
+        assert names.contains("demo_pkg-1.2.3.dist-info/entry_points.txt")
+        assert names.contains("demo_pkg-1.2.3.dist-info/top_level.txt")
+
+        let metadata = read_zip_text(arch, "demo_pkg-1.2.3.dist-info/METADATA")?
+        assert metadata.contains("Name: Demo-Pkg\n")
+        assert metadata.contains("Version: 1.2.3\n")
+        assert metadata.contains("Requires-Python: >=3.9\n")
+        assert metadata.contains("Requires-Dist: requests>=2\n")
+        assert metadata.contains("Requires-Dist: foo>=1 ; extra == 'extra1'\n")
+        assert metadata.contains("Description-Content-Type: text/markdown\n")
+        assert metadata.contains("\n# Demo\n\nHello world.\n")
+
+        let wheel_meta = read_zip_text(arch, "demo_pkg-1.2.3.dist-info/WHEEL")?
+        assert wheel_meta.contains("Wheel-Version: 1.0\n")
+        assert wheel_meta.contains("Root-Is-Purelib: true\n")
+        assert wheel_meta.contains("Tag: py3-none-any\n")
+
+        let ep_text = read_zip_text(arch, "demo_pkg-1.2.3.dist-info/entry_points.txt")?
+        assert ep_text.contains("[console_scripts]\ndemo = demo_pkg:main\n")
+        assert ep_text.contains("[gui_scripts]\nmygui = demo_pkg:gui\n")
+
+        let top = read_zip_text(arch, "demo_pkg-1.2.3.dist-info/top_level.txt")?
+        assert top.trim() == "demo_pkg"
+
+        let record = read_zip_text(arch, "demo_pkg-1.2.3.dist-info/RECORD")?
+        assert record.contains("demo_pkg/__init__.py,sha256=")
+        assert record.contains("demo_pkg-1.2.3.dist-info/METADATA,sha256=")
+        assert record.contains("demo_pkg-1.2.3.dist-info/RECORD,,")
+        // Hash of __init__.py matches sha256 + base64url no padding.
+        let init_text = uv.read_text_file("${root}/src/demo_pkg/__init__.py")?
+        let expected = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(init_text).view_of()), .UrlNoPad)
+        assert record.contains("demo_pkg/__init__.py,sha256=$expected,${init_text.len()}")
+
+        // Sdist contents.
+        let entries = read_sdist(sdist_path)?
+        let rels: Vec<str> = []
+        for f in entries {
+            rels.push(f.rel.clone())
+        }
+        assert rels.contains("demo_pkg-1.2.3/PKG-INFO")
+        assert rels.contains("demo_pkg-1.2.3/pyproject.toml")
+        assert rels.contains("demo_pkg-1.2.3/README.md")
+        assert rels.contains("demo_pkg-1.2.3/src/demo_pkg/__init__.py")
+        assert rels.contains("demo_pkg-1.2.3/src/demo_pkg/sub/mod.py")
+        let pkg_info = sdist_text(entries, "demo_pkg-1.2.3/PKG-INFO")?
+        assert pkg_info.contains("Metadata-Version: 2.1\n")
+        assert pkg_info.contains("Name: Demo-Pkg\n")
+        assert pkg_info.contains("# Demo\n\nHello world.\n")
+
+        // --sdist only, --out-dir, and --no-create-gitignore.
+        assert run_build(root, ["--sdist", "--out-dir", "/work/out1", "--no-create-gitignore"])? == 0
+        let err = take_err()?
+        assert err.contains("Building source distribution...")
+        assert !err.contains("Building wheel")
+        assert err.contains("Successfully built /work/out1/demo_pkg-1.2.3.tar.gz")
+        assert uv.file_exists("/work/out1/demo_pkg-1.2.3.tar.gz")?
+        assert !uv.file_exists("/work/out1/demo_pkg-1.2.3-py3-none-any.whl")?
+        assert !uv.file_exists("/work/out1/.gitignore")?
+
+        // --wheel only and --clear removes stale artifacts.
+        write_file("/work/out2/stale.txt", "old")?
+        assert run_build(root, ["--wheel", "-o", "/work/out2", "--clear"])? == 0
+        let err = take_err()?
+        assert err.contains("Building wheel...")
+        assert !err.contains("Building source distribution")
+        assert err.contains("Successfully built /work/out2/demo_pkg-1.2.3-py3-none-any.whl")
+        assert uv.file_exists("/work/out2/demo_pkg-1.2.3-py3-none-any.whl")?
+        assert !uv.file_exists("/work/out2/stale.txt")?
+        assert !uv.file_exists("/work/out2/demo_pkg-1.2.3.tar.gz")?
+
+        // Sdist input: requires explicit --wheel.
+        assert run_build(root, ["--sdist", "--out-dir", "/work/sdistonly"])? == 0
+        let _ = take_err()?
+        let sdist_input = "/work/sdistonly/demo_pkg-1.2.3.tar.gz"
+        assert run_build("/work", [sdist_input.clone()])? == 2
+        let err = take_err()?
+        assert err.contains("Pass `--wheel` explicitly")
+        // With --wheel explicit, default out dir is the sdist's directory.
+        assert run_build("/work", [sdist_input.clone(), "--wheel"])? == 0
+        let err = take_err()?
+        assert err.contains("Building wheel from source distribution...")
+        assert err.contains("Successfully built sdistonly/demo_pkg-1.2.3-py3-none-any.whl")
+        let wheel_from_sdist = "/work/sdistonly/demo_pkg-1.2.3-py3-none-any.whl"
+        assert uv.file_exists(wheel_from_sdist.clone())?
+        let arch2 = read_wheel(wheel_from_sdist)?
+        assert read_zip_text(arch2, "demo_pkg-1.2.3.dist-info/METADATA")?.contains("Name: Demo-Pkg\n")
+        assert read_zip_text(arch2, "demo_pkg-1.2.3.dist-info/top_level.txt")?.trim() == "demo_pkg"
+    }
+}
+
+test "setuptools legacy flat layout, workspace packages, missing project, and unsupported backend" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        // Flat setuptools-style project without [build-system].
+        let flat = "/work/flat"
+        write_file("${flat}/pyproject.toml", "[project]\nname = \"flat-proj\"\nversion = \"0.2.0\"\nlicense = { file = \"LICENSE\" }\n")?
+        write_file("${flat}/LICENSE", "MIT License\n")?
+        write_file("${flat}/flat_proj/__init__.py", "VALUE = 1\n")?
+        write_file("${flat}/flat_proj/util.py", "def f():\n    return 2\n")?
+        assert run_build(flat, [])? == 0
+        let _ = take_err()?
+        assert uv.file_exists("${flat}/dist/flat_proj-0.2.0-py3-none-any.whl")?
+        assert uv.file_exists("${flat}/dist/flat_proj-0.2.0.tar.gz")?
+        let arch = read_wheel("${flat}/dist/flat_proj-0.2.0-py3-none-any.whl")?
+        assert read_zip_text(arch, "flat_proj/util.py")?.contains("return 2")
+        assert read_zip_text(arch, "flat_proj-0.2.0.dist-info/METADATA")?.contains("License-File: LICENSE\n")
+        assert read_zip_text(arch, "flat_proj-0.2.0.dist-info/licenses/LICENSE")?.trim() == "MIT License"
+        let entries = read_sdist("${flat}/dist/flat_proj-0.2.0.tar.gz")?
+        let rels: Vec<str> = []
+        for f in entries {
+            rels.push(f.rel.clone())
+        }
+        assert rels.contains("flat_proj-0.2.0/flat_proj/__init__.py")
+        assert rels.contains("flat_proj-0.2.0/flat_proj/util.py")
+        assert rels.contains("flat_proj-0.2.0/LICENSE")
+
+        // Virtual workspace with two members.
+        let ws = "/work/ws"
+        write_file("${ws}/pyproject.toml", "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n")?
+        write_file("${ws}/packages/pkg-a/pyproject.toml", "[project]\nname = \"pkg-a\"\nversion = \"0.1.0\"\n\n[build-system]\nrequires = [\"uv_build\"]\nbuild-backend = \"uv_build\"\n")?
+        write_file("${ws}/packages/pkg-a/src/pkg_a/__init__.py", "A = 1\n")?
+        write_file("${ws}/packages/pkg-b/pyproject.toml", "[project]\nname = \"pkg-b\"\nversion = \"0.1.0\"\n\n[build-system]\nrequires = [\"uv_build\"]\nbuild-backend = \"uv_build\"\n")?
+        write_file("${ws}/packages/pkg-b/src/pkg_b/__init__.py", "B = 2\n")?
+
+        assert run_build(ws, ["--package", "pkg-a"])? == 0
+        let err = take_err()?
+        assert err.contains("pkg_a-0.1.0-py3-none-any.whl")
+        assert uv.file_exists("${ws}/packages/pkg-a/dist/pkg_a-0.1.0-py3-none-any.whl")?
+        assert !uv.file_exists("${ws}/packages/pkg-b/dist/pkg_b-0.1.0-py3-none-any.whl")?
+
+        assert run_build(ws, ["--all-packages"])? == 0
+        let err = take_err()?
+        assert err.contains("pkg_a-0.1.0-py3-none-any.whl")
+        assert err.contains("pkg_b-0.1.0-py3-none-any.whl")
+        assert uv.file_exists("${ws}/packages/pkg-a/dist/pkg_a-0.1.0.tar.gz")?
+        assert uv.file_exists("${ws}/packages/pkg-b/dist/pkg_b-0.1.0-py3-none-any.whl")?
+
+        // Missing project exits 2 with uv-style error.
+        assert run_build("/work/empty", [])? == 2
+        let err = take_err()?
+        assert err.contains("Failed to build")
+        assert err.contains("pyproject.toml")
+        assert err.contains("does not appear to be a Python project")
+
+        // Unsupported backend falls back to python -m build; Process.Test produces no artifact -> clear error.
+        let other = "/work/hatch"
+        write_file("${other}/pyproject.toml", "[project]\nname = \"hatch-proj\"\nversion = \"0.1.0\"\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n")?
+        write_file("${other}/hatch_proj/__init__.py", "X = 1\n")?
+        assert run_build(other, [])? == 1
+        let err = take_err()?
+        assert err.contains("Failed to build")
+        assert err.contains("hatchling.build")
+        assert err.contains("not supported")
+        assert err.contains("python3 -m build")
+        assert !uv.file_exists("${other}/dist/hatch_proj-0.1.0-py3-none-any.whl")?
+    }
+}
+
+test "real TempDir integration writes valid wheel and sdist" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("uv-build-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let root = td.join("proj")?
+        let dist = td.join("dist")?
+        make_uv_build_project(root.clone())?
+
+        let whl = uv.cmd_build.build_wheel_dir(root.clone(), dist.clone())?
+        let sdist = uv.cmd_build.build_sdist_dir(root, dist)?
+        assert whl.ends_with("demo_pkg-1.2.3-py3-none-any.whl")
+        assert sdist.ends_with("demo_pkg-1.2.3.tar.gz")
+        let arch = read_wheel(whl)?
+        assert read_zip_text(arch, "demo_pkg-1.2.3.dist-info/METADATA")?.contains("Name: Demo-Pkg\n")
+        assert read_zip_text(arch, "demo_pkg/__init__.py")?.contains("def main()")
+        let entries = read_sdist(sdist)?
+        assert sdist_text(entries, "demo_pkg-1.2.3/PKG-INFO")?.contains("Name: Demo-Pkg\n")
+    }
+}
