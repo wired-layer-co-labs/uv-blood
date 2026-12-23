@@ -1,0 +1,684 @@
+namespace uv.resolver_tests
+
+priv const TEST_INDEX_URL: str = "https://index.test/simple"
+
+priv fn default_opts(python_ver: str) -> uv.resolver.ResolveOptions {
+    uv.resolver.ResolveOptions {
+        index_url: TEST_INDEX_URL.clone(),
+        cache_root: "/cache",
+        offline: false,
+        python_full_version: python_ver.clone(),
+        allow_prereleases: false,
+        root_extras: [],
+    }
+}
+
+priv fn make_wheel_bytes(dist_name: str, version: str, metadata_text: str) -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    let meta_path = "$dist_name-$version.dist-info/METADATA"
+    let data = std.bytes.of_str(metadata_text)
+    arch.put(meta_path, data.view_of(), zip.Method.Stored)?
+    arch.to_bytes()
+}
+
+priv fn file_json(
+    filename: str,
+    url: str,
+    requires_python: Option<str>,
+    yanked: bool,
+    has_metadata: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"filename\":\"$filename\",\"url\":\"$url\",\"hashes\":{}")
+    if requires_python is .Some(rp) {
+        out.push_str(",\"requires-python\":\"$rp\"")
+    }
+    if yanked {
+        out.push_str(",\"yanked\":true")
+    } else {
+        out.push_str(",\"yanked\":false")
+    }
+    if has_metadata {
+        out.push_str(",\"core-metadata\":true,\"data-dist-info-metadata\":true")
+    }
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+priv fn simple_json(pkg_name: str, file_entries: Vec<str>) -> str {
+    let joined = std.text.join(file_entries, ",")
+    "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"$pkg_name\",\"files\":[$joined]}"
+}
+
+priv fn route_json(pkg_name: str, body: str) -> http.StubRoute {
+    let headers = http.ClientHeaders.new()
+    let _ = try { headers.set("content-type", "application/vnd.pypi.simple.v1+json")? }
+    http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/simple/$pkg_name/" },
+        200u16,
+        move headers,
+        std.bytes.of_str(body),
+    )
+}
+
+priv fn route_text(path: str, body: str) -> http.StubRoute {
+    http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Exact { path: path.clone() },
+        200u16,
+        body,
+    )
+}
+
+priv fn route_bytes(path: str, move body: Vec<u8>) -> http.StubRoute {
+    http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: path.clone() },
+        200u16,
+        http.ClientHeaders.new(),
+        move body,
+    )
+}
+
+priv fn find_pkg_index(res: uv.resolver.Resolution, name: str) -> Option<u64> {
+    let i: u64 = 0
+    for p in res.packages {
+        if p.name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn version_of(res: uv.resolver.Resolution, name: str) -> Option<str> {
+    for p in res.packages {
+        if p.name == name {
+            return .Some(p.version.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_reqs(raws: Vec<str>) -> Vec<uv.pep508.Requirement> fails { uv.Error } {
+    let out: Vec<uv.pep508.Requirement> = []
+    for r in raws {
+        out.push(uv.pep508.Requirement.parse(r)?)
+    }
+    out
+}
+
+test "empty requirements returns empty resolution with no network requests" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let res = uv.resolver.resolve([], default_opts("3.12.5"))?
+        assert res.packages.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "linear dependency chain resolves highest versions in deps-first order with files" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("app", simple_json("app", [
+            file_json("app-1.0.0-py3-none-any.whl", "https://index.test/files/app-1.0.0-py3-none-any.whl", .None, false, true),
+            file_json("app-2.0.0-py3-none-any.whl", "https://index.test/files/app-2.0.0-py3-none-any.whl", .None, false, true),
+            file_json("app-2.0.0.tar.gz", "https://index.test/files/app-2.0.0.tar.gz", .None, false, false),
+        ])))
+        .with_route(route_text(
+            "/files/app-2.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: app\nVersion: 2.0.0\nRequires-Dist: mid>=1.0\n",
+        ))
+        .with_route(route_json("mid", simple_json("mid", [
+            file_json("mid-1.2.0-py3-none-any.whl", "https://index.test/files/mid-1.2.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/mid-1.2.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: mid\nVersion: 1.2.0\nRequires-Dist: leaf>=0.5\n",
+        ))
+        .with_route(route_json("leaf", simple_json("leaf", [
+            file_json("leaf-0.5.0-py3-none-any.whl", "https://index.test/files/leaf-0.5.0-py3-none-any.whl", .None, false, true),
+            file_json("leaf-0.9.0-py3-none-any.whl", "https://index.test/files/leaf-0.9.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/leaf-0.9.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: leaf\nVersion: 0.9.0\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let reqs = parse_reqs(["app>=1.0"])?
+        let res = uv.resolver.resolve(reqs, default_opts("3.12.5"))?
+        assert res.packages.len() == 3
+        assert res.packages[0].name == "leaf"
+        assert res.packages[0].version == "0.9.0"
+        assert res.packages[0].dependencies.is_empty()
+        assert res.packages[1].name == "mid"
+        assert res.packages[1].version == "1.2.0"
+        assert res.packages[1].dependencies == ["leaf"]
+        assert res.packages[2].name == "app"
+        assert res.packages[2].version == "2.0.0"
+        assert res.packages[2].dependencies == ["mid"]
+        // Both wheel and sdist for app 2.0.0 are preserved in index order.
+        assert res.packages[2].files.len() == 2
+        assert res.packages[2].files[0].filename == "app-2.0.0-py3-none-any.whl"
+        assert res.packages[2].files[1].filename == "app-2.0.0.tar.gz"
+    }
+}
+
+test "falls back to downloading wheel and extracting metadata when PEP 658 is absent" {
+    let whl_app = make_wheel_bytes(
+        "whlpkg",
+        "1.0.0",
+        "Metadata-Version: 2.1\nName: whlpkg\nVersion: 1.0.0\nRequires-Dist: dep>=1.0\n",
+    )?
+    let whl_dep = make_wheel_bytes(
+        "dep",
+        "1.1.0",
+        "Metadata-Version: 2.1\nName: dep\nVersion: 1.1.0\n",
+    )?
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("whlpkg", simple_json("whlpkg", [
+            file_json("whlpkg-1.0.0-py3-none-any.whl", "https://index.test/files/whlpkg-1.0.0-py3-none-any.whl", .None, false, false),
+        ])))
+        .with_route(route_bytes("/files/whlpkg-1.0.0-py3-none-any.whl", move whl_app))
+        .with_route(route_json("dep", simple_json("dep", [
+            file_json("dep-1.1.0-py3-none-any.whl", "https://index.test/files/dep-1.1.0-py3-none-any.whl", .None, false, false),
+        ])))
+        .with_route(route_bytes("/files/dep-1.1.0-py3-none-any.whl", move whl_dep))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let reqs = parse_reqs(["whlpkg"])?
+        let res = uv.resolver.resolve(reqs, default_opts("3.12.5"))?
+        assert res.packages.len() == 2
+        assert res.packages[0].name == "dep"
+        assert res.packages[0].version == "1.1.0"
+        assert res.packages[1].name == "whlpkg"
+        assert res.packages[1].version == "1.0.0"
+        assert res.packages[1].dependencies == ["dep"]
+    }
+}
+
+test "diamond dependency backtracks to compatible versions" {
+    // root -> a, b
+    // a 2.0 -> c>=2.0 ; a 1.0 -> c>=1.0
+    // b 2.0 -> c<2.0  ; b 1.0 -> c<2.0
+    // c has 2.0, 1.0
+    // Expected: a==1.0, b==2.0, c==1.0 with c before a and b.
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("a", simple_json("a", [
+            file_json("a-1.0.0-py3-none-any.whl", "https://index.test/files/a-1.0.0-py3-none-any.whl", .None, false, true),
+            file_json("a-2.0.0-py3-none-any.whl", "https://index.test/files/a-2.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/a-2.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: a\nVersion: 2.0.0\nRequires-Dist: c>=2.0\n",
+        ))
+        .with_route(route_text(
+            "/files/a-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: a\nVersion: 1.0.0\nRequires-Dist: c>=1.0\n",
+        ))
+        .with_route(route_json("b", simple_json("b", [
+            file_json("b-1.0.0-py3-none-any.whl", "https://index.test/files/b-1.0.0-py3-none-any.whl", .None, false, true),
+            file_json("b-2.0.0-py3-none-any.whl", "https://index.test/files/b-2.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/b-2.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: b\nVersion: 2.0.0\nRequires-Dist: c<2.0\n",
+        ))
+        .with_route(route_text(
+            "/files/b-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: b\nVersion: 1.0.0\nRequires-Dist: c<2.0\n",
+        ))
+        .with_route(route_json("c", simple_json("c", [
+            file_json("c-1.0.0-py3-none-any.whl", "https://index.test/files/c-1.0.0-py3-none-any.whl", .None, false, true),
+            file_json("c-2.0.0-py3-none-any.whl", "https://index.test/files/c-2.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/c-2.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: c\nVersion: 2.0.0\n",
+        ))
+        .with_route(route_text(
+            "/files/c-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: c\nVersion: 1.0.0\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let reqs = parse_reqs(["a", "b"])?
+        let res = uv.resolver.resolve(reqs, default_opts("3.12.5"))?
+        assert res.packages.len() == 3
+        assert version_of(res, "a") == .Some("1.0.0")
+        assert version_of(res, "b") == .Some("2.0.0")
+        assert version_of(res, "c") == .Some("1.0.0")
+        let .Some(idx_c) = find_pkg_index(res, "c") else {
+            std.r#test.fail_msg("missing c")
+            return
+        }
+        let .Some(idx_a) = find_pkg_index(res, "a") else {
+            std.r#test.fail_msg("missing a")
+            return
+        }
+        let .Some(idx_b) = find_pkg_index(res, "b") else {
+            std.r#test.fail_msg("missing b")
+            return
+        }
+        assert idx_c < idx_a
+        assert idx_c < idx_b
+    }
+}
+
+test "skips versions without compatible wheels and errors if none compatible" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("native", simple_json("native", [
+            file_json("native-2.0.0-cp312-cp312-win_amd64.whl", "https://index.test/files/native-2.0.0-cp312-cp312-win_amd64.whl", .None, false, true),
+            file_json("native-2.0.0-cp312-cp312-macosx_14_0_arm64.whl", "https://index.test/files/native-2.0.0-cp312-cp312-macosx_14_0_arm64.whl", .None, false, true),
+            file_json("native-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl", "https://index.test/files/native-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/native-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl.metadata",
+            "Metadata-Version: 2.1\nName: native\nVersion: 1.0.0\n",
+        ))
+        .with_route(route_json("winonly", simple_json("winonly", [
+            file_json("winonly-1.0.0-cp312-cp312-win_amd64.whl", "https://index.test/files/winonly-1.0.0-cp312-cp312-win_amd64.whl", .None, false, true),
+        ])))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let reqs = parse_reqs(["native"])?
+        let res = uv.resolver.resolve(reqs, default_opts("3.12.5"))?
+        assert res.packages.len() == 1
+        assert res.packages[0].version == "1.0.0"
+
+        let bad_reqs = parse_reqs(["winonly"])?
+        let err_res = try uv.resolver.resolve(bad_reqs, default_opts("3.12.5"))
+        match err_res {
+            .Ok(_) => std.r#test.fail_msg("expected error when no compatible wheel exists"),
+            .Err(e) => assert e.message.contains("winonly"),
+        }
+    }
+}
+
+test "filters candidates by requires-python from index and metadata" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("pypkg", simple_json("pypkg", [
+            file_json("pypkg-3.0.0-py3-none-any.whl", "https://index.test/files/pypkg-3.0.0-py3-none-any.whl", .Some(">=3.15"), false, true),
+            file_json("pypkg-2.0.0-py3-none-any.whl", "https://index.test/files/pypkg-2.0.0-py3-none-any.whl", .None, false, true),
+            file_json("pypkg-1.0.0-py3-none-any.whl", "https://index.test/files/pypkg-1.0.0-py3-none-any.whl", .Some(">=3.10"), false, true),
+        ])))
+        .with_route(route_text(
+            "/files/pypkg-2.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: pypkg\nVersion: 2.0.0\nRequires-Python: >=3.14\n",
+        ))
+        .with_route(route_text(
+            "/files/pypkg-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: pypkg\nVersion: 1.0.0\nRequires-Python: >=3.10\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let reqs = parse_reqs(["pypkg"])?
+        let res312 = uv.resolver.resolve(reqs, default_opts("3.12.5"))?
+        assert version_of(res312, "pypkg") == .Some("1.0.0")
+
+        let res314 = uv.resolver.resolve(reqs, default_opts("3.14.10"))?
+        assert version_of(res314, "pypkg") == .Some("2.0.0")
+    }
+}
+
+test "prerelease policy: excluded by default, allowed by option, explicit specifier, or pre-only" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("prepkg", simple_json("prepkg", [
+            file_json("prepkg-1.0.0-py3-none-any.whl", "https://index.test/files/prepkg-1.0.0-py3-none-any.whl", .None, false, true),
+            file_json("prepkg-2.0.0a1-py3-none-any.whl", "https://index.test/files/prepkg-2.0.0a1-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/prepkg-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: prepkg\nVersion: 1.0.0\n",
+        ))
+        .with_route(route_text(
+            "/files/prepkg-2.0.0a1-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: prepkg\nVersion: 2.0.0a1\n",
+        ))
+        .with_route(route_json("preonly", simple_json("preonly", [
+            file_json("preonly-1.0.0a1-py3-none-any.whl", "https://index.test/files/preonly-1.0.0a1-py3-none-any.whl", .None, false, true),
+            file_json("preonly-1.0.0a2-py3-none-any.whl", "https://index.test/files/preonly-1.0.0a2-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/preonly-1.0.0a2-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: preonly\nVersion: 1.0.0a2\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        // Default: excludes 2.0.0a1
+        let r_default = uv.resolver.resolve(parse_reqs(["prepkg>=1.0"])?, default_opts("3.12.5"))?
+        assert version_of(r_default, "prepkg") == .Some("1.0.0")
+
+        // allow_prereleases = true: picks 2.0.0a1
+        let opts_pre = default_opts("3.12.5")
+        opts_pre.allow_prereleases = true
+        let r_opt = uv.resolver.resolve(parse_reqs(["prepkg>=1.0"])?, opts_pre)?
+        assert version_of(r_opt, "prepkg") == .Some("2.0.0a1")
+
+        // Explicit prerelease specifier: picks 2.0.0a1 even with allow_prereleases = false
+        let r_explicit = uv.resolver.resolve(parse_reqs(["prepkg>=2.0.0a1"])?, default_opts("3.12.5"))?
+        assert version_of(r_explicit, "prepkg") == .Some("2.0.0a1")
+
+        // Only prereleases exist: picks highest prerelease 1.0.0a2
+        let r_only = uv.resolver.resolve(parse_reqs(["preonly"])?, default_opts("3.12.5"))?
+        assert version_of(r_only, "preonly") == .Some("1.0.0a2")
+    }
+}
+
+test "extras via markers, late extra expansion, and root extras" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("web", simple_json("web", [
+            file_json("web-1.0.0-py3-none-any.whl", "https://index.test/files/web-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/web-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: web\nVersion: 1.0.0\nProvides-Extra: tls\nRequires-Dist: core>=1.0\nRequires-Dist: tls-lib>=1.0; extra == \"tls\"\nRequires-Dist: win-lib>=1.0; sys_platform == \"win32\"\n",
+        ))
+        .with_route(route_json("core", simple_json("core", [
+            file_json("core-1.0.0-py3-none-any.whl", "https://index.test/files/core-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/core-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: core\nVersion: 1.0.0\n",
+        ))
+        .with_route(route_json("tls-lib", simple_json("tls-lib", [
+            file_json("tls_lib-1.0.0-py3-none-any.whl", "https://index.test/files/tls_lib-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/tls_lib-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: tls-lib\nVersion: 1.0.0\n",
+        ))
+        .with_route(route_json("alpha", simple_json("alpha", [
+            file_json("alpha-1.0.0-py3-none-any.whl", "https://index.test/files/alpha-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/alpha-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: alpha\nVersion: 1.0.0\nRequires-Dist: web\n",
+        ))
+        .with_route(route_json("beta", simple_json("beta", [
+            file_json("beta-1.0.0-py3-none-any.whl", "https://index.test/files/beta-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/beta-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: beta\nVersion: 1.0.0\nRequires-Dist: web[tls]\n",
+        ))
+        .with_route(route_json("devtool", simple_json("devtool", [
+            file_json("devtool-1.0.0-py3-none-any.whl", "https://index.test/files/devtool-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/devtool-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: devtool\nVersion: 1.0.0\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        // Without extra: only core + web (no tls-lib, no win-lib)
+        let r_base = uv.resolver.resolve(parse_reqs(["web"])?, default_opts("3.12.5"))?
+        assert r_base.packages.len() == 2
+        assert version_of(r_base, "core") == .Some("1.0.0")
+        assert version_of(r_base, "tls-lib") == .None
+        assert version_of(r_base, "win-lib") == .None
+
+        // With extra: core + tls-lib + web
+        let r_tls = uv.resolver.resolve(parse_reqs(["web[tls]"])?, default_opts("3.12.5"))?
+        assert r_tls.packages.len() == 3
+        assert version_of(r_tls, "tls-lib") == .Some("1.0.0")
+
+        // Late extra expansion: alpha pulls web without extra, beta adds web[tls]
+        let r_late = uv.resolver.resolve(parse_reqs(["alpha", "beta"])?, default_opts("3.12.5"))?
+        assert version_of(r_late, "tls-lib") == .Some("1.0.0")
+
+        // Root extras filtering
+        let root_reqs = parse_reqs(["core", "devtool; extra == \"dev\""])?
+        let r_no_root_ex = uv.resolver.resolve(root_reqs, default_opts("3.12.5"))?
+        assert version_of(r_no_root_ex, "devtool") == .None
+
+        let opts_dev = default_opts("3.12.5")
+        opts_dev.root_extras = ["dev"]
+        let r_with_root_ex = uv.resolver.resolve(root_reqs, opts_dev)?
+        assert version_of(r_with_root_ex, "devtool") == .Some("1.0.0")
+    }
+}
+
+test "handles mutual dependency cycles and self-extra expansion cleanly" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("cycle-a", simple_json("cycle-a", [
+            file_json("cycle_a-1.0.0-py3-none-any.whl", "https://index.test/files/cycle_a-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/cycle_a-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: cycle-a\nVersion: 1.0.0\nRequires-Dist: cycle-b>=1.0\n",
+        ))
+        .with_route(route_json("cycle-b", simple_json("cycle-b", [
+            file_json("cycle_b-1.0.0-py3-none-any.whl", "https://index.test/files/cycle_b-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/cycle_b-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: cycle-b\nVersion: 1.0.0\nRequires-Dist: cycle-a>=1.0\n",
+        ))
+        .with_route(route_json("selfpkg", simple_json("selfpkg", [
+            file_json("selfpkg-1.0.0-py3-none-any.whl", "https://index.test/files/selfpkg-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/selfpkg-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: selfpkg\nVersion: 1.0.0\nProvides-Extra: all\nProvides-Extra: sub\nRequires-Dist: selfpkg[sub]; extra == \"all\"\nRequires-Dist: leaf>=1.0; extra == \"sub\"\n",
+        ))
+        .with_route(route_json("leaf", simple_json("leaf", [
+            file_json("leaf-1.0.0-py3-none-any.whl", "https://index.test/files/leaf-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/leaf-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: leaf\nVersion: 1.0.0\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let r_cycle = uv.resolver.resolve(parse_reqs(["cycle-a"])?, default_opts("3.12.5"))?
+        assert r_cycle.packages.len() == 2
+        assert version_of(r_cycle, "cycle-a") == .Some("1.0.0")
+        assert version_of(r_cycle, "cycle-b") == .Some("1.0.0")
+
+        let r_self = uv.resolver.resolve(parse_reqs(["selfpkg[all]"])?, default_opts("3.12.5"))?
+        assert r_self.packages.len() == 2
+        assert r_self.packages[0].name == "leaf"
+        assert r_self.packages[1].name == "selfpkg"
+        assert r_self.packages[1].dependencies == ["leaf"]
+    }
+}
+
+test "unsatisfiable diamond fails with clear conflict message naming package" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("left", simple_json("left", [
+            file_json("left-1.0.0-py3-none-any.whl", "https://index.test/files/left-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/left-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: left\nVersion: 1.0.0\nRequires-Dist: shared>=2.0\n",
+        ))
+        .with_route(route_json("right", simple_json("right", [
+            file_json("right-1.0.0-py3-none-any.whl", "https://index.test/files/right-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/right-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: right\nVersion: 1.0.0\nRequires-Dist: shared<2.0\n",
+        ))
+        .with_route(route_json("shared", simple_json("shared", [
+            file_json("shared-1.0.0-py3-none-any.whl", "https://index.test/files/shared-1.0.0-py3-none-any.whl", .None, false, true),
+            file_json("shared-2.0.0-py3-none-any.whl", "https://index.test/files/shared-2.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/shared-2.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: shared\nVersion: 2.0.0\n",
+        ))
+        .with_route(route_text(
+            "/files/shared-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: shared\nVersion: 1.0.0\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let reqs = parse_reqs(["left", "right"])?
+        let res = try uv.resolver.resolve(reqs, default_opts("3.12.5"))
+        match res {
+            .Ok(_) => std.r#test.fail_msg("expected conflict error"),
+            .Err(e) => {
+                assert e.message.contains("shared")
+            },
+        }
+    }
+}
+
+test "yanked version skipped unless explicitly pinned" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("yk", simple_json("yk", [
+            file_json("yk-1.0.0-py3-none-any.whl", "https://index.test/files/yk-1.0.0-py3-none-any.whl", .None, false, true),
+            file_json("yk-2.0.0-py3-none-any.whl", "https://index.test/files/yk-2.0.0-py3-none-any.whl", .None, true, true),
+        ])))
+        .with_route(route_text(
+            "/files/yk-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: yk\nVersion: 1.0.0\n",
+        ))
+        .with_route(route_text(
+            "/files/yk-2.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: yk\nVersion: 2.0.0\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let r_unpinned = uv.resolver.resolve(parse_reqs(["yk"])?, default_opts("3.12.5"))?
+        assert version_of(r_unpinned, "yk") == .Some("1.0.0")
+
+        let r_pinned = uv.resolver.resolve(parse_reqs(["yk==2.0.0"])?, default_opts("3.12.5"))?
+        assert version_of(r_pinned, "yk") == .Some("2.0.0")
+    }
+}
+
+test "backtracks to prerelease when downstream dependency requires a prerelease" {
+    // a has 1.0.0 (stable) and 2.0.0a1 (prerelease).
+    // b has 2.0.0 and 1.0.0, both requiring a>=2.0.0a1.
+    // MRV initially picks a (1 stable candidate vs b's 2), assigns a==1.0.0, hits conflict on b,
+    // and retries a with prereleases enabled -> a==2.0.0a1, b==2.0.0.
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("a", simple_json("a", [
+            file_json("a-1.0.0-py3-none-any.whl", "https://index.test/files/a-1.0.0-py3-none-any.whl", .None, false, true),
+            file_json("a-2.0.0a1-py3-none-any.whl", "https://index.test/files/a-2.0.0a1-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/a-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: a\nVersion: 1.0.0\n",
+        ))
+        .with_route(route_text(
+            "/files/a-2.0.0a1-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: a\nVersion: 2.0.0a1\n",
+        ))
+        .with_route(route_json("b", simple_json("b", [
+            file_json("b-1.0.0-py3-none-any.whl", "https://index.test/files/b-1.0.0-py3-none-any.whl", .None, false, true),
+            file_json("b-2.0.0-py3-none-any.whl", "https://index.test/files/b-2.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/b-2.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: b\nVersion: 2.0.0\nRequires-Dist: a>=2.0.0a1\n",
+        ))
+        .with_route(route_text(
+            "/files/b-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: b\nVersion: 1.0.0\nRequires-Dist: a>=2.0.0a1\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let reqs = parse_reqs(["a", "b"])?
+        let res = uv.resolver.resolve(reqs, default_opts("3.12.5"))?
+        assert res.packages.len() == 2
+        assert res.packages[0].name == "a"
+        assert res.packages[0].version == "2.0.0a1"
+        assert res.packages[1].name == "b"
+        assert res.packages[1].version == "2.0.0"
+    }
+}
+
+test "offline resolution reuses populated cache without network requests" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("cached-pkg", simple_json("cached-pkg", [
+            file_json("cached_pkg-1.0.0-py3-none-any.whl", "https://index.test/files/cached_pkg-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/cached_pkg-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: cached-pkg\nVersion: 1.0.0\n",
+        ))
+
+    provide { std.sys.MemFs } {
+        let reqs = parse_reqs(["cached-pkg"])?
+        // First pass online populates /cache in MemFs.
+        provide { http.Client.Stub(move cfg) } {
+            let online = uv.resolver.resolve(reqs, default_opts("3.12.5"))?
+            assert version_of(online, "cached-pkg") == .Some("1.0.0")
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+        // Second pass offline with empty stub makes zero HTTP calls.
+        let empty_cfg = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move empty_cfg) } {
+            let opts = default_opts("3.12.5")
+            opts.offline = true
+            let offline = uv.resolver.resolve(reqs, opts)?
+            assert version_of(offline, "cached-pkg") == .Some("1.0.0")
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "falls back to wheel download when PEP 658 metadata returns 404" {
+    let whl = make_wheel_bytes(
+        "fbpkg",
+        "1.0.0",
+        "Metadata-Version: 2.1\nName: fbpkg\nVersion: 1.0.0\n",
+    )?
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("fbpkg", simple_json("fbpkg", [
+            file_json("fbpkg-1.0.0-py3-none-any.whl", "https://index.test/files/fbpkg-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/files/fbpkg-1.0.0-py3-none-any.whl.metadata" },
+            404u16,
+            "not found",
+        ))
+        .with_route(route_bytes("/files/fbpkg-1.0.0-py3-none-any.whl", move whl))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let res = uv.resolver.resolve(parse_reqs(["fbpkg"])?, default_opts("3.12.5"))?
+        assert res.packages.len() == 1
+        assert res.packages[0].name == "fbpkg"
+        assert res.packages[0].version == "1.0.0"
+    }
+}
+
+test "normalizes PEP 503 names and produces deterministic sorted dependencies" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("my-app", simple_json("my-app", [
+            file_json("My_App-1.0.0-py3-none-any.whl", "https://index.test/files/My_App-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/My_App-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: My_App\nVersion: 1.0.0\nRequires-Dist: Zeta.Lib>=1.0\nRequires-Dist: Alpha_Lib>=1.0\n",
+        ))
+        .with_route(route_json("zeta-lib", simple_json("zeta-lib", [
+            file_json("zeta_lib-1.0.0-py3-none-any.whl", "https://index.test/files/zeta_lib-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/zeta_lib-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: zeta-lib\nVersion: 1.0.0\n",
+        ))
+        .with_route(route_json("alpha-lib", simple_json("alpha-lib", [
+            file_json("alpha_lib-1.0.0-py3-none-any.whl", "https://index.test/files/alpha_lib-1.0.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/alpha_lib-1.0.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: alpha-lib\nVersion: 1.0.0\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let res = uv.resolver.resolve(parse_reqs(["My__App>=1.0"])?, default_opts("3.12.5"))?
+        assert res.packages.len() == 3
+        assert res.packages[0].name == "alpha-lib"
+        assert res.packages[1].name == "zeta-lib"
+        assert res.packages[2].name == "my-app"
+        assert res.packages[2].dependencies == ["alpha-lib", "zeta-lib"]
+    }
+}
