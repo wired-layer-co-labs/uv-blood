@@ -1,0 +1,254 @@
+namespace uv.cmd_auth_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn auth_ctx(subcommand: Option<str>, positionals: Vec<str>, opts: Vec<(str, str)>) -> uv.cmd.Context needs { std.sys.Env, std.sys.Fs } {
+    let options: Vec<uv.cli.FlagValue> = []
+    for pair in opts {
+        options.push(uv.cli.FlagValue {
+            name: pair.0.clone(),
+            value: Option.Some(pair.1.clone()),
+        })
+    }
+    let parsed = uv.cli.ParsedArgs {
+        globals: uv.cli.GlobalOptions.default(),
+        command: "auth".clone(),
+        subcommand: subcommand.clone(),
+        positionals: positionals.clone(),
+        options,
+        unknown: [],
+        help: false,
+        version: false,
+    }
+    uv.cmd.Context.from_parsed(move parsed)
+}
+
+test "auth dir follows UV_CREDENTIALS_DIR, XDG_CONFIG_HOME, and HOME" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.unset("UV_CREDENTIALS_DIR")
+
+        let ctx = auth_ctx(Option.Some("dir"), [], [])
+        assert uv.cmd_auth.run(ctx)? == 0
+        assert take_out()?.trim() == "/home/tester/.config/uv"
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg/config")
+        let ctx2 = auth_ctx(Option.Some("dir"), [], [])
+        assert uv.cmd_auth.run(ctx2)? == 0
+        assert take_out()?.trim() == "/xdg/config/uv"
+
+        std.sys.Env.Test.set("UV_CREDENTIALS_DIR", "/custom/creds")
+        let ctx3 = auth_ctx(Option.Some("dir"), [], [])
+        assert uv.cmd_auth.run(ctx3)? == 0
+        assert take_out()?.trim() == "/custom/creds"
+
+        // Subcommand parsed as a positional when the shared CLI table does not list it.
+        let ctx4 = auth_ctx(Option.None, ["dir"], [])
+        assert uv.cmd_auth.run(ctx4)? == 0
+        assert take_out()?.trim() == "/custom/creds"
+
+        assert uv.cmd_auth.credentials_dir() == "/custom/creds"
+        assert uv.cmd_auth.credentials_path() == "/custom/creds/credentials.toml"
+    }
+}
+
+test "auth credentials TOML round-trip, update, and remove preserve other entries" {
+    let entries: Vec<uv.cmd_auth.Credential> = []
+    entries.push(uv.cmd_auth.Credential {
+        service: "https://one.example/".clone(),
+        username: "__token__".clone(),
+        scheme: "basic".clone(),
+        password: "tok\"one\\x".clone(),
+    })
+    entries.push(uv.cmd_auth.Credential {
+        service: "https://two.example/".clone(),
+        username: "alice".clone(),
+        scheme: "basic".clone(),
+        password: "pw".clone(),
+    })
+    let rendered = uv.cmd_auth.render_credentials(entries)
+    let parsed = uv.cmd_auth.parse_credentials(rendered)?
+    assert parsed.len() == 2u64
+    assert parsed[0].service == "https://one.example/"
+    assert parsed[0].password == "tok\"one\\x"
+    assert parsed[1].username == "alice"
+    assert parsed[1].password == "pw"
+
+    let updated = uv.cmd_auth.upsert_credential(parsed, uv.cmd_auth.Credential {
+        service: "https://one.example/".clone(),
+        username: "__token__".clone(),
+        scheme: "basic".clone(),
+        password: "new-token".clone(),
+    })
+    assert updated.len() == 2u64
+    assert updated[0].password == "new-token"
+    assert updated[1].password == "pw"
+
+    let (remaining, removed) = uv.cmd_auth.remove_credential(updated, "https://one.example/", Option.None)
+    assert removed
+    assert remaining.len() == 1u64
+    assert remaining[0].service == "https://two.example/"
+    let (same, removed_again) = uv.cmd_auth.remove_credential(remaining.clone(), "https://missing.example/", Option.None)
+    assert !removed_again
+    assert same.len() == 1u64
+
+    assert uv.cmd_auth.normalize_service("pypi.org") == "https://pypi.org/"
+    assert uv.cmd_auth.normalize_service("https://upload.pypi.org/legacy/") == "https://upload.pypi.org/legacy/"
+    assert uv.cmd_auth.normalize_service("https://pypi.org") == "https://pypi.org/"
+}
+
+test "auth login, token, logout preserve multiple services and report missing entries" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.unset("UV_CREDENTIALS_DIR")
+        std.sys.Env.Test.unset("UV_AUTH_TOKEN")
+        std.sys.Env.Test.unset("UV_TOKEN")
+
+        // Login with a token for a bare domain.
+        let ctx = auth_ctx(Option.Some("login"), ["pypi.org"], [("--token", "tok1")])
+        assert uv.cmd_auth.run(ctx)? == 0
+        let msg = take_err()?
+        assert msg.contains("Stored credentials for https://pypi.org/")
+        let path = "/home/tester/.config/uv/credentials.toml"
+        let text1 = uv.read_text_file(path)?
+        assert text1.contains("[[credential]]")
+        assert text1.contains("service = \"https://pypi.org/\"")
+        assert text1.contains("username = \"__token__\"")
+        assert text1.contains("scheme = \"basic\"")
+        assert text1.contains("password = \"tok1\"")
+
+        // Token lookup prints only the token.
+        let ctx_tok = auth_ctx(Option.Some("token"), ["pypi.org"], [])
+        assert uv.cmd_auth.run(ctx_tok)? == 0
+        assert take_out()? == "tok1\n"
+        let ctx_tok_url = auth_ctx(Option.Some("token"), ["https://pypi.org/"], [])
+        assert uv.cmd_auth.run(ctx_tok_url)? == 0
+        assert take_out()? == "tok1\n"
+
+        // Login with username/password for another service preserves the first entry.
+        let ctx2 = auth_ctx(Option.Some("login"), ["other.example"], [("--username", "alice"), ("--password", "pw")])
+        assert uv.cmd_auth.run(ctx2)? == 0
+        let msg2 = take_err()?
+        assert msg2.contains("Stored credentials for alice@https://other.example/")
+        let text2 = uv.read_text_file(path)?
+        assert text2.contains("password = \"tok1\"")
+        assert text2.contains("service = \"https://other.example/\"")
+        assert text2.contains("username = \"alice\"")
+        assert text2.contains("password = \"pw\"")
+
+        let ctx_user = auth_ctx(Option.Some("token"), ["other.example"], [("--username", "alice")])
+        assert uv.cmd_auth.run(ctx_user)? == 0
+        assert take_out()? == "pw\n"
+
+        // Updating the same service+username replaces it without duplicating.
+        let ctx_upd = auth_ctx(Option.Some("login"), ["pypi.org"], [("--token", "tok2")])
+        assert uv.cmd_auth.run(ctx_upd)? == 0
+        let _ = take_err()?
+        let ctx_tok2 = auth_ctx(Option.Some("token"), ["pypi.org"], [])
+        assert uv.cmd_auth.run(ctx_tok2)? == 0
+        assert take_out()? == "tok2\n"
+        let parsed = uv.cmd_auth.parse_credentials(uv.read_text_file(path)?)?
+        assert parsed.len() == 2u64
+
+        // Logout removes one service and preserves the other.
+        let ctx_out = auth_ctx(Option.Some("logout"), ["other.example"], [])
+        assert uv.cmd_auth.run(ctx_out)? == 0
+        assert take_err()?.contains("Removed credentials for https://other.example/")
+        let ctx_missing_tok = auth_ctx(Option.Some("token"), ["other.example"], [])
+        assert uv.cmd_auth.run(ctx_missing_tok)? == 1
+        assert take_err()?.contains("Failed to fetch credentials for `https://other.example/`")
+        let ctx_tok_still = auth_ctx(Option.Some("token"), ["pypi.org"], [])
+        assert uv.cmd_auth.run(ctx_tok_still)? == 0
+        assert take_out()? == "tok2\n"
+
+        let ctx_out2 = auth_ctx(Option.Some("logout"), ["pypi.org"], [])
+        assert uv.cmd_auth.run(ctx_out2)? == 0
+        assert take_err()?.contains("Removed credentials for https://pypi.org/")
+        let ctx_tok_gone = auth_ctx(Option.Some("token"), ["pypi.org"], [])
+        assert uv.cmd_auth.run(ctx_tok_gone)? == 1
+        assert take_err()?.contains("Failed to fetch credentials for `https://pypi.org/`")
+
+        // Logout of a missing service fails with exit 1.
+        let ctx_logout_missing = auth_ctx(Option.Some("logout"), ["missing.example"], [])
+        assert uv.cmd_auth.run(ctx_logout_missing)? == 1
+        assert take_err()?.contains("No matching entry found for `https://missing.example/`")
+
+        // Non-interactive login requirements report clear usage errors.
+        let ctx_noauth = auth_ctx(Option.Some("login"), ["noauth.example"], [])
+        assert uv.cmd_auth.run(ctx_noauth)? == 2
+        assert take_err()?.contains("No username provided")
+        let ctx_nopass = auth_ctx(Option.Some("login"), ["noauth.example"], [("--username", "alice")])
+        assert uv.cmd_auth.run(ctx_nopass)? == 2
+        assert take_err()?.contains("No password provided")
+        let ctx_noservice = auth_ctx(Option.Some("login"), [], [("--token", "tok")])
+        assert uv.cmd_auth.run(ctx_noservice)? == 2
+        assert take_err()?.contains("<SERVICE>")
+
+        // Token `-` reads the secret from stdin.
+        std.sys.Stdio.Capture.feed_text("stdin-token\n")
+        let ctx_stdin = auth_ctx(Option.Some("login"), ["stdin.example"], [("--token", "-")])
+        assert uv.cmd_auth.run(ctx_stdin)? == 0
+        let _ = take_err()?
+        let ctx_stdin_tok = auth_ctx(Option.Some("token"), ["stdin.example"], [])
+        assert uv.cmd_auth.run(ctx_stdin_tok)? == 0
+        assert take_out()? == "stdin-token\n"
+    }
+}
+
+test "auth writes credentials file mode 0600 and directory mode 0700 on the host" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-auth-perms-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let creds_dir: str = td.join("creds")?
+        std.sys.Env.Test.set("UV_CREDENTIALS_DIR", creds_dir)
+        let ctx = auth_ctx(Option.Some("login"), ["perms.example"], [("--token", "secret")])
+        assert uv.cmd_auth.run(ctx)? == 0
+        let _ = take_err()?
+        let creds_file: str = td.join("creds/credentials.toml")?
+        let dir_stat = std.sys.Fs.stat(creds_dir)?
+        assert dir_stat.kind is std.sys.FileKind.Dir
+        assert (dir_stat.mode & 4095u16) == 448u16
+        let file_stat = std.sys.Fs.stat(creds_file)?
+        assert file_stat.kind is std.sys.FileKind.File
+        assert (file_stat.mode & 4095u16) == 384u16
+
+        let ctx_tok = auth_ctx(Option.Some("token"), ["perms.example"], [])
+        assert uv.cmd_auth.run(ctx_tok)? == 0
+        assert take_out()? == "secret\n"
+        let ctx_out = auth_ctx(Option.Some("logout"), ["perms.example"], [])
+        assert uv.cmd_auth.run(ctx_out)? == 0
+        assert take_err()?.contains("Removed credentials for https://perms.example/")
+        let file_after = std.sys.Fs.stat(creds_file)?
+        assert (file_after.mode & 4095u16) == 384u16
+    }
+}

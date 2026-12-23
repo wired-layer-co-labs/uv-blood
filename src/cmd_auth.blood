@@ -1,0 +1,440 @@
+/// Handlers for `uv auth` (`dir`, `login`, `token`, `logout`).
+namespace uv.cmd_auth
+
+@derive(std.Eq, std.Show)
+pub struct Credential {
+    pub service: str,
+    pub username: str,
+    pub scheme: str,
+    pub password: str,
+}
+
+/// Resolve the uv credentials directory:
+/// `UV_CREDENTIALS_DIR`, then `$XDG_CONFIG_HOME/uv`, then `$HOME/.config/uv`.
+pub fn credentials_dir() -> str needs { std.sys.Env } {
+    if uv.env_var("UV_CREDENTIALS_DIR") is .Some(dir) {
+        if !dir.is_empty() {
+            return dir
+        }
+    }
+    if uv.env_var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return std.path.join(xdg, "uv")
+        }
+    }
+    if uv.env_var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(home, ".config/uv")
+        }
+    }
+    ".config/uv".clone()
+}
+
+pub fn credentials_path() -> str needs { std.sys.Env } {
+    std.path.join(credentials_dir(), "credentials.toml")
+}
+
+/// Normalize a service domain or URL to `https://<host>[:port][/path]/`.
+pub fn normalize_service(raw: str) -> str {
+    let s = std.text.trim(raw)
+    if s.is_empty() {
+        return s
+    }
+    let with_scheme: str = if s.contains("://") {
+        s.clone()
+    } else {
+        let out = "https://"
+        out.push(s)
+        out
+    }
+    if with_scheme.ends_with("/") {
+        return with_scheme
+    }
+    let out = with_scheme.clone()
+    out.push("/")
+    out
+}
+
+pub fn parse_credentials(text: str) -> Vec<Credential> fails { uv.Error } {
+    let out: Vec<Credential> = []
+    if std.text.trim(text).is_empty() {
+        return out
+    }
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        e => fail uv.Error { message: "invalid credentials file: $e" },
+    }
+    match doc.get_array("credential") {
+        .Some(items) => {
+            for item in items {
+                match item.get_str("service") {
+                    .Some(service) => {
+                        let username: str = match item.get_str("username") {
+                            .Some(u) => u,
+                            .None => "__token__".clone(),
+                        }
+                        let scheme: str = match item.get_str("scheme") {
+                            .Some(v) => v,
+                            .None => "basic".clone(),
+                        }
+                        let password: str = match item.get_str("password") {
+                            .Some(v) => v,
+                            .None => "".clone(),
+                        }
+                        out.push(Credential {
+                            service,
+                            username,
+                            scheme,
+                            password,
+                        })
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn render_credentials(creds: Vec<Credential>) -> str {
+    let out = ""
+    let index: u64 = 0
+    for c in creds {
+        if index > 0 {
+            out.push("\n")
+        }
+        out.push("[[credential]]\n")
+        out.push("service = ")
+        out.push(toml.format_toml_string(c.service))
+        out.push("\nusername = ")
+        out.push(toml.format_toml_string(c.username))
+        out.push("\nscheme = ")
+        out.push(toml.format_toml_string(c.scheme))
+        out.push("\npassword = ")
+        out.push(toml.format_toml_string(c.password))
+        out.push("\n")
+        index += 1
+    }
+    out
+}
+
+pub fn find_credential(creds: Vec<Credential>, service: str, username: Option<str>) -> Option<Credential> {
+    let first: Option<Credential> = .None
+    let token_match: Option<Credential> = .None
+    for c in creds {
+        if c.service == service {
+            match username {
+                .Some(u) => {
+                    if c.username == u {
+                        return .Some(c.clone())
+                    }
+                },
+                .None => {
+                    if first.is_none() {
+                        first = .Some(c.clone())
+                    }
+                    if c.username == "__token__" {
+                        token_match = .Some(c.clone())
+                    }
+                },
+            }
+        }
+    }
+    if username is .Some(_) {
+        return .None
+    }
+    match token_match {
+        .Some(t) => .Some(t),
+        .None => first,
+    }
+}
+
+pub fn upsert_credential(creds: Vec<Credential>, entry: Credential) -> Vec<Credential> {
+    let out: Vec<Credential> = []
+    let replaced = false
+    for c in creds {
+        if c.service == entry.service && c.username == entry.username {
+            out.push(entry.clone())
+            replaced = true
+        } else {
+            out.push(c.clone())
+        }
+    }
+    if !replaced {
+        out.push(entry.clone())
+    }
+    out
+}
+
+pub fn remove_credential(creds: Vec<Credential>, service: str, username: Option<str>) -> (Vec<Credential>, bool) {
+    let out: Vec<Credential> = []
+    let removed = false
+    for c in creds {
+        let matches_service = c.service == service
+        let matches_user: bool = match username {
+            .Some(u) => c.username == u,
+            .None => true,
+        }
+        if matches_service && matches_user {
+            removed = true
+        } else {
+            out.push(c.clone())
+        }
+    }
+    (out, removed)
+}
+
+priv fn ensure_secure_dir(dir: str) needs { std.sys.Fs } fails { uv.Error } {
+    uv.make_dir_all(dir)?
+    try {
+        let fd = std.sys.Fs.open(dir, std.sys.OpenHow.Read)?
+        try {
+            std.sys.set_file_mode(fd, 448u32)?
+        } catch {
+            std.sys.IoError { .. } => {},
+        }
+        std.sys.Fs.close_quiet(move fd)
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+priv fn write_credentials_file(path: str, dir: str, text: str) needs { std.sys.Fs } fails { uv.Error } {
+    ensure_secure_dir(dir)?
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot open $p: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, text)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot write $p: ${kind.message()}" },
+    }
+    try {
+        std.sys.set_file_mode(fd, 384u32)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            let is_notsup: bool = match kind {
+                std.sys.IoKind.Other { code } => code == std.os.ENOTSUP,
+                _ => false,
+            }
+            if !is_notsup {
+                fail uv.Error { message: "cannot chmod $p: ${kind.message()}" }
+            }
+        },
+    }
+}
+
+priv fn load_credentials(path: str) -> Vec<Credential> needs { std.sys.Fs } fails { uv.Error } {
+    if !uv.file_exists(path)? {
+        let empty: Vec<Credential> = []
+        return empty
+    }
+    let text = uv.read_text_file(path)?
+    parse_credentials(text)?
+}
+
+priv fn read_stdin_trimmed() -> str needs { std.sys.Stdio } fails { uv.Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot read $p: ${kind.message()}" },
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let text: str = try {
+        std.bytes.Bytes.into_str(move buf)?
+    } catch {
+        std.Malformed { at } => fail uv.Error { message: "stdin is not valid UTF-8 at byte $at" },
+    }
+    std.text.trim(text)
+}
+
+priv fn find_option(args: uv.cli.ParsedArgs, long: str, short: str) -> Option<str> {
+    let result: Option<str> = .None
+    for o in args.options {
+        let name = o.name.clone()
+        let is_match: bool = name == long || (!short.is_empty() && name == short) || uv.cli.canonical_flag_name(args.command, args.subcommand, name) == long
+        if is_match {
+            if o.value is .Some(v) {
+                result = .Some(v.clone())
+            }
+        }
+    }
+    result
+}
+
+priv fn credential_label(service: str, username: Option<str>) -> str {
+    match username {
+        .Some(u) => "${u}@${service}",
+        .None => service.clone(),
+    }
+}
+
+priv fn missing_service() -> u8 needs { std.sys.Stdio } {
+    uv.cmd.eprintln_err("error: the following required arguments were not provided:")
+    uv.cmd.eprintln_err("  <SERVICE>")
+    2
+}
+
+priv fn cmd_dir() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    uv.cmd.println_out(credentials_dir())?
+    0
+}
+
+priv fn cmd_login(args: uv.cli.ParsedArgs, service_raw: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let service = normalize_service(service_raw)
+    let token_opt = find_option(args, "--token", "-t")
+    let username_opt = find_option(args, "--username", "-u")
+    let password_opt = find_option(args, "--password", "")
+    let env_token: Option<str> = match uv.env_var("UV_AUTH_TOKEN") {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => match uv.env_var("UV_TOKEN") {
+            .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+            .None => .None,
+        },
+    }
+    let token: Option<str> = match token_opt {
+        .Some(t) => if t == "-" { .Some(read_stdin_trimmed()?) } else if t.is_empty() { .None } else { .Some(t) },
+        .None => env_token,
+    }
+    let username: Option<str> = match username_opt {
+        .Some(u) => if u.is_empty() { .None } else { .Some(u) },
+        .None => .None,
+    }
+    let password: Option<str> = match password_opt {
+        .Some(p) => if p == "-" { .Some(read_stdin_trimmed()?) } else { .Some(p) },
+        .None => .None,
+    }
+    let entry: Credential = if token is .Some(t) {
+        Credential {
+            service: service.clone(),
+            username: "__token__".clone(),
+            scheme: "basic".clone(),
+            password: t.clone(),
+        }
+    } else if username is .Some(u) && password is .Some(p) {
+        Credential {
+            service: service.clone(),
+            username: u.clone(),
+            scheme: "basic".clone(),
+            password: p.clone(),
+        }
+    } else if username is .Some(_) {
+        uv.cmd.eprintln_err("error: No password provided; did you mean to provide `--password` or `--token`?")
+        return 2
+    } else {
+        uv.cmd.eprintln_err("error: No username provided; did you mean to provide `--username` or `--token`?")
+        return 2
+    }
+    let dir = credentials_dir()
+    let path = credentials_path()
+    let existing = load_credentials(path)?
+    let updated = upsert_credential(existing, entry.clone())
+    write_credentials_file(path, dir, render_credentials(updated))?
+    let label = if entry.username == "__token__" {
+        service.clone()
+    } else {
+        "${entry.username}@${service}"
+    }
+    if !args.globals.quiet {
+        uv.cmd.eprintln_err("Stored credentials for $label")
+    }
+    0
+}
+
+priv fn cmd_token(args: uv.cli.ParsedArgs, service_raw: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let service = normalize_service(service_raw)
+    let username_opt: Option<str> = match find_option(args, "--username", "-u") {
+        .Some(u) => if u.is_empty() { .None } else { .Some(u) },
+        .None => .None,
+    }
+    let creds = load_credentials(credentials_path())?
+    match find_credential(creds, service.clone(), username_opt.clone()) {
+        .Some(c) => {
+            uv.cmd.println_out(c.password)?
+            0
+        },
+        .None => {
+            let label = credential_label(service, username_opt)
+            uv.cmd.eprintln_err("error: Failed to fetch credentials for `$label`")
+            1
+        },
+    }
+}
+
+priv fn cmd_logout(args: uv.cli.ParsedArgs, service_raw: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let service = normalize_service(service_raw)
+    let username_opt: Option<str> = match find_option(args, "--username", "-u") {
+        .Some(u) => if u.is_empty() { .None } else { .Some(u) },
+        .None => .None,
+    }
+    let creds = load_credentials(credentials_path())?
+    let (remaining, removed) = remove_credential(creds, service.clone(), username_opt.clone())
+    let label = credential_label(service, username_opt)
+    if !removed {
+        uv.cmd.eprintln_err("error: No matching entry found for `$label`")
+        return 1
+    }
+    write_credentials_file(credentials_path(), credentials_dir(), render_credentials(remaining))?
+    if !args.globals.quiet {
+        uv.cmd.eprintln_err("Removed credentials for $label")
+    }
+    0
+}
+
+/// Handle `uv auth <login|token|logout|dir> ...`.
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { uv.Error } {
+    let sub_opt: Option<str> = match ctx.args.subcommand {
+        .Some(s) => .Some(s.clone()),
+        .None => if !ctx.args.positionals.is_empty() {
+            .Some(ctx.args.positionals[0].clone())
+        } else {
+            .None
+        },
+    }
+    let first_positional: u64 = if ctx.args.subcommand is .Some(_) { 0 } else { 1 }
+    let sub: str = match sub_opt {
+        .Some(s) => s,
+        .None => {
+            uv.cmd.write_stdout(uv.cli.help_text(false, "auth"))?
+            return 2
+        },
+    }
+    let rest: Vec<str> = if first_positional < ctx.args.positionals.len() {
+        ctx.args.positionals.slice(first_positional, ctx.args.positionals.len())
+    } else {
+        let none: Vec<str> = []
+        none
+    }
+    match sub {
+        "dir" => cmd_dir()?,
+        "login" => {
+            if rest.is_empty() {
+                return missing_service()
+            }
+            cmd_login(ctx.args, rest[0].clone())?
+        },
+        "token" => {
+            if rest.is_empty() {
+                return missing_service()
+            }
+            cmd_token(ctx.args, rest[0].clone())?
+        },
+        "logout" => {
+            if rest.is_empty() {
+                return missing_service()
+            }
+            cmd_logout(ctx.args, rest[0].clone())?
+        },
+        _ => uv.cmd.fail_usage("unrecognized subcommand 'uv auth $sub'"),
+    }
+}
