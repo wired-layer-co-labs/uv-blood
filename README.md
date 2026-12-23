@@ -4,27 +4,28 @@
 
 - **Live site & interactive benchmarks:** [https://uv-blood.wired.rs/](https://uv-blood.wired.rs/)
 - **Repository:** [https://github.com/wired-layer-co-labs/uv-blood](https://github.com/wired-layer-co-labs/uv-blood)
-- **Built with:** Blood `0.0.20` — single native x86_64 release executable (`5.14 MB` full 34-module build at `9cc7d7f` / `3313d76`, `7.02×` smaller than upstream `uv 0.13.6` at `36.03 MB`; `3.88 MB` at `0030cbf` benchmark snapshot), **0 `unsafe` blocks**, **no garbage collector**, **no Python runtime dependency**.
-- **Verification:** **265 / 265** Blood unit, integration, and E2E tests passing (`blood test src/*_tests.blood`) · **119 / 119 (100%)** independent Pass 4 FINAL QA acceptance checks against real `uv 0.13.6` with **0 residual bugs** (**0 P0 / 0 P1 / 0 P2 / 0 P3** — [`docs/QA-REPORT.md`](docs/QA-REPORT.md)).
+- **Built with:** Blood `0.0.20` — single native x86_64 release executable (`5.80 MB` full 35-module `v0.13.6` release build at `b34bd97`/`ef74668`, `6.22×` smaller than upstream `uv 0.13.6` at `36.03 MB`; `3.88 MB` at `0030cbf` benchmark snapshot), **0 `unsafe` blocks**, **no garbage collector**, **no Python runtime dependency**.
+- **Verification:** **296 / 296** Blood unit, integration, and E2E tests passing (`blood test src/*_tests.blood`) · **147 / 147 (100%)** independent Pass 5 FINAL QA acceptance checks against real `uv 0.13.6` with **0 residual bugs** (**0 P0 / 0 P1 / 0 P2 / 0 P3** — [`docs/QA-REPORT.md`](docs/QA-REPORT.md)).
+- **Releases & Install:** Tagged **`v0.13.6`** with automated CI/Release workflows, [`install.sh`](install.sh), [`CHANGELOG.md`](CHANGELOG.md), and [`RELEASING.md`](RELEASING.md).
 
 ---
 
 ## Highlights
 
-- **Pure Blood, zero `unsafe`:** **33,098 lines of Blood** across **67 files** (**34 production modules**, `23,041 LOC` + **33 test suites**, `10,057 LOC`), **265 / 265** passing tests, and **0 `unsafe` blocks** across `src/`.
-- **Typed effects & deterministic testing:** Every I/O boundary declares explicit `needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }` and `fails { uv.Error }` clauses. The resolver, index client, cache, installer, source builder, config loader, exporters, and CLI handlers run offline under `std.sys.MemFs` and `http.Client.Stub`.
+- **Pure Blood, zero `unsafe`:** **37,839 lines of Blood** across **71 files** (**35 production modules**, `26,233 LOC` + **36 test suites**, `11,606 LOC`), **296 / 296** passing tests, and **0 `unsafe` blocks** across `src/`.
+- **Typed effects & deterministic testing:** Every I/O boundary declares explicit `needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }` and `fails { uv.Error }` clauses. The resolver, index client, `find-links` scanner, cache, installer, source builder, config loader, exporters, and CLI handlers run offline under `std.sys.MemFs` and `http.Client.Stub`.
 - **Full Python packaging standards in pure Blood:**
   - **PEP 440** version parsing, total `std.Ord` ordering, parenthesized specifiers, wildcards (`==1.2.*`), compatible release (`~=`), and prerelease policy (`src/pep440.blood`)
   - **PEP 503** package name normalization + HTML simple-index fallback, and **PEP 508** requirement + environment marker AST parsing & evaluation (`src/pep508.blood`, `src/markers.blood`)
   - **PEP 427** wheel/sdist filename parsing, multi-platform tag sets, and tag priority ranking (`src/tags.blood`)
-  - **PEP 517 / 518** sdist source builds (`src/source_build.blood`) wired across `add`, `lock`, `sync`, `pip`, `tool`, and PEP 723 `run` — verified live on sdist-only packages (`docopt==0.6.2`)
-  - **PEP 314 / 345 / 566 / 685** RFC 822 `METADATA` parsing and bounded ZIP wheel metadata extraction (`src/metadata.blood`)
-  - **PEP 691** Simple Repository JSON API client + **PEP 658** `.metadata` sidecars + SHA-256 verification + offline cache (`src/index.blood`, `src/cache.blood`)
-  - **PEP 621 / 735** comment-preserving `pyproject.toml` editing (`[project].dependencies`, `[dependency-groups].dev`), transactional rollback on failed `add`/`remove`, and strict revision-5 `uv.lock` compatibility (`real uv lock --locked` passes `rc=0`) (`src/project.blood`, `src/lockfile.blood`)
-  - **PEP 723** inline script metadata (`# /// script` ... `# ///`) execution in cached ephemeral environments (`uv run script.py`)
+  - **PEP 517 / 518** sdist source builds (`src/source_build.blood`) + custom/C-extension PEP 517 `uv build` fallback (`backend-path`) — verified live on sdist-only `docopt==0.6.2` and custom in-tree backends
+  - **PEP 314 / 345 / 566 / 685** full RFC 822 `METADATA` parsing (incl. descriptive fields Summary/Author/License/Home-page/Project-URL) and bounded ZIP wheel metadata extraction (`src/metadata.blood`)
+  - **PEP 691** Simple Repository JSON API client + **PEP 658** `.metadata` sidecars + `--find-links` / `--no-index` / `[[index]]` / `file://` local wheelhouses + SHA-256 verification + offline cache (`src/index.blood`, `src/find_links.blood`, `src/cache.blood`)
+  - **PEP 621 / 735** comment-preserving `pyproject.toml` editing (`[project].dependencies`, `[project.optional-dependencies]`, `[dependency-groups]`, `[tool.uv.sources]` editable local paths), transactional rollback on failed `add`/`remove`, and strict revision-5 `uv.lock` compatibility (`real uv lock --locked` passes `rc=0`) (`src/project.blood`, `src/lockfile.blood`)
+  - **PEP 723** inline script metadata (`uv init --script`, `uv run script.py`, `uv run --with`)
   - **PEP 751 & CycloneDX 1.5** lockfile exporters (`uv export --format pylock.toml`, `uv export --format cyclonedx1.5`) (`src/export_formats.blood`)
-  - **Configuration discovery (`uv.toml` & `[tool.uv]`):** hierarchical user/project discovery, `--config-file`, `UV_CONFIG_FILE`, and `CLI > env > config` precedence (`src/config.blood`)
-- **Full CLI parity surface:** `init`, `add`, `remove`, `version`, `lock`, `sync`, `export`, `tree` (`--invert`, `--outdated`, `--format json`, `--prune`), `run`, `venv` (`--seed`, `--system-site-packages`, `--relocatable`, `--no-project`, `-c/--clear`, `CACHEDIR.TAG`), `pip` (`compile`/`install`/`sync`/`uninstall`/`list`/`freeze`/`show`/`tree`/`check`), `python` (managed CPython + system discovery), `tool` + `uvx` (symlink & binary copy `argv[0]` dispatch), `cache`, `build`, `publish`, `auth`, `workspace`, `format` (auto-bootstraps `ruff`), `check` (auto-bootstraps `ty`), `audit` (live OSV API), `self`, and shell completions.
+  - **Configuration discovery (`uv.toml` & `[tool.uv]`):** hierarchical user/project discovery, `[[index]]`, `find-links`, `no-index`, `--config-file`, `--no-config`, `UV_CONFIG_FILE`, and `CLI > env > config` precedence (`src/config.blood`)
+- **Full CLI parity surface:** `init` (`--vcs`, `--script`, `--lib`), `add` (`--optional`, `--group`, `--editable`), `remove`, `version`, `lock`, `sync`, `export`, `tree` (`--invert`, `--outdated`, `--format json`, `--prune`), `run` (`--with` & PEP 723), `venv` (`--seed`, `--system-site-packages`, `--relocatable`, `--no-project`, `-c/--clear`, `CACHEDIR.TAG`), `pip` (`compile`/`install`/`sync`/`uninstall`/`list`/`freeze`/`show`/`tree`/`check`), `python` (managed CPython + system discovery), `tool` (incl. `tool audit`) + `uvx` (symlink & copy `argv[0]` dispatch), `cache`, `build` (native pure-Python + custom PEP 517 fallback), `publish` (reads dist metadata internals), `auth`, `workspace`, `format` (auto-`ruff`), `check` (auto-`ty`), `audit` (live OSV API), `self update` (GitHub release checker), global flags (`--no-cache`, `--verbose`, `--color`, `--no-config`, `--directory`, `-q`), and shell completions.
 - **Backtracking dependency resolver (`src/resolver.blood`):** DFS solver with MRV package selection, forward checking, `requires-python` filtering, prerelease policy, late extra expansion, mutual cycle handling, yanked wheel policy, and deterministic deps-first topological ordering.
 
 ---
@@ -64,7 +65,7 @@ Measured on **AMD Ryzen 7 3700U (8 threads), Linux 7.3.9-arch1-1 (`x86_64`), Blo
 | Metric | `uv-blood` | `uv 0.13.6` | Delta |
 | --- | ---: | ---: | --- |
 | Release binary size (`--release`, `0030cbf` benchmark snapshot) | **3.88 MB** | 36.03 MB | **9.28× smaller** |
-| Release binary size (`--release`, `9cc7d7f` full 34-module build) | **5.14 MB** | 36.03 MB | **7.02× smaller** |
+| Release binary size (`--release`, `v0.13.6` full 35-module build) | **5.80 MB** | 36.03 MB | **6.22× smaller** |
 | Peak RSS: `uv tree` (17 pkgs) | **5.71 MB** | 27.86 MB | **4.88× lower RAM** |
 | Peak RSS: `uv cache size` | **5.25 MB** | 24.46 MB | **4.66× lower RAM** |
 | Peak RSS: `uv pip list` (17 pkgs) | **5.73 MB** | 23.62 MB | **4.12× lower RAM** |
@@ -73,9 +74,11 @@ Measured on **AMD Ryzen 7 3700U (8 threads), Linux 7.3.9-arch1-1 (`x86_64`), Blo
 
 ---
 
-## Independent QA Acceptance (Pass 4 — FINAL)
+## Independent QA Acceptance (Pass 5 — FINAL, `v0.13.6`)
 
-Verified end-to-end against upstream `uv 0.13.6` across **119 isolated CLI acceptance checks** at `3313d76` (**119 / 119 = 100%, 0 residual bugs — 0 P0 / 0 P1 / 0 P2 / 0 P3**, with all 12 bugs `BUG-01`..`BUG-12` fixed and verified). See full matrix and verification logs in [`docs/QA-REPORT.md`](docs/QA-REPORT.md):
+Verified end-to-end against upstream `uv 0.13.6` across **147 isolated CLI acceptance checks** at `b34bd97` / `ef74668` (**147 / 147 = 100%, 0 residual bugs — 0 P0 / 0 P1 / 0 P2 / 0 P3**, with all 12 prior bugs `BUG-01`..`BUG-12` fixed and all 28 Pass 5 gap-closure checks passing on the first run). See full matrix in [`docs/QA-REPORT.md`](docs/QA-REPORT.md):
+
+- **Pass 5 gap-closure checks (28/28):** `init --vcs none|git` & `init --script`, `add --optional` / `--group` / `--editable ../localpkg` (verified live import), `run --with`, `pip show`, `--no-index --find-links` & `uv.toml` (`find-links`, `no-index`, `[[index]]`), custom in-tree PEP 517 `uv build` (`backend-path = ["."]`), `uv publish --dry-run` dist metadata internals, `uv tool audit pycowsay`, `uv self update --check`, and global flags (`--no-config`, `--directory`, `-q`, `--no-cache`, `--color`, `--verbose`)
 
 - **PEP 517 sdist-only installs:** `uv pip install docopt==0.6.2` and `uv add docopt==0.6.2` + `lock` + `sync` build & install `docopt` from its `.tar.gz` sdist cleanly (`import docopt` → `0.6.2`), writing `sdist` hash/URL into revision-5 `uv.lock`
 - **Strict bidirectional rev-5 `uv.lock`:** `real uv lock --locked` (`rc=0`) and `real uv tree --frozen` (`rc=0`) accept `uv-blood`'s lockfiles cleanly, and `uv-blood lock --locked` reads real `uv 0.13.6` lockfiles (`rc=0`)
@@ -98,7 +101,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 # Typecheck the entire package
 blood check src/
 
-# Run all 265 unit, integration, and E2E tests
+# Run all 296 unit, integration, and E2E tests
 blood test src/*_tests.blood
 
 # Compile an optimized release binary
@@ -147,7 +150,7 @@ EOF
 
 ## CLI Compatibility Summary
 
-See the full command & flag matrix in [`docs/UV-COMPAT.md`](docs/UV-COMPAT.md), the handler contract in [`docs/COMMANDS.md`](docs/COMMANDS.md), and the 119-check Pass 4 acceptance report in [`docs/QA-REPORT.md`](docs/QA-REPORT.md).
+See the full command & flag matrix in [`docs/UV-COMPAT.md`](docs/UV-COMPAT.md), the handler contract in [`docs/COMMANDS.md`](docs/COMMANDS.md), and the 147-check Pass 5 FINAL acceptance report in [`docs/QA-REPORT.md`](docs/QA-REPORT.md).
 
 | Group | Commands on `main` | Status |
 | --- | --- | --- |
@@ -166,7 +169,7 @@ See the full command & flag matrix in [`docs/UV-COMPAT.md`](docs/UV-COMPAT.md), 
 
 ## Architecture & Module Map
 
-**34 production Blood modules** (`23,041 LOC`) + **33 sibling test suites** (`10,057 LOC`, **265 tests**) = **33,098 total LOC** across **67 `.blood` files**. Full contracts live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+**35 production Blood modules** (`26,233 LOC`) + **36 sibling test suites** (`11,606 LOC`, **296 tests**) = **37,839 total LOC** across **71 `.blood` files**. Full contracts live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ```text
 src/
@@ -175,10 +178,11 @@ src/
 ├── markers.blood         PEP 508 environment markers AST & evaluator
 ├── pep508.blood          PEP 508 requirement parsing + PEP 503 normalization
 ├── tags.blood            Wheel/sdist filenames, multi-platform tags, and ranking
-├── metadata.blood        RFC 822 METADATA parsing & wheel ZIP extraction
+├── metadata.blood        Full RFC 822 METADATA parsing & wheel ZIP extraction
 ├── cache.blood           Cache directory layout, size, clean, prune
-├── index.blood           PEP 691 JSON + HTML simple-index client, downloads, SHA-256
-├── config.blood          uv.toml & [tool.uv] discovery, --config-file, precedence
+├── find_links.blood      Local directory & HTML --find-links wheel/sdist scanner
+├── index.blood           PEP 691 JSON + HTML + file:// index client, SHA-256
+├── config.blood          uv.toml & [tool.uv] discovery ([[index]], find-links), precedence
 ├── project.blood         pyproject.toml discovery & comment-preserving edits
 ├── lockfile.blood        uv.lock model, parser & rev-5 writer, lookups
 ├── export_formats.blood  PEP 751 pylock.toml and CycloneDX 1.5 SBOM exporters
@@ -189,20 +193,20 @@ src/
 ├── settings.blood        UV_* environment variables & global flags
 ├── cli.blood             CLI argument parser and help generator
 ├── cmd.blood             Shared Context, exit codes, and venv env builder
-├── cmd_project.blood     init, add, remove, version, lock, sync, export, tree, run
+├── cmd_project.blood     init (--vcs/--script), add (--optional/--group/--editable), remove, version, lock, sync, export, tree, run (--with)
 ├── cmd_venv.blood        venv (--seed, --system-site-packages, --relocatable, CACHEDIR.TAG)
 ├── cmd_pip.blood         pip compile/install/sync/uninstall/list/freeze/show/tree/check
 ├── cmd_python.blood      python install/upgrade/uninstall/list/find/pin/dir/update-shell
-├── cmd_tool.blood        tool run/install/list/upgrade/uninstall/dir/update-shell
+├── cmd_tool.blood        tool run/install/list/upgrade/uninstall/audit/dir/update-shell
 ├── cmd_cache.blood       cache dir/size/clean/prune
-├── cmd_build.blood       build (native pure-Python sdist + wheel builder)
-├── cmd_publish.blood     publish (--dry-run & PEP 691/PyPI upload)
+├── cmd_build.blood       build (native pure-Python + custom PEP 517 backend fallback)
+├── cmd_publish.blood     publish (--dry-run, dist metadata internals, registry upload)
 ├── cmd_auth.blood        auth login/token/logout/dir
 ├── cmd_workspace.blood   workspace dir/list/metadata
 ├── cmd_format.blood      format (auto-bootstraps ruff)
 ├── cmd_check.blood       check (auto-bootstraps ty)
 ├── cmd_audit.blood       audit (OSV vulnerability queries)
-├── cmd_misc.blood        self, help, generate-shell-completion
+├── cmd_misc.blood        self (incl. GitHub release self update), help, shell completions
 └── main.blood            Root effect wiring (provide { http.Client.Host }) & uvx argv[0] dispatch
 ```
 
@@ -213,8 +217,8 @@ src/
 `uv-blood` was built using a **parallel multi-agent swarm workflow** combining `opencode` subagents and `agy-acct` (Gemini Neon / Helium orchestrated via `herdr`) across isolated git worktrees (`~/.cache/agent-worktrees/uv-blood-*`):
 
 1. **Contract-first decomposition:** All module boundaries, data types, effect rows (`needs` / `fails`), and shared error conventions were specified upfront in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/COMMANDS.md`](docs/COMMANDS.md).
-2. **Parallel module ownership & integration:** Dedicated worker agents implemented and unit-tested independent modules concurrently with zero file-ownership overlap, while an integrator merged worktrees onto `main` behind `blood check src/` + `blood test src/*_tests.blood` (265/265 green).
-3. **Independent QA & continuous verification:** A dedicated QA agent built release binaries from `main` and ran side-by-side acceptance suites against upstream `uv 0.13.6` across 4 passes, tracking 12 real-world bugs down to **119 / 119 (100%) passing checks and 0 residual bugs** in [`docs/QA-REPORT.md`](docs/QA-REPORT.md).
+2. **Parallel module ownership & integration:** Dedicated worker agents implemented and unit-tested independent modules concurrently with zero file-ownership overlap, while an integrator merged worktrees onto `main` behind `blood check src/` + `blood test src/*_tests.blood` (296/296 green).
+3. **Independent QA & continuous verification:** A dedicated QA agent built release binaries from `main` and ran side-by-side acceptance suites against upstream `uv 0.13.6` across 5 passes, tracking 12 real-world bugs down to **147 / 147 (100%) passing checks and 0 residual bugs** in [`docs/QA-REPORT.md`](docs/QA-REPORT.md).
 
 ---
 
@@ -224,7 +228,8 @@ src/
 - [`docs/COMMANDS.md`](docs/COMMANDS.md) — CLI command handler calling convention
 - [`docs/UV-COMPAT.md`](docs/UV-COMPAT.md) — detailed compatibility matrix vs `uv 0.13.6`
 - [`docs/UV-CLI-BEHAVIOR.md`](docs/UV-CLI-BEHAVIOR.md) — observed `uv 0.13.6` reference behavior
-- [`docs/QA-REPORT.md`](docs/QA-REPORT.md) — independent Pass 4 FINAL QA acceptance report (119/119, 0 residual bugs)
+- [`docs/QA-REPORT.md`](docs/QA-REPORT.md) — independent Pass 5 FINAL QA acceptance report (147/147, 0 residual bugs)
+- [`CHANGELOG.md`](CHANGELOG.md) · [`RELEASING.md`](RELEASING.md) · [`install.sh`](install.sh) — `v0.13.6` release & install infrastructure
 
 ---
 

@@ -837,24 +837,24 @@ function initArchInspector() {
 
 // ==================== COMPATIBILITY MATRIX ====================
 const COMPAT_ROWS = [
-  { group: "project", cmd: "uv init [PATH]", status: "live", notes: "New directory, in-place, --bare, --lib, --name, .python-version & pyproject.toml" },
-  { group: "project", cmd: "uv add / remove", status: "live", notes: "Resolves live PyPI wheels & PEP 517 sdists, transactional rollback on failure, [project].dependencies & [dependency-groups].dev, syncs .venv" },
+  { group: "project", cmd: "uv init [PATH]", status: "live", notes: "New directory, in-place, --bare, --lib, --name, --vcs none|git, --script (PEP 723), .python-version & pyproject.toml" },
+  { group: "project", cmd: "uv add / remove", status: "live", notes: "Live PyPI wheels & PEP 517 sdists, --optional, --group, --editable local paths, transactional rollback, syncs .venv" },
   { group: "project", cmd: "uv lock", status: "live", notes: "PEP 691 + PEP 658 + PEP 517 sdist backtracking lockfile, rev-5 writer (passes real uv lock --locked), --check, --offline" },
   { group: "project", cmd: "uv sync", status: "live", notes: "Installs wheels & builds PEP 517 sdists into .venv, audits state, --offline, --frozen" },
-  { group: "project", cmd: "uv run", status: "live", notes: "Project commands, --with ephemeral deps, PEP 723 inline script metadata (wheels + sdists), exit code passthrough" },
+  { group: "project", cmd: "uv run", status: "live", notes: "Project commands, --with ephemeral overlay (even outside projects), PEP 723 inline scripts, exit code passthrough" },
   { group: "project", cmd: "uv version", status: "live", notes: "Get, --short, set (strict PEP 440 validation), --bump major/minor/patch, --dry-run, --output-format json" },
   { group: "project", cmd: "uv tree", status: "live", notes: "ASCII & --format json dependency tree from uv.lock with --invert, --outdated, --prune, -d/--depth" },
   { group: "project", cmd: "uv export", status: "live", notes: "requirements-txt (with SHA-256 hashes), PEP 751 pylock.toml, and CycloneDX 1.5 JSON (--format)" },
   { group: "env", cmd: "uv venv [PATH]", status: "live", notes: "-p/--python, -c/--clear, --allow-existing, --prompt, --seed, --system-site-packages, --relocatable, --no-project, CACHEDIR.TAG" },
-  { group: "system", cmd: "uv --version / self version", status: "live", notes: "Matches uv 0.13.6 output format (x86_64-unknown-linux-gnu)" },
+  { group: "system", cmd: "uv --version / self version / self update", status: "live", notes: "Matches uv 0.13.6 output format + real GitHub release update checker (--check)" },
   { group: "system", cmd: "uv generate-shell-completion", status: "live", notes: "bash, zsh, and fish completion script generation" },
-  { group: "system", cmd: "uv.toml / --config-file / globals", status: "live", notes: "User & project uv.toml + [tool.uv] discovery with CLI > UV_* env > config precedence" },
-  { group: "pip", cmd: "uv pip compile / install / sync / list / freeze / show / tree / check / uninstall", status: "live", notes: "Full pip-compatible workflow incl. PEP 517 sdist builds, --generate-hashes, JSON list, pip tree -d/--invert/--prune/--outdated/--format json, specifier-aware pip check" },
+  { group: "system", cmd: "uv.toml / --config-file / globals", status: "live", notes: "[[index]], find-links, no-index, --no-config, --directory, -q, --no-cache, --verbose, --color with CLI > env > config precedence" },
+  { group: "pip", cmd: "uv pip compile / install / sync / list / freeze / show / tree / check / uninstall", status: "live", notes: "PEP 517 sdist builds, --find-links/--no-index, --generate-hashes, JSON list & pip tree, specifier-aware pip check" },
   { group: "pip", cmd: "uv python install / upgrade / uninstall / list / find / pin / dir / update-shell", status: "live", notes: "Managed CPython installs + system discovery with merged-/usr symlink deduplication, .python-version" },
-  { group: "pip", cmd: "uv tool run / install / list / upgrade / uninstall / dir + uvx", status: "live", notes: "Isolated tool venvs, entry_points.txt console wrappers, uvx symlink & copy argv[0] dispatch" },
+  { group: "pip", cmd: "uv tool run / install / list / upgrade / uninstall / audit / dir + uvx", status: "live", notes: "Isolated tool venvs, OSV tool audit, entry_points.txt wrappers, uvx symlink & copy argv[0] dispatch" },
   { group: "pip", cmd: "uv cache dir / size / clean / prune", status: "live", notes: "Raw byte size default + -H human format, targeted package clean, wheel/sdist pruning" },
   { group: "system", cmd: "uv format / uv check / uv audit", status: "live", notes: "Auto-bootstraps ruff (format) and ty (check) on clean PATH; live OSV vulnerability audit + --offline exit 2" },
-  { group: "system", cmd: "uv build / publish / auth / workspace", status: "live", notes: "Native pure-Python .whl/.tar.gz builder, publish --dry-run, auth login/token/logout, multi-member workspace metadata" },
+  { group: "system", cmd: "uv build / publish / auth / workspace", status: "live", notes: "Native pure-Python + custom PEP 517 backend fallback, publish reading dist metadata internals, auth, multi-member workspace" },
 ];
 
 function initCompatMatrix() {
