@@ -78,7 +78,7 @@ test "self update pure helpers: versions, release JSON, asset selection, checksu
 
     let digest = "012345678901234567890123456789012345678901234567890123456789abcd"
     let sums = "# comment\n$digest  uv-x86_64-unknown-linux-gnu.tar.gz\n$digest *other.zip\n"
-    assert uv.cmd_misc.checksum_for_file(sums, "uv-x86_64-unknown-linux-gnu.tar.gz") == .Some(digest)
+    assert uv.cmd_misc.checksum_for_file(sums, "uv-x86_64-unknown-linux-gnu.tar.gz") == .Some(digest.clone())
     assert uv.cmd_misc.checksum_for_file("$digest  other.zip\n", "uv-linux.tar.gz") == .None
     assert uv.cmd_misc.checksum_for_file("short  uv-linux.tar.gz\n", "uv-linux.tar.gz") == .None
 

@@ -77,8 +77,8 @@ test "scan skips missing and non-directory paths and supports recursion" {
         for e in rec.entries {
             names.push(e.filename.clone())
         }
-        assert names.contains_str("other_pkg-2.0.0.tar.gz")
-        assert !names.contains_str("hidden_pkg-3.0.0-py3-none-any.whl")
+        assert names.contains("other_pkg-2.0.0.tar.gz")
+        assert !names.contains("hidden_pkg-3.0.0-py3-none-any.whl")
     }
 }
 

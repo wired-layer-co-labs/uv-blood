@@ -62,7 +62,7 @@ priv fn write_tool_fixture(
 }
 
 priv fn one_vuln_batch_payload() -> str {
-    r#"{"results":[{"vulns":[{"id":"PYSEC-2018-28","summary":"Insufficiently Protected Credentials in Requests","aliases":["CVE-2018-18074"],"affected":[{"ranges":[{"events":[{"fixed":"2.20.0"}]}]}]}]},{}]}"#.clone()
+    r#"{"results":[{},{"vulns":[{"id":"PYSEC-2018-28","summary":"Insufficiently Protected Credentials in Requests","aliases":["CVE-2018-18074"],"affected":[{"ranges":[{"events":[{"fixed":"2.20.0"}]}]}]}]}]}"#.clone()
 }
 
 test "parse_entry_points_console_scripts parses console_scripts and ignores other sections" {

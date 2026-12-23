@@ -64,7 +64,7 @@ priv fn collect_distribution_files(
         let child: str = std.path.join(dir, e.name)
         if e.kind is std.sys.FileKind.Dir {
             if recursive && !e.name.starts_with(".") {
-                collect_distribution_files(child, recursive, mut out)
+                collect_distribution_files(child, recursive, mut out)?
             }
         } else if e.kind is std.sys.FileKind.File {
             out.push((child, e.name.clone()))
@@ -77,12 +77,12 @@ priv fn collect_distribution_files(
 /// Missing paths, non-directories, and unsupported URL schemes are skipped. Unknown
 /// distribution filenames are ignored.
 pub fn scan(links: Vec<str>) -> FindLinks needs { std.sys.Fs } fails { uv.Error } {
-    scan_with_options(links, false)
+    scan_with_options(links, false)?
 }
 
 /// Scan `links` directories recursively (skipping hidden subdirectories).
 pub fn scan_recursive(links: Vec<str>) -> FindLinks needs { std.sys.Fs } fails { uv.Error } {
-    scan_with_options(links, true)
+    scan_with_options(links, true)?
 }
 
 /// Scan `links` directories, optionally descending into subdirectories.
@@ -90,7 +90,7 @@ pub fn scan_with_options(links: Vec<str>, recursive: bool) -> FindLinks needs { 
     let files: Vec<(str, str)> = []
     for link in links {
         match resolve_link_dir(link.clone())? {
-            .Some(dir) => collect_distribution_files(dir, recursive, mut files),
+            .Some(dir) => collect_distribution_files(dir, recursive, mut files)?,
             .None => {},
         }
     }

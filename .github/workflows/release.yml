@@ -116,18 +116,18 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           blood check src/
 
-      - name: Run test suite
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.blood/bin:$PATH"
-          blood test src/*_tests.blood
-
       - name: Build release binary
         run: |
           set -euo pipefail
           export PATH="$HOME/.blood/bin:$PATH"
           mkdir -p bin
           blood build --release uv.main -o bin/uv
+
+      - name: Run test suite
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood test src/*_tests.blood
 
       - name: Smoke test binary
         run: |

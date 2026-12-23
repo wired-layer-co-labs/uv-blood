@@ -135,7 +135,7 @@ test "uv add --optional, --group, conflict rejection, and --editable local pure-
         // Verify `import mylib` works from project .venv via `uv run`
         assert run_proj([
             "--directory", proj_dir.clone(),
-            "run", "--no-sync", "python", "-c", "import mylib; print(mylib.ANSWER)",
+            "run", "--no-sync", "--", "python", "-c", "import mylib; print(mylib.ANSWER)",
         ])? == 0
         assert take_out()?.trim() == "42"
     }

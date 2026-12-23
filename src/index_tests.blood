@@ -17,6 +17,7 @@ test "path_to_file_url and file_url_to_path roundtrip with encoding" {
 test "download_file reads file:// urls offline and verifies hashes" {
     provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let data = "wheel-bytes"
+        uv.make_dir_all("/wheels")?
         let local_path = "/wheels/demo_pkg-1.0.0-py3-none-any.whl"
         uv.write_text_file(local_path.clone(), data)?
         let hashes: Vec<uv.index.FileHash> = [uv.index.FileHash {

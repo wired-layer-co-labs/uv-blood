@@ -23,35 +23,36 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `src/markers.blood` | `uv.markers` | **Implemented** | PEP 508 environment markers AST, parser, host/linux environment, evaluator. |
 | `src/pep508.blood` | `uv.pep508` | **Implemented** | PEP 508 `Requirement` parser/formatter and PEP 503 `normalize_name`. |
 | `src/tags.blood` | `uv.tags` | **Implemented** | Wheel/sdist filename parsing, Linux/macOS/Windows multi-arch tag sets (`x86_64`, `aarch64`, `i686`, `arm64`, `win_amd64`, `win32`), wheel ranking. |
-| `src/metadata.blood` | `uv.metadata` | **Implemented** | RFC 822 METADATA parser and wheel `*.dist-info/METADATA` zip extractor. |
+| `src/metadata.blood` | `uv.metadata` | **Implemented** | RFC 822 METADATA parser (including descriptive fields: `Summary`, `Home-Page`, `Author`, `Author-Email`, `Maintainer`, `Maintainer-Email`, `License`, `License-Expression`, `Project-URL`, `Classifier`, `Keywords`) and wheel `*.dist-info/METADATA` zip extractor. |
 | `src/cache.blood` | `uv.cache` | **Implemented** | Cache layout (`UV_CACHE_DIR` / XDG / `~/.cache/uv`), `clean`, `prune`, `size`, package-level cleanup hardening. |
-| `src/index.blood` | `uv.index` | **Implemented** | PEP 691 JSON simple-index client + PEP 503 HTML fallback, caching, downloads, SHA-256 & metadata verification. |
+| `src/index.blood` | `uv.index` | **Implemented** | PEP 691 JSON simple-index client + PEP 503 HTML fallback, local `file://` URL support, caching, downloads, SHA-256 & metadata verification. |
+| `src/find_links.blood` | `uv.find_links` | **Implemented** | Local `--find-links` / `UV_FIND_LINKS` / `uv.toml` directory scanner with SHA-256 hashing and remote-index merging. |
 | `src/project.blood` | `uv.project` | **Implemented** | `pyproject.toml` discovery, load, render, comment-preserving dependency/version edits. |
 | `src/lockfile.blood` | `uv.lockfile` | **Implemented** | `uv.lock` parser/renderer compatible with real `uv 0.13.6` lockfiles (revision 3–5, `source = { editable/registry/virtual/git/path }`, extras/markers/hashes). |
 | `src/venv.blood` | `uv.venv` | **Implemented** | Python discovery (`.python-version`, `UV_PYTHON`, `PATH`) and `python -m venv --without-pip`. |
 | `src/install.blood` | `uv.install` | **Implemented** | Wheel extraction (`.data/*`, shebang rewrite, `INSTALLER`/`REQUESTED`/`RECORD`), PEP 517 sdist-to-wheel fallback install, scan, safe uninstall with `__pycache__`/empty-dir cleanup. |
 | `src/source_build.blood` | `uv.source_build` | **Implemented** | Isolated PEP 517/518 sdist builder (tar.gz/zip extraction, `PKG-INFO`/static metadata, isolated build-backend venv, wheel caching). |
-| `src/resolver.blood` | `uv.resolver` | **Implemented** | Backtracking DFS dependency resolver with markers, extras, cycles, sdist-only candidate fallback, and topological ordering. |
+| `src/resolver.blood` | `uv.resolver` | **Implemented** | Backtracking DFS dependency resolver with markers, extras, cycles, sdist-only candidate fallback, multi-index (`--extra-index-url`/`[[index]]`), `--find-links`, `--no-index`, and topological ordering. |
 | `src/settings.blood` | `uv.settings` | **Implemented** | `UV_*` environment settings + flag overrides. |
-| `src/config.blood` | `uv.config` | **Implemented** | `uv.toml` / `[tool.uv]` config discovery (`--config-file`, `UV_CONFIG_FILE`, `--no-config`) with `CLI > env > config > defaults` precedence. |
+| `src/config.blood` | `uv.config` | **Implemented** | `uv.toml` / `[tool.uv]` config discovery (`--config-file`, `UV_CONFIG_FILE`, `--no-config`, `[[index]]`, `default-index`, `find-links`, `no-index`, `no-sources`) with `CLI > env > config > defaults` precedence. |
 | `src/export_formats.blood` | `uv.export_formats` | **Implemented** | PEP 751 `pylock.toml` and CycloneDX 1.5 SBOM JSON lockfile exporters. |
 | `src/cli.blood` | `uv.cli` | **Implemented** | Command/subcommand/global-flag parser and help text. |
 | `src/cmd.blood` | `uv.cmd` | **Implemented** | Shared `Context`, output/exit helpers, real `cwd` resolution, venv env builder. |
-| `src/main.blood` | `uv` | **Implemented** | Entry point (`provide { http.Client.Host }`), `uv.dispatch`, `run`/`tool run` flag passthrough, error formatting. |
-| `src/cmd_project.blood` | `uv.cmd_project` | **Implemented** | `init`, `add`, `remove`, `version`, `lock`, `sync`, `export`, `tree`, `run` (including PEP 723 inline script metadata). |
+| `src/main.blood` | `uv` | **Implemented** | Entry point (`std.sys.Host` + `http.Client.Live` / `Client.Reactor` for `--allow-insecure-host`), `uvx` `argv[0]` alias, `uv.dispatch`, `--no-cache` ephemeral cleanup, `--verbose` trace, `--color` formatting, `run`/`tool run` flag passthrough. |
+| `src/cmd_project.blood` | `uv.cmd_project` | **Implemented** | `init` (`--vcs`, `--script`), `add` (`--optional`, `--group`, `-e/--editable`), `remove`, `version`, `lock`, `sync`, `export`, `tree`, `run` (PEP 723 inline script metadata + `--with` overlay). |
 | `src/cmd_venv.blood` | `uv.cmd_venv` | **Implemented** | `venv` creation with `.gitignore`, `CACHEDIR.TAG`, `--prompt`, `-c/--clear`, `--allow-existing`, `--seed`, `--system-site-packages`, `--relocatable`, `--no-project`, and uv-style stderr output. |
-| `src/cmd_pip.blood` | `uv.cmd_pip` | **Implemented** | `pip` (`compile`, `install`, `sync`, `uninstall`, `list`, `freeze`, `show`, `tree`, `check`). |
+| `src/cmd_pip.blood` | `uv.cmd_pip` | **Implemented** | `pip` (`compile`, `install`, `sync`, `uninstall`, `list`, `freeze`, `show` with full descriptive METADATA, `tree`, `check`). |
 | `src/cmd_python.blood` | `uv.cmd_python` | **Implemented** | `python` (`list`, `find`, `pin`, `dir`, `install`, `upgrade`, `uninstall`, `update-shell` with managed CPython downloads). |
-| `src/cmd_tool.blood` | `uv.cmd_tool` | **Implemented** | `tool` (`run`, `install`, `list`, `uninstall`, `dir`) with `entry_points.txt` console script wrappers and shims. |
+| `src/cmd_tool.blood` | `uv.cmd_tool` | **Implemented** | `tool` (`run`, `install`, `list`, `uninstall`, `upgrade`, `update-shell`, `audit`, `dir`) with `entry_points.txt` console script wrappers and shims. |
 | `src/cmd_cache.blood` | `uv.cmd_cache` | **Implemented** | `cache` (`dir`, `size`, `clean`, `prune`). |
-| `src/cmd_misc.blood` | `uv.cmd_misc` | **Implemented** | `self version`, honest `self update`, `help`, `generate-shell-completion`. |
+| `src/cmd_misc.blood` | `uv.cmd_misc` | **Implemented** | `self version`, `self update` (GitHub Releases check/download/verify/replace), `help`, `generate-shell-completion`. |
 | `src/cmd_check.blood` | `uv.cmd_check` | **Implemented** | `check` — validates project/lockfile/venv and auto-bootstraps cached `ty` tool environment when not on `PATH`. |
 | `src/cmd_audit.blood` | `uv.cmd_audit` | **Implemented** | `audit` — audits project/lockfile dependencies against OSV advisories (text/json, `--ignore`, `--output-file`, `--offline` exits `2`). |
-| `src/cmd_build.blood` | `uv.cmd_build` | **Implemented** | `build` — native pure-Python wheel (`.whl`) and sdist (`.tar.gz`) builder (`--sdist`, `--wheel`, `-o/--out-dir`, `--all-packages`). |
+| `src/cmd_build.blood` | `uv.cmd_build` | **Implemented** | `build` — native pure-Python wheel/sdist builder + isolated PEP 517 backend runner for custom/C-extension builds (`--sdist`, `--wheel`, `-o/--out-dir`, `--all-packages`, `--force-pep517`). |
 | `src/cmd_workspace.blood` | `uv.cmd_workspace` | **Implemented** | `workspace` — `[tool.uv.workspace]` discovery (`metadata`, `dir`, `list`). |
 | `src/cmd_format.blood` | `uv.cmd_format` | **Implemented** | `format` — delegates Python formatting to `ruff format`, auto-bootstrapping cached `ruff` when absent (`--version`, `--check`, `--diff`, `--line-length`, `--target-version`). |
 | `src/cmd_auth.blood` | `uv.cmd_auth` | **Implemented** | `auth` — credential store management (`login`, `logout`, `token`, `dir`, `-t/-u/-p`; usage/missing-token exits `2`). |
-| `src/cmd_publish.blood` | `uv.cmd_publish` | **Implemented** | `publish` — PyPI/index multipart wheel/sdist upload (`-t/-u/-p`, `--publish-url`, `--check-url`, `--dry-run`, `--skip-existing`). |
+| `src/cmd_publish.blood` | `uv.cmd_publish` | **Implemented** | `publish` — PyPI/index multipart wheel/sdist upload reading full metadata directly from wheel `METADATA` / sdist `PKG-INFO` (`-t/-u/-p`, `--publish-url`, `--check-url`, `--dry-run`, `--skip-existing`). |
 
 ---
 
@@ -61,17 +62,17 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 
 | `uv` Command | Status | Notes / Scope |
 | --- | --- | --- |
-| `uv init` | **Partial** | Supports `[PATH]`, `--name`, `--bare`, `--lib`, `--no-readme`, `--no-pin-python`, `-p/--python`; creates `pyproject.toml`, `.python-version`, `README.md`, `.gitignore`, `main.py` / `src/<pkg>/__init__.py`. Does not run `git init` (`--vcs`) or `--script`. |
-| `uv add` | **Partial** | Supports `<PACKAGES>...`, `-r/--requirements`, `-d/--dev`, `--group dev`, `-m/--marker`, `--no-sync`, `--frozen`; edits `pyproject.toml`, locks via `uv.resolver`, and syncs `.venv`. Does not yet support `--editable`, `--optional`, or custom dependency groups beyond `dev`. |
-| `uv remove` | **Partial** | Supports `<PACKAGES>...`, `-d/--dev`, `--group dev`, `--no-sync`, `--frozen`; edits `pyproject.toml`, re-locks, and syncs `.venv`. |
+| `uv init` | **Implemented** | Supports `[PATH]`, `--name`, `--bare`, `--lib`, `--no-readme`, `--no-pin-python`, `-p/--python`, `--vcs git\|none`, and `--script <FILE>` (creates PEP 723 script header); creates `pyproject.toml`, `.python-version`, `README.md`, `.gitignore`, `main.py` / `src/<pkg>/__init__.py`. |
+| `uv add` | **Implemented** | Supports `<PACKAGES>...`, `-r/--requirements`, `-d/--dev`, `--group <NAME>` (arbitrary `[dependency-groups.<name>]`), `--optional <EXTRA>` (`[project.optional-dependencies.<extra>]`), `-e/--editable <PATH>`, `-m/--marker`, `--no-sync`, `--frozen`; edits `pyproject.toml` with rollback on failure, locks via `uv.resolver`, and syncs `.venv`. |
+| `uv remove` | **Implemented** | Supports `<PACKAGES>...`, `-d/--dev`, `--group <NAME>`, `--optional <EXTRA>`, `--no-sync`, `--frozen`; edits `pyproject.toml` with rollback on failure, re-locks, and syncs `.venv`. |
 | `uv version` | **Implemented** | Supports read, explicit PEP 440-validated set (exits `2` on invalid version), `--bump major\|minor\|patch\|stable\|alpha\|beta\|rc\|post\|dev`, `--short`, `--dry-run`, `--output-format text\|json`; exits `2` with hint when no `pyproject.toml`. |
 | `uv lock` | **Partial** | Resolves `[project].dependencies` and `[dependency-groups].dev` via `uv.resolver`, writes `uv.lock` (`version = 1`, `revision = 5` with root `[package.metadata]` `requires-dist`/`requires-dev`), supports `--check`/`--check-exists`, `--dry-run`, `--no-dev`, `--refresh`, `--pre`/`--prerelease allow`, `--extra`, `--offline`. |
 | `uv sync` | **Partial** | Reads/creates `uv.lock`, creates/opens `.venv`, downloads & SHA-256 verifies compatible wheels, installs missing/changed packages, removes unlisted packages unless `--inexact`. Supports `--frozen`, `--locked`, `--dry-run`, `--offline`, `--no-install-project`. |
 | `uv export` | **Implemented** | Exports `uv.lock` to `requirements.txt`, PEP 751 `pylock.toml`, or CycloneDX 1.5 JSON (`--format`, `-o/--output-file`, `--no-header`, `--no-hashes`, `--no-emit-project`, `--no-editable`, `--frozen`). |
 | `uv tree` | **Implemented** | Renders unicode dependency tree from `uv.lock` (or `pyproject.toml` fallback), supports `--depth`/`-d`, `--package`, `--prune`, `--invert`, `--outdated`, `--no-dedupe`, `--format text\|json`, `--no-project`, and cycle detection. |
-| `uv run` | **Partial** | Syncs project env unless `--no-sync`, runs commands, `.py` scripts, or `-m/--module` inside project/active `.venv` with `VIRTUAL_ENV` + `PATH` prepended, passthrough of child flags, exit-code propagation, and **PEP 723 inline script metadata** (`# /// script` ... `# ///` -> cached ephemeral env). Does not yet support `--with` ephemeral overrides. |
-| `uv build` | **Partial** | Native pure-Python wheel (`.whl`) and sdist (`.tar.gz`) builder supporting `--sdist`, `--wheel`, `-o/--out-dir` (`src/cmd_build.blood`); C-extension PEP 517 backends not yet executed. |
-| `uv publish` | **Implemented** | Uploads wheels/sdists via PEP 241/PyPI multipart POST (`-t/--token`, `-u/--username`, `-p/--password`, `--publish-url`, `--check-url`, `--dry-run`, `--skip-existing`, `src/cmd_publish.blood`). |
+| `uv run` | **Implemented** | Syncs project env unless `--no-sync`, runs commands, `.py` scripts, or `-m/--module` inside project/active `.venv` with `VIRTUAL_ENV` + `PATH` prepended, passthrough of child flags, exit-code propagation, **PEP 723 inline script metadata** (`# /// script` ... `# ///`), and `-w`/`--with` ephemeral dependency overlays. |
+| `uv build` | **Implemented** | Native pure-Python wheel (`.whl`) and sdist (`.tar.gz`) builder plus isolated PEP 517 backend execution for custom/C-extension backends (`--sdist`, `--wheel`, `-o/--out-dir`, `--all-packages`, `--force-pep517`, `UV_FORCE_PEP517`). |
+| `uv publish` | **Implemented** | Uploads wheels/sdists via PEP 241/PyPI multipart POST extracting full metadata from wheel `METADATA` / sdist `PKG-INFO` (`-t/--token`, `-u/--username`, `-p/--password`, `--publish-url`, `--check-url`, `--dry-run`, `--skip-existing`, `src/cmd_publish.blood`). |
 | `uv format` | **Implemented** | Delegates to `ruff format` and auto-bootstraps cached `ruff` when not installed (`--version`, `--check`, `--diff`, `--line-length`, `--target-version`, `src/cmd_format.blood`). |
 | `uv check` | **Implemented** | Validates project/lockfile/venv and auto-bootstraps cached `ty` when not installed (`src/cmd_check.blood`). |
 | `uv audit` | **Implemented** | Audits project/lockfile packages against OSV advisories (`--format`, `-o/--output-file`, `--ignore`, `--offline` exits `2`, `src/cmd_audit.blood`). |
@@ -92,7 +93,7 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `uv pip uninstall` | **Implemented** | Removes installed distributions via `.dist-info/RECORD` (`-r/--requirements`, `-p/--python`, `--dry-run`); exits `0` with warning when absent. |
 | `uv pip freeze` | **Implemented** | Outputs `name==version` sorted list for target venv (`-p/--python`). |
 | `uv pip list` | **Implemented** | Outputs installed packages in `columns`, `freeze`, or `json` format (`--format`, `-p/--python`). |
-| `uv pip show` | **Implemented** | Shows metadata (`Name`, `Version`, `Location`, `Requires`, `Required-by`, optional `--files`) for installed packages; exits `1` when missing. |
+| `uv pip show` | **Implemented** | Shows full metadata (`Name`, `Version`, `Summary`, `Home-page`, `Author`, `Author-email`, `License`, `Location`, `Requires`, `Required-by`, optional `--files`) for installed packages; exits `1` when missing. |
 | `uv pip tree` | **Implemented** | Renders unicode dependency tree of installed distributions (`--depth`/`-d`, `--package`, `--prune`, `--invert`, `--outdated`, `--no-dedupe`, `--format text\|json`, `-p/--python`). |
 | `uv pip check` | **Implemented** | Verifies installed distributions satisfy each other's `Requires-Dist` version constraints; exits `1` on missing/incompatible requirements. |
 
@@ -119,7 +120,7 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `uv tool uninstall` | **Implemented** | Removes tool environments and their shims (`<NAME>...` or `--all`). |
 | `uv tool dir` | **Implemented** | Prints persistent tools directory (or `--bin` executable shim directory). |
 | `uv tool upgrade` | **Implemented** | Upgrades installed tool(s) (`<NAME>...` or `--all`, `--reinstall`/`--force`), updating venv, wrappers, shims, and `uv-receipt.toml`. |
-| `uv tool audit` | **Unsupported** | Not supported yet. |
+| `uv tool audit` | **Implemented** | Audits installed tool environments against OSV vulnerability advisories (`<TOOL>...` or `--all`, `--format`/`--output-format`, `-o/--output-file`, `--ignore`, `--ignore-until-fixed`, `--service-url`, `--offline` exits `2`). |
 | `uv tool update-shell` | **Implemented** | Idempotently adds `UV_TOOL_BIN_DIR` (`~/.local/bin`) to shell rc (`~/.bashrc`, `~/.zshrc`, or `~/.profile`). |
 | `uvx` (alias binary) | **Implemented** | Invoking the compiled binary as `uvx` (copy or POSIX symlink, detected via `argv[0]`) dispatches directly to `uv tool run`. |
 
@@ -137,7 +138,7 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `uv` Command | Status | Notes / Scope |
 | --- | --- | --- |
 | `uv self version` | **Implemented** | Supports default text, `--short`, and `--output-format json`. |
-| `uv self update` | **Partial** | Honest source-build notice (exits `1`; `--dry-run` prints rebuild instructions and exits `0`). |
+| `uv self update` | **Implemented** | Checks GitHub Releases for newer `uv-blood` versions, supports `--dry-run`, `--force`, `--token`/`-t`, `UV_SELF_UPDATE_URL`, downloads archive, verifies `SHA256SUMS.txt`, and atomically replaces the executable. |
 | `uv auth` (`login`, `logout`, `token`, `dir`) | **Implemented** | Manages `~/.config/uv/credentials.toml` (`login`, `logout`, `token`, `dir`, `-t/-u/-p`; missing-token/usage errors exit `2`, `src/cmd_auth.blood`). |
 | `uv workspace` (`metadata`, `dir`, `list`) | **Implemented** | Discovers `[tool.uv.workspace]` members (`metadata`, `dir`, `list`, `src/cmd_workspace.blood`). |
 | `uv help` / `-h` / `--help` | **Implemented** | Root and per-command help to stdout (`exit 0`). |
@@ -151,30 +152,30 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | Flag | Env Var | Status | Notes |
 | --- | --- | --- | --- |
 | `--cache-dir <DIR>` | `UV_CACHE_DIR` | **Implemented** | Wired in `uv.settings` + `uv.cmd.Context`; falls back to `XDG_CACHE_HOME/uv` then `~/.cache/uv`. |
-| `-n`, `--no-cache` | `UV_NO_CACHE` | **Partial** | Parsed and stored in `Settings`; honored in ephemeral tool/script venv caching. |
+| `-n`, `--no-cache` | `UV_NO_CACHE` | **Implemented** | Isolates invocation to an ephemeral temp cache directory that is cleaned up before and after execution so the persistent cache is neither read nor written. |
 | `--offline` | `UV_OFFLINE` | **Implemented** | Enforced by `uv.index`, `uv.resolver`, `project`, `pip`, and `tool`. |
-| `-q`, `--quiet` | — | **Implemented** | Suppresses `Context.status` and `Context.warn` stderr messages. |
-| `-v`, `--verbose` | — | **Partial** | Parsed and stored in `Settings`; extra verbose trace lines are minimal. |
+| `-q`, `--quiet` | — | **Implemented** | Suppresses `Context.status`, `Context.warn`, and `Context.trace` stderr messages. |
+| `-v`, `--verbose` | — | **Implemented** | Emits diagnostic `verbose:` trace lines to stderr (command, cwd, index URL, cache dir, offline/no-cache state). |
 | `--project <DIR>` | `UV_PROJECT` | **Implemented** | Overrides project discovery starting directory. |
 | `--directory <DIR>` | `UV_WORKING_DIR` | **Implemented** | Overrides working directory for command path resolution and child `uv run` cwd. |
 | `-p`, `--python <SPEC>` | `UV_PYTHON` | **Implemented** | Passed to `uv.venv.find_python` across `init`, `venv`, `lock`, `sync`, `run`, `pip`, `python`, `tool`. |
 | `--frozen` | `UV_FROZEN` | **Implemented** | Disallows re-locking in `add`, `remove`, `sync`, `export`. |
 | `--no-config` | `UV_NO_CONFIG` | **Implemented** | Disables `uv.toml` and `[tool.uv]` config file discovery. |
 | `--config-file <PATH>` | `UV_CONFIG_FILE` | **Implemented** | Loads explicit `uv.toml` config file (`CLI > env > config > defaults`). |
-| `-i`, `--index-url` / `--default-index` | `UV_INDEX_URL` | **Implemented** | Wired into `uv.cmd.Context.index_url` and passed to `uv.resolver`. |
-| `--color <CHOICE>` | — | **Partial** | Parsed into `GlobalOptions.color`; output is currently uncolored plain text. |
+| `-i`, `--index-url` / `--default-index` / `--extra-index-url` / `--index` | `UV_INDEX_URL` / `UV_DEFAULT_INDEX` | **Implemented** | Wired into `uv.cmd.Context` + `uv.config` (`[[index]]`) and resolved across primary + extra indexes in `uv.resolver`. |
+| `-f`, `--find-links` / `--no-index` | `UV_FIND_LINKS` / `UV_NO_INDEX` | **Implemented** | Scans local wheel/sdist directories (and `file://` URLs) via `uv.find_links` and merges with or replaces remote indexes in `uv.resolver`. |
+| `--color <CHOICE>` / `--no-color` | `NO_COLOR` | **Implemented** | Controls ANSI styling for `error:` / `warning:` diagnostics (`always`, `never`, `auto` respecting `NO_COLOR`). |
 | `--no-progress` | `UV_NO_PROGRESS` | **Partial** | Parsed into `GlobalOptions.no_progress` (no animated progress bars emitted). |
-| `--system-certs` / `--native-tls` | `UV_SYSTEM_CERTS` | **Unsupported** | Uses Blood's `http.Client.Host` default TLS roots. |
-| `--allow-insecure-host <HOST>` | `UV_INSECURE_HOST` | **Unsupported** | Not wired into HTTP client config. |
+| `--system-certs` / `--native-tls` | `UV_SYSTEM_CERTS` | **Implemented** | Accepted globally; Blood's `http.Client.Live` loads platform native TLS trust roots via `std.sys.TlsRoots` by default. |
+| `--allow-insecure-host <HOST>` | `UV_INSECURE_HOST` | **Partial** | Switches HTTP client reactor to permit cleartext `http://` and private/loopback IP addresses (e.g. local mirrors); HTTPS TLS certificate validation remains enforced by Blood's `pkg/http`. |
 | `--managed-python` / `--no-managed-python` / `--no-python-downloads` | `UV_MANAGED_PYTHON` / `UV_NO_MANAGED_PYTHON` / `UV_PYTHON_DOWNLOADS` | **Partial** | Parsed in `uv.cli` (`GlobalOptions`), honored in `uv python`. |
 
 ---
 
 ## 4. Known Scope Boundaries & Behavioral Differences
 
-1. **Source distribution (PEP 517) builds:** `uv.resolver`, `uv.source_build`, and `uv.install` resolve and build sdist-only packages into cached wheels via isolated PEP 517/518 build environments across `add`, `lock`, `sync`, `pip install`, `pip sync`, `tool`, and PEP 723 `uv run`. Complex C/Rust extension sdists depend on host system compilers/headers being available.
+1. **Source distribution (PEP 517) builds:** `uv.resolver`, `uv.source_build`, `uv.install`, and `uv.cmd_build` resolve and build sdist-only packages and custom/C-extension projects via isolated PEP 517/518 build environments. Complex C/Rust extension builds depend on host system compilers/headers being available.
 2. **Platform support:** `uv.tags` ranks Linux (`x86_64`, `aarch64`, `i686`, `manylinux*`, `musllinux*`), macOS (`arm64`, `x86_64`, `universal2`), and Windows (`win_amd64`, `win32`, `win_arm64`) wheel tags; venv execution and runtime paths target POSIX layouts primarily.
-3. **Index protocol:** `uv.index` supports PEP 691 JSON Simple API (`application/vnd.pypi.simple.v1+json`) with PEP 503 HTML fallback and PEP 658 `.metadata` sidecar verification; custom authenticated private index reads, `--find-links`, git/path/URL source builds, and `uv.toml` index configs are not yet fully wired.
-4. **Core METADATA subset:** `uv.metadata.DistMetadata` extracts dependency-resolution headers (`Name`, `Version`, `Requires-Python`, `Requires-Dist`, `Provides-Extra`); descriptive fields (`Summary`, `Author`, `License`, `Home-Page`, `Project-URL`) are not yet stored in `DistMetadata`.
-5. **Virtual environment creation:** `uv.venv.create_venv` invokes `python -m venv --without-pip` rather than native zero-subprocess venv creation.
-6. **Locking extensions:** `[tool.uv.sources]` and multi-platform universal resolution remain partial (`uv.lockfile` parses/renders real `uv 0.13.6` revision 5 lockfiles).
+3. **Index & TLS transport:** `uv.index` + `uv.find_links` + `uv.config` support PEP 691 JSON Simple API, PEP 503 HTML fallback, PEP 658 `.metadata` sidecars, local `--find-links` / `file://` directories, `--no-index`, and multi-index `[[index]]`/`--extra-index-url` resolution. `--allow-insecure-host` / `UV_INSECURE_HOST` enables cleartext `http://` and private-IP mirrors, while HTTPS certificate validation remains enforced by Blood's `pkg/http`. Remote HTTP HTML `--find-links` scraping and authenticated private index reads remain out of scope.
+4. **Virtual environment creation:** `uv.venv.create_venv` invokes `python -m venv --without-pip` rather than native zero-subprocess venv creation.
+5. **Locking extensions:** `[tool.uv.sources]` and multi-platform universal resolution remain partial (`uv.lockfile` parses/renders real `uv 0.13.6` revision 5 lockfiles).
