@@ -1,0 +1,137 @@
+namespace uv.export_formats_tests
+
+priv fn sample_lockfile() -> uv.lockfile.Lockfile {
+    let root = uv.lockfile.LockedPackage {
+        name: "my-app",
+        version: "0.2.0",
+        source: "",
+        dependencies: ["requests"],
+        sdist: .None,
+        wheels: [],
+        requires_python: .Some(">=3.12"),
+        source_detail: .Some(uv.lockfile.LockedSource { kind: "editable", value: "." }),
+        dev_dependencies: [
+            uv.lockfile.LockedDependencyGroup {
+                name: "dev",
+                dependencies: [uv.lockfile.LockedDependency { name: "pytest" }],
+            },
+        ],
+    }
+    let requests = uv.lockfile.LockedPackage {
+        name: "requests",
+        version: "2.32.3",
+        source: "https://pypi.org/simple",
+        dependencies: ["idna"],
+        sdist: .Some(uv.lockfile.LockedFile {
+            url: "https://files.pythonhosted.org/packages/requests-2.32.3.tar.gz",
+            hash: .Some("sha256:1111aaaa"),
+            size: .Some(131218u64),
+        }),
+        wheels: [
+            uv.lockfile.LockedFile {
+                url: "https://files.pythonhosted.org/packages/requests-2.32.3-py3-none-any.whl",
+                hash: .Some("sha256:2222bbbb"),
+                size: .Some(64928u64),
+            },
+        ],
+        requires_python: .Some(">=3.8"),
+    }
+    let idna = uv.lockfile.LockedPackage {
+        name: "idna",
+        version: "3.10",
+        source: "https://pypi.org/simple",
+        dependencies: [],
+        sdist: .None,
+        wheels: [
+            uv.lockfile.LockedFile {
+                url: "https://files.pythonhosted.org/packages/idna-3.10-py3-none-any.whl",
+                hash: .Some("sha256:3333cccc"),
+                size: .Some(70442u64),
+            },
+        ],
+        requires_python: .Some(">=3.6"),
+    }
+    uv.lockfile.Lockfile {
+        version: 1u64,
+        revision: 3u64,
+        requires_python: .Some(">=3.12"),
+        packages: [root, requests, idna],
+    }
+}
+
+test "render_pylock_toml produces valid PEP 751 TOML with packages, wheels, sdist, and groups" {
+    let lock = sample_lockfile()
+    let text = uv.export_formats.render_pylock_toml(lock)
+
+    // Parse back with pkg/toml to guarantee syntactic validity
+    let doc = toml.parse(text)?
+    assert doc.get_str("lock-version") == .Some("1.0")
+    assert doc.get_str("created-by") == .Some("uv")
+    assert doc.get_str("requires-python") == .Some(">=3.12")
+
+    let .Some(groups) = doc.get_array("dependency-groups") else {
+        assert false
+        return
+    }
+    assert groups.len() == 1u64
+
+    let .Some(pkgs) = doc.get_array("packages") else {
+        assert false
+        return
+    }
+    assert pkgs.len() == 3u64
+
+    assert text.contains("directory = { path = \".\", editable = true }")
+    assert text.contains("name = \"requests-2.32.3-py3-none-any.whl\"")
+    assert text.contains("hashes = { sha256 = \"2222bbbb\" }")
+    assert text.contains("size = 64928")
+    assert text.contains("sdist = { name = \"requests-2.32.3.tar.gz\"")
+}
+
+test "render_cyclonedx_1_5 produces valid CycloneDX 1.5 JSON with purls, hashes, and dependencies" {
+    let lock = sample_lockfile()
+    let json = uv.export_formats.render_cyclonedx_1_5(lock)
+
+    // Parse back with std.json.Cursor to guarantee valid JSON structure
+    let src: [u8] = json
+    let root = std.json.Cursor.new(src)
+    assert root.field("bomFormat")?.as_str()? == "CycloneDX"
+    assert root.field("specVersion")?.as_str()? == "1.5"
+    assert root.field("version")?.as_u64()? == 1u64
+
+    let meta = root.field("metadata")?
+    let root_comp = meta.field("component")?
+    assert root_comp.field("name")?.as_str()? == "my-app"
+    assert root_comp.field("version")?.as_str()? == "0.2.0"
+
+    let comps = root.field("components")?
+    let comp_count: u64 = 0u64
+    let it = comps
+    loop {
+        let next = it.next_elem()?
+        match next {
+            .None => break,
+            .Some(_) => comp_count += 1u64,
+        }
+    }
+    assert comp_count == 2u64
+
+    let deps = root.field("dependencies")?
+    let dep_count: u64 = 0u64
+    let dit = deps
+    loop {
+        let next = dit.next_elem()?
+        match next {
+            .None => break,
+            .Some(_) => dep_count += 1u64,
+        }
+    }
+    assert dep_count == 3u64
+
+    assert json.contains("\"purl\": \"pkg:pypi/requests@2.32.3\"")
+    assert json.contains("\"purl\": \"pkg:pypi/idna@3.10\"")
+    assert json.contains("\"alg\": \"SHA-256\"")
+    assert json.contains("\"content\": \"2222bbbb\"")
+    assert json.contains("\"dependsOn\": [\"requests@2.32.3\"]")
+    assert json.contains("\"dependsOn\": [\"idna@3.10\"]")
+}
