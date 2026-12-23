@@ -976,47 +976,278 @@ priv fn cmd_export(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, s
     0
 }
 
-priv fn render_tree_node(
-    lock: uv.lockfile.Lockfile,
-    idx: u64,
+priv fn json_esc_tree(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+priv fn latest_index_version(
+    ctx: uv.cmd.Context,
+    name: str,
+    current_ver: str,
+) -> Option<str> needs { http.Client, std.sys.Fs } {
+    let cur_parsed: Option<uv.pep440.Version> = try {
+        Option.Some(uv.pep440.Version.parse(current_ver)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(cur_v) = cur_parsed else {
+        return .None
+    }
+    let allow_pre = uv.pep440.Version.is_prerelease(cur_v) || uv.pep440.Version.is_devrelease(cur_v)
+    let idx_opt: Option<uv.index.PackageIndex> = try {
+        Option.Some(uv.index.fetch_package(ctx.index_url, name, ctx.settings.cache_dir, ctx.settings.offline)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(idx) = idx_opt else {
+        return .None
+    }
+    let best_v: Option<uv.pep440.Version> = .None
+    let best_s: str = ""
+    for f in idx.files {
+        if f.yanked {
+            continue
+        }
+        let ver_str_opt: Option<str> = match uv.tags.parse_wheel_filename(f.filename) {
+            .Some(w) => .Some(w.version),
+            .None => match uv.tags.parse_sdist_filename(f.filename) {
+                .Some(pair) => .Some(pair.1),
+                .None => .None,
+            },
+        }
+        let .Some(vs) = ver_str_opt else {
+            continue
+        }
+        let parsed: Option<uv.pep440.Version> = try {
+            Option.Some(uv.pep440.Version.parse(vs)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(v) = parsed else {
+            continue
+        }
+        if !allow_pre && (uv.pep440.Version.is_prerelease(v) || uv.pep440.Version.is_devrelease(v)) {
+            continue
+        }
+        if v.cmp(cur_v) is Ordering.Greater {
+            let is_better = match best_v {
+                .None => true,
+                .Some(bv) => v.cmp(bv) is Ordering.Greater,
+            }
+            if is_better {
+                best_v = .Some(v)
+                best_s = vs
+            }
+        }
+    }
+    if best_v.is_some() {
+        .Some(best_s)
+    } else {
+        .None
+    }
+}
+
+priv fn render_graph_text_node(
+    name: str,
     prefix: str,
+    is_root: bool,
+    is_last: bool,
     depth: u64,
     max_depth: u64,
-    visited: Vec<str>,
+    no_dedupe: bool,
+    pruned: Set<str>,
+    versions: Map<str, str>,
+    latest_map: Map<str, str>,
+    adj: Map<str, Vec<str>>,
+    mut visited: Set<str>,
+    mut stack: Set<str>,
     mut out: str,
 ) {
-    let pkg = lock.packages[idx].clone()
-    out.push("${pkg.name} v${pkg.version}")
-    if visited.contains(pkg.name) {
+    if pruned.contains(name) {
+        return
+    }
+    let ver = versions.lookup(name) ?? ""
+    let label = if ver.is_empty() { name.clone() } else { "$name v$ver" }
+    if latest_map.lookup(name) is .Some(latest) {
+        label.push(" (latest: v$latest)")
+    }
+    let already_shown = !no_dedupe && visited.contains(name)
+    let in_cycle = stack.contains(name)
+
+    if is_root {
+        out.push(label)
+    } else {
+        out.push(prefix)
+        if is_last {
+            out.push("└── ")
+        } else {
+            out.push("├── ")
+        }
+        out.push(label)
+    }
+
+    let raw_children = adj.lookup(name) ?? []
+    let children: Vec<str> = []
+    for c in raw_children {
+        if !pruned.contains(c) {
+            children.push(c.clone())
+        }
+    }
+    if (already_shown || in_cycle) && !children.is_empty() {
         out.push(" (*)\n")
         return
     }
     out.push("\n")
+    let _ = visited.insert(name.clone())
+
+    if depth >= max_depth || children.is_empty() {
+        return
+    }
+
+    let _ = stack.insert(name.clone())
+    let child_prefix = if is_root {
+        ""
+    } else if is_last {
+        "${prefix}    "
+    } else {
+        "${prefix}│   "
+    }
+    let count = children.len()
+    let i: u64 = 0u64
+    for child in children {
+        let last = i + 1u64 == count
+        render_graph_text_node(
+            child,
+            child_prefix,
+            false,
+            last,
+            depth + 1u64,
+            max_depth,
+            no_dedupe,
+            pruned,
+            versions,
+            latest_map,
+            adj,
+            mut visited,
+            mut stack,
+            mut out,
+        )
+        i += 1u64
+    }
+    let _ = stack.remove(name)
+}
+
+priv fn collect_reachable_nodes(
+    name: str,
+    depth: u64,
+    max_depth: u64,
+    pruned: Set<str>,
+    adj: Map<str, Vec<str>>,
+    mut seen: Set<str>,
+    mut order: Vec<str>,
+) {
+    if pruned.contains(name) || !seen.insert(name.clone()) {
+        return
+    }
+    order.push(name.clone())
     if depth >= max_depth {
         return
     }
-    let next_visited = visited.clone()
-    next_visited.push(pkg.name.clone())
-
-    let child_indices: Vec<u64> = []
-    for dep in pkg.dependencies {
-        if lock.find(dep) is .Some(ci) {
-            child_indices.push(ci)
-        }
-    }
-    let total = child_indices.len()
-    for i in 0..total {
-        let is_last = (i + 1) == total
-        let branch = if is_last { "└── " } else { "├── " }
-        let child_prefix = prefix.clone()
-        child_prefix.push(if is_last { "    " } else { "│   " })
-        out.push(prefix)
-        out.push(branch)
-        render_tree_node(lock, child_indices[i], child_prefix, depth + 1, max_depth, next_visited, mut out)
+    let children = adj.lookup(name) ?? []
+    for c in children {
+        collect_reachable_nodes(c, depth + 1u64, max_depth, pruned, adj, mut seen, mut order)
     }
 }
 
-priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+priv fn render_graph_json(
+    workspace_root: str,
+    inverted: bool,
+    roots: Vec<str>,
+    max_depth: u64,
+    pruned: Set<str>,
+    versions: Map<str, str>,
+    latest_map: Map<str, str>,
+    adj: Map<str, Vec<str>>,
+) -> str {
+    let seen: Set<str> = Set.new<str>()
+    let order: Vec<str> = []
+    for r in roots {
+        collect_reachable_nodes(r, 0u64, max_depth, pruned, adj, mut seen, mut order)
+    }
+
+    let out = "{\n"
+    out.push("  \"schema\": {\n    \"version\": \"preview\"\n  },\n")
+    out.push("  \"workspace_root\": \"${json_esc_tree(workspace_root)}\",\n")
+    let inv_s = if inverted { "true" } else { "false" }
+    out.push("  \"inverted\": $inv_s,\n")
+    out.push("  \"roots\": [")
+    let ri: u64 = 0u64
+    for r in roots {
+        if pruned.contains(r) {
+            continue
+        }
+        if ri > 0u64 { out.push(",") }
+        let rv = versions.lookup(r) ?? ""
+        let rid = if rv.is_empty() { r.clone() } else { "$r==$rv" }
+        out.push("\n    { \"id\": \"${json_esc_tree(rid)}\" }")
+        ri += 1u64
+    }
+    if ri > 0u64 { out.push("\n  ") }
+    out.push("],\n")
+
+    out.push("  \"resolution\": {")
+    let ni: u64 = 0u64
+    for name in order {
+        if ni > 0u64 { out.push(",") }
+        let ver = versions.lookup(name) ?? ""
+        let nid = if ver.is_empty() { name.clone() } else { "$name==$ver" }
+        out.push("\n    \"${json_esc_tree(nid)}\": {\n")
+        out.push("      \"name\": \"${json_esc_tree(name)}\",\n")
+        out.push("      \"version\": \"${json_esc_tree(ver)}\",\n")
+        if latest_map.lookup(name) is .Some(latest) {
+            out.push("      \"latest_version\": \"${json_esc_tree(latest)}\",\n")
+        }
+        out.push("      \"kind\": \"package\",\n")
+        out.push("      \"dependencies\": [")
+        let children = adj.lookup(name) ?? []
+        let ci: u64 = 0u64
+        for c in children {
+            if pruned.contains(c) {
+                continue
+            }
+            if ci > 0u64 { out.push(", ") }
+            let cv = versions.lookup(c) ?? ""
+            let cid = if cv.is_empty() { c.clone() } else { "$c==$cv" }
+            out.push("{ \"id\": \"${json_esc_tree(cid)}\" }")
+            ci += 1u64
+        }
+        out.push("]\n")
+        out.push("    }")
+        ni += 1u64
+    }
+    if ni > 0u64 { out.push("\n  ") }
+    out.push("}\n")
+    out.push("}\n")
+    out
+}
+
+priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } fails { uv.Error } {
     let max_depth: u64 = match ctx.args.option_value("--depth") {
         .Some(d) => try {
             std.text.parse_u64(d)?
@@ -1025,6 +1256,26 @@ priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
         },
         .None => 255u64,
     }
+    let fmt = ctx.args.option_value("--format") ?? "text"
+    if fmt != "text" && fmt != "json" {
+        return uv.cmd.fail_usage("invalid value '$fmt' for '--format <FORMAT>' (expected text or json)")
+    }
+    let invert = ctx.args.has_option("--invert")
+    let no_dedupe = ctx.args.has_option("--no-dedupe")
+    let outdated = ctx.args.has_option("--outdated")
+    let pkg_filters = ctx.args.option_values("--package")
+    let pruned: Set<str> = Set.new<str>()
+    for pr in ctx.args.option_values("--prune") {
+        let _ = pruned.insert(uv.pep508.normalize_name(pr))
+    }
+
+    let versions: Map<str, str> = Map.new<str, str>()
+    let adj: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let incoming: Set<str> = Set.new<str>()
+    let all_names: Vec<str> = []
+    let default_roots: Vec<str> = []
+    let workspace_root: str = ctx.cwd.clone()
+    let non_root_names: Set<str> = Set.new<str>()
 
     if ctx.args.has_option("--no-project") {
         let venv_opt = uv.venv.active_venv()
@@ -1034,53 +1285,184 @@ priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
         let .Some(venv) = venv_opt else {
             fail uv.Error { message: "no virtual environment found for `uv tree --no-project`" }
         }
+        workspace_root = venv.root.clone()
         let dists = uv.install.installed_dists(venv)?
-        let out = ""
+        let env = uv.markers.linux_x86_64(venv.python_version)
         for d in dists {
-            out.push("${d.name} v${d.version}\n")
+            versions.insert(d.name.clone(), d.version.clone())
+            all_names.push(d.name.clone())
+            let _ = non_root_names.insert(d.name.clone())
         }
-        uv.cmd.write_stdout(out)?
-        return 0
-    }
-
-    let maybe_proj = uv.project.find_project(ctx.project_start_dir())?
-    let .Some(proj) = maybe_proj else {
-        return uv.cmd.fail_missing_project(.None)
-    }
-
-    let lock_path = std.path.join(proj.root, "uv.lock")
-    if uv.file_exists(lock_path)? {
-        let raw = uv.read_text_file(lock_path)?
-        let lock = uv.lockfile.parse_lockfile(raw)?
-        let start_idx: Option<u64> = match ctx.args.option_value("--package") {
-            .Some(name) => lock.find(name),
-            .None => lock.root_package(),
-        }
-        let .Some(idx) = start_idx else {
-            if lock.packages.is_empty() {
-                uv.cmd.println_out("${proj.name} v${proj.version}")?
-                return 0
+        for d in dists {
+            let deps: Vec<str> = []
+            for raw_req in d.requires_dist {
+                let parsed_opt: Option<uv.pep508.Requirement> = try {
+                    Option.Some(uv.pep508.Requirement.parse(raw_req)?)
+                } catch {
+                    _ => .None,
+                }
+                if parsed_opt is .Some(req) {
+                    if uv.pep508.Requirement.evaluate(req, env, "") && versions.contains(req.name) && !deps.contains(req.name) {
+                        deps.push(req.name)
+                    }
+                }
             }
-            let out = ""
-            render_tree_node(lock, 0, "", 0, max_depth, [], mut out)
-            uv.cmd.write_stdout(out)?
-            return 0
+            deps.sort()
+            if !invert {
+                for dep in deps {
+                    let _ = incoming.insert(dep.clone())
+                }
+                adj.insert(d.name.clone(), move deps)
+            } else {
+                for dep in deps {
+                    let cur = adj.lookup(dep) ?? []
+                    if !cur.contains(d.name) {
+                        cur.push(d.name.clone())
+                    }
+                    cur.sort()
+                    adj.insert(dep.clone(), move cur)
+                    let _ = incoming.insert(d.name.clone())
+                }
+            }
         }
-        let out = ""
-        render_tree_node(lock, idx, "", 0, max_depth, [], mut out)
-        uv.cmd.write_stdout(out)?
+    } else {
+        let maybe_proj = uv.project.find_project(ctx.project_start_dir())?
+        let .Some(proj) = maybe_proj else {
+            return uv.cmd.fail_missing_project(.None)
+        }
+        workspace_root = proj.root.clone()
+        let lock_path = std.path.join(proj.root, "uv.lock")
+        if uv.file_exists(lock_path)? {
+            let raw = uv.read_text_file(lock_path)?
+            let lock = uv.lockfile.parse_lockfile(raw)?
+            for pkg in lock.packages {
+                versions.insert(pkg.name.clone(), pkg.version.clone())
+                all_names.push(pkg.name.clone())
+                if !pkg.source.is_empty() {
+                    let _ = non_root_names.insert(pkg.name.clone())
+                }
+            }
+            for pkg in lock.packages {
+                if !invert {
+                    let deps: Vec<str> = []
+                    for dep in pkg.dependencies {
+                        if versions.contains(dep) && !deps.contains(dep) {
+                            deps.push(dep.clone())
+                            let _ = incoming.insert(dep.clone())
+                        }
+                    }
+                    adj.insert(pkg.name.clone(), move deps)
+                } else {
+                    for dep in pkg.dependencies {
+                        if versions.contains(dep) {
+                            let cur = adj.lookup(dep) ?? []
+                            if !cur.contains(pkg.name) {
+                                cur.push(pkg.name.clone())
+                            }
+                            cur.sort()
+                            adj.insert(dep.clone(), move cur)
+                            let _ = incoming.insert(pkg.name.clone())
+                        }
+                    }
+                }
+            }
+            if !invert {
+                if lock.root_package() is .Some(ridx) {
+                    default_roots.push(lock.packages[ridx].name.clone())
+                }
+            }
+        } else {
+            let root_norm = uv.pep508.normalize_name(proj.name)
+            versions.insert(root_norm.clone(), proj.version.clone())
+            all_names.push(root_norm.clone())
+            let deps: Vec<str> = []
+            for raw_dep in proj.dependencies {
+                let dname = try {
+                    let r = uv.pep508.Requirement.parse(raw_dep)?
+                    r.name
+                } catch {
+                    _ => raw_dep.clone(),
+                }
+                if !versions.contains(dname) {
+                    versions.insert(dname.clone(), "")
+                    all_names.push(dname.clone())
+                }
+                deps.push(dname.clone())
+                if !invert {
+                    let _ = incoming.insert(dname)
+                } else {
+                    let cur = adj.lookup(dname) ?? []
+                    if !cur.contains(root_norm) {
+                        cur.push(root_norm.clone())
+                    }
+                    adj.insert(dname, move cur)
+                    let _ = incoming.insert(root_norm.clone())
+                }
+            }
+            if !invert {
+                adj.insert(root_norm.clone(), move deps)
+                default_roots.push(root_norm)
+            }
+        }
+    }
+
+    let roots: Vec<str> = []
+    if !pkg_filters.is_empty() {
+        for pf in pkg_filters {
+            let norm = uv.pep508.normalize_name(pf)
+            if !versions.contains(norm) {
+                return uv.cmd.fail_usage("package `$pf` not found in dependency graph")
+            }
+            if !roots.contains(norm) {
+                roots.push(norm)
+            }
+        }
+    } else if !default_roots.is_empty() {
+        roots = default_roots
+    } else {
+        for name in all_names {
+            if !incoming.contains(name) {
+                roots.push(name.clone())
+            }
+        }
+        if roots.is_empty() {
+            for name in all_names {
+                roots.push(name.clone())
+            }
+        }
+    }
+
+    let latest_map: Map<str, str> = Map.new<str, str>()
+    if outdated {
+        for name in all_names {
+            if !non_root_names.contains(name) {
+                continue
+            }
+            if versions.lookup(name) is .Some(ver) {
+                if !ver.is_empty() {
+                    if latest_index_version(ctx, name, ver) is .Some(latest) {
+                        latest_map.insert(name.clone(), latest)
+                    }
+                }
+            }
+        }
+    }
+
+    if fmt == "json" {
+        let json = render_graph_json(workspace_root, invert, roots, max_depth, pruned, versions, latest_map, adj)
+        uv.cmd.write_stdout(json)?
         return 0
     }
 
-    let out = "${proj.name} v${proj.version}\n"
-    if max_depth > 0 {
-        let total = proj.dependencies.len()
-        for i in 0..total {
-            let branch = if (i + 1) == total { "└── " } else { "├── " }
-            out.push("$branch${proj.dependencies[i]}\n")
-        }
+    let visited: Set<str> = Set.new<str>()
+    let stack: Set<str> = Set.new<str>()
+    let out = ""
+    for r in roots {
+        render_graph_text_node(r, "", true, true, 0u64, max_depth, no_dedupe, pruned, versions, latest_map, adj, mut visited, mut stack, mut out)
     }
-    uv.cmd.write_stdout(out)?
+    if !out.is_empty() {
+        uv.cmd.write_stdout(out)?
+    }
     0
 }
 

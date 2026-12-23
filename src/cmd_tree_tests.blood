@@ -1,0 +1,176 @@
+namespace uv.cmd_tree_tests
+
+priv const TEST_INDEX: str = "https://index.test/simple"
+
+priv fn run_project_cmd(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    let ctx = uv.cmd.Context.from_parsed(move parsed)
+    uv.cmd_project.run(ctx)?
+}
+
+priv fn run_pip_cmd(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    let ctx = uv.cmd.Context.from_parsed(move parsed)
+    uv.cmd_pip.run(ctx)?
+}
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn route_simple(name: str, files_json: str) -> http.StubRoute {
+    let headers = http.ClientHeaders.new()
+    let _ = try { headers.set("content-type", "application/vnd.pypi.simple.v1+json")? }
+    let body = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"$name\",\"files\":[$files_json]}"
+    http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/simple/$name/" },
+        200u16,
+        move headers,
+        std.bytes.of_str(body),
+    )
+}
+
+priv fn setup_project_with_lock(root: str) needs { std.sys.Fs } fails { uv.Error } {
+    uv.make_dir_all(root)?
+    uv.write_text_file(
+        std.path.join(root, "pyproject.toml"),
+        "[project]\nname = \"demo-app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\ndependencies = [\"web>=1.0\"]\n",
+    )?
+    let lock = "version = 1\nrevision = 3\nrequires-python = \">=3.12\"\n\n"
+    lock.push("[[package]]\nname = \"demo-app\"\nversion = \"0.1.0\"\nsource = { virtual = \".\" }\ndependencies = [\n  { name = \"web\" },\n]\n\n")
+    lock.push("[[package]]\nname = \"web\"\nversion = \"1.0.0\"\nsource = { registry = \"https://index.test/simple\" }\ndependencies = [\n  { name = \"core\" },\n]\n\n")
+    lock.push("[[package]]\nname = \"core\"\nversion = \"0.5.0\"\nsource = { registry = \"https://index.test/simple\" }\n")
+    uv.write_text_file(std.path.join(root, "uv.lock"), lock)?
+}
+
+priv fn setup_venv_with_dists(venv_root: str) needs { std.sys.Fs } fails { uv.Error } {
+    let sp = std.path.join(venv_root, "lib/python3.12/site-packages")
+    uv.make_dir_all(std.path.join(venv_root, "bin"))?
+    uv.make_dir_all(std.path.join(sp, "web-1.0.0.dist-info"))?
+    uv.make_dir_all(std.path.join(sp, "core-0.5.0.dist-info"))?
+    uv.write_text_file(std.path.join(venv_root, "pyvenv.cfg"), "home = /usr/bin\nversion = 3.12.8\n")?
+    uv.write_text_file(std.path.join(venv_root, "bin/python"), "#!/bin/sh\n")?
+    uv.write_text_file(
+        std.path.join(sp, "web-1.0.0.dist-info/METADATA"),
+        "Metadata-Version: 2.1\nName: web\nVersion: 1.0.0\nRequires-Dist: core>=0.5\n",
+    )?
+    uv.write_text_file(
+        std.path.join(sp, "core-0.5.0.dist-info/METADATA"),
+        "Metadata-Version: 2.1\nName: core\nVersion: 0.5.0\n",
+    )?
+}
+
+test "uv tree supports --invert, --package, --depth, --outdated, and --format json" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_simple(
+            "web",
+            "{\"filename\":\"web-1.0.0-py3-none-any.whl\",\"url\":\"https://index.test/web-1.0.0-py3-none-any.whl\",\"hashes\":{},\"yanked\":false},{\"filename\":\"web-2.1.0-py3-none-any.whl\",\"url\":\"https://index.test/web-2.1.0-py3-none-any.whl\",\"hashes\":{},\"yanked\":false}",
+        ))
+        .with_route(route_simple(
+            "core",
+            "{\"filename\":\"core-0.5.0-py3-none-any.whl\",\"url\":\"https://index.test/core-0.5.0-py3-none-any.whl\",\"hashes\":{},\"yanked\":false}",
+        ))
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(move cfg),
+    } {
+        std.sys.Env.Test.set("UV_CACHE_DIR", "/cache")
+        setup_project_with_lock("/proj")?
+
+        // Default tree
+        assert run_project_cmd(["--directory", "/proj", "tree"])? == 0
+        let t0 = take_out()?
+        assert t0.contains("demo-app v0.1.0\n")
+        assert t0.contains("└── web v1.0.0\n")
+        assert t0.contains("    └── core v0.5.0\n")
+
+        // --depth 1 stops before core
+        assert run_project_cmd(["--directory", "/proj", "tree", "--depth", "1"])? == 0
+        let td = take_out()?
+        assert td.contains("web v1.0.0")
+        assert !td.contains("core v0.5.0")
+
+        // --invert shows core -> web -> demo-app
+        assert run_project_cmd(["--directory", "/proj", "tree", "--invert", "--package", "core"])? == 0
+        let ti = take_out()?
+        assert ti.contains("core v0.5.0\n")
+        assert ti.contains("└── web v1.0.0\n")
+        assert ti.contains("    └── demo-app v0.1.0\n")
+
+        // --outdated annotates web with (latest: v2.1.0) and leaves core unannotated
+        assert run_project_cmd(["--directory", "/proj", "--index-url", TEST_INDEX, "tree", "--outdated"])? == 0
+        let to = take_out()?
+        assert to.contains("web v1.0.0 (latest: v2.1.0)")
+        assert !to.contains("core v0.5.0 (latest:")
+
+        // --format json produces valid parseable JSON with latest_version and inverted flag
+        assert run_project_cmd(["--directory", "/proj", "--index-url", TEST_INDEX, "tree", "--format", "json", "--outdated"])? == 0
+        let jtext = take_out()?
+        let jbytes: [u8] = jtext
+        let root = std.json.Cursor.new(jbytes)
+        assert root.field("workspace_root")?.as_str()? == "/proj"
+        assert !root.field("inverted")?.as_bool()?
+        let res = root.field("resolution")?
+        let web_node = res.field("web==1.0.0")?
+        assert web_node.field("latest_version")?.as_str()? == "2.1.0"
+
+        // Invalid --format returns exit 2
+        assert run_project_cmd(["--directory", "/proj", "tree", "--format", "xml"])? == 2
+        let _ = take_err()?
+
+        // Unknown --package returns exit 2
+        assert run_project_cmd(["--directory", "/proj", "tree", "--package", "missing-pkg"])? == 2
+        let _ = take_err()?
+    }
+}
+
+test "uv pip tree supports --invert, --package, --depth, and --outdated" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_simple(
+            "web",
+            "{\"filename\":\"web-1.0.0-py3-none-any.whl\",\"url\":\"https://index.test/web-1.0.0-py3-none-any.whl\",\"hashes\":{},\"yanked\":false},{\"filename\":\"web-2.1.0-py3-none-any.whl\",\"url\":\"https://index.test/web-2.1.0-py3-none-any.whl\",\"hashes\":{},\"yanked\":false}",
+        ))
+        .with_route(route_simple(
+            "core",
+            "{\"filename\":\"core-0.5.0-py3-none-any.whl\",\"url\":\"https://index.test/core-0.5.0-py3-none-any.whl\",\"hashes\":{},\"yanked\":false}",
+        ))
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(move cfg),
+    } {
+        std.sys.Env.Test.set("UV_CACHE_DIR", "/cache")
+        std.sys.Env.Test.set("VIRTUAL_ENV", "/env")
+        setup_venv_with_dists("/env")?
+
+        // pip tree --outdated
+        assert run_pip_cmd(["--index-url", TEST_INDEX, "pip", "tree", "--outdated"])? == 0
+        let out1 = take_out()?
+        let _ = take_err()?
+        assert out1.contains("web v1.0.0 (latest: v2.1.0)\n")
+        assert out1.contains("└── core v0.5.0\n")
+
+        // pip tree --invert --package core
+        assert run_pip_cmd(["pip", "tree", "--invert", "--package", "core"])? == 0
+        let out2 = take_out()?
+        let _ = take_err()?
+        assert out2.contains("core v0.5.0\n")
+        assert out2.contains("└── web v1.0.0\n")
+    }
+}
