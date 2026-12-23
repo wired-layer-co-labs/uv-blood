@@ -55,3 +55,109 @@ test "cache path, recursive size, prune, and clean" {
         assert missing.size()? == 0u64
     }
 }
+
+test "cache safe paths refuse traversal and remove_entry handles nested and missing entries" {
+    provide { std.sys.MemFs } {
+        let c: uv.cache.Cache = uv.cache.Cache.open("/cache/root")
+        assert c.safe_path("simple/demo.json")? == "/cache/root/simple/demo.json"
+        let bad_paths = ["", "/abs", "../escape", "simple/../../escape", "simple//x", "simple/./x", "simple\\x"]
+        for rel in bad_paths {
+            let rejected: bool = try {
+                let _ = c.safe_path(rel)?
+                false
+            } catch {
+                uv.Error { .. } => true,
+            }
+            assert rejected
+        }
+        let reject_remove: bool = try {
+            let _ = c.remove_entry("../outside")?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert reject_remove
+        assert !c.remove_entry("missing/file")?
+
+        std.sys.Fs.make_dir_all(c.path("nested/a/b"))?
+        std.sys.Fs.write_atomic(c.path("nested/a/b/file.bin"), std.bytes.of_str("data").view_of())?
+        assert c.size()? == 4u64
+        assert c.remove_entry("nested/a/b/file.bin")?
+        assert !c.remove_entry("nested/a/b/file.bin")?
+        assert c.remove_entry("nested")?
+        assert !std.sys.Fs.exists(c.path("nested"))?
+    }
+}
+
+test "cache clear_package removes package artifacts and leaves other packages intact" {
+    provide { std.sys.MemFs } {
+        let c: uv.cache.Cache = uv.cache.Cache.open("/cache/root")
+        std.sys.Fs.make_dir_all(c.path("simple"))?
+        std.sys.Fs.make_dir_all(c.path("wheels/demo-pkg"))?
+        std.sys.Fs.make_dir_all(c.path("metadata/demo-pkg"))?
+        std.sys.Fs.make_dir_all(c.path("sdists/demo-pkg"))?
+        std.sys.Fs.make_dir_all(c.path("wheels/other"))?
+        std.sys.Fs.make_dir_all(c.path("metadata/other"))?
+        std.sys.Fs.write_atomic(c.path("simple/demo-pkg.json"), std.bytes.of_str("json").view_of())?
+        std.sys.Fs.write_atomic(c.path("simple/other.json"), std.bytes.of_str("o").view_of())?
+        std.sys.Fs.write_atomic(c.path("wheels/demo-pkg/demo.whl"), std.bytes.of_str("wheel").view_of())?
+        std.sys.Fs.write_atomic(c.path("metadata/demo-pkg/1.0.metadata"), std.bytes.of_str("meta").view_of())?
+        std.sys.Fs.write_atomic(c.path("sdists/demo-pkg/demo.tar.gz"), std.bytes.of_str("sdist").view_of())?
+        std.sys.Fs.write_atomic(c.path("wheels/other/other.whl"), std.bytes.of_str("ow").view_of())?
+        std.sys.Fs.write_atomic(c.path("metadata/other/1.0.metadata"), std.bytes.of_str("om").view_of())?
+
+        let removed = c.clear_package("Demo_Pkg")?
+        assert removed.0 == 4u64
+        assert removed.1 == 18u64
+        assert !std.sys.Fs.exists(c.path("simple/demo-pkg.json"))?
+        assert !std.sys.Fs.exists(c.path("wheels/demo-pkg"))?
+        assert !std.sys.Fs.exists(c.path("metadata/demo-pkg"))?
+        assert !std.sys.Fs.exists(c.path("sdists/demo-pkg"))?
+        assert std.sys.Fs.exists(c.path("simple/other.json"))?
+        assert std.sys.Fs.exists(c.path("wheels/other/other.whl"))?
+        assert std.sys.Fs.exists(c.path("metadata/other/1.0.metadata"))?
+        let missing = c.clear_package("demo-pkg")?
+        assert missing.0 == 0u64
+        assert missing.1 == 0u64
+
+        let bad_name: bool = try {
+            let _ = c.clear_package("../escape")?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert bad_name
+        let bad_empty: bool = try {
+            let _ = c.clear_package("")?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert bad_empty
+    }
+}
+
+test "cache prune preserves index and metadata and size ignores missing/nested paths" {
+    provide { std.sys.MemFs } {
+        let c: uv.cache.Cache = uv.cache.Cache.open("/cache/root")
+        std.sys.Fs.make_dir_all(c.path("simple"))?
+        std.sys.Fs.make_dir_all(c.path("metadata/demo"))?
+        std.sys.Fs.make_dir_all(c.path("wheels/demo/sub"))?
+        std.sys.Fs.make_dir_all(c.path("sdists/demo"))?
+        std.sys.Fs.write_atomic(c.path("simple/demo.json"), std.bytes.of_str("abcd").view_of())?
+        std.sys.Fs.write_atomic(c.path("metadata/demo/1.0.metadata"), std.bytes.of_str("12345").view_of())?
+        std.sys.Fs.write_atomic(c.path("wheels/demo/sub/demo.whl"), std.bytes.of_str("0123456789").view_of())?
+        std.sys.Fs.write_atomic(c.path("sdists/demo/demo.tar.gz"), std.bytes.of_str("xyz").view_of())?
+        assert c.size()? == 22u64
+        c.prune()?
+        assert !std.sys.Fs.exists(c.path("wheels"))?
+        assert !std.sys.Fs.exists(c.path("sdists"))?
+        assert std.sys.Fs.exists(c.path("simple/demo.json"))?
+        assert std.sys.Fs.exists(c.path("metadata/demo/1.0.metadata"))?
+        assert c.size()? == 9u64
+        c.clean()?
+        assert c.size()? == 0u64
+        assert std.sys.Fs.exists(c.root)?
+        assert !std.sys.Fs.exists(c.path("metadata"))?
+    }
+}

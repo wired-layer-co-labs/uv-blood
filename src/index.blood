@@ -5,6 +5,7 @@ namespace uv.index;
 pub const MAX_RESPONSE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 priv const SIMPLE_ACCEPT: str = "application/vnd.pypi.simple.v1+json"
+priv const SIMPLE_HTML_ACCEPT: str = "application/vnd.pypi.simple.v1+html, text/html"
 
 @derive(std.Eq, std.Show)
 pub struct FileHash {
@@ -21,12 +22,15 @@ pub struct FileEntry {
     pub size: Option<u64>,
     pub yanked: bool,
     pub metadata_url: Option<str>,
+    pub metadata_hashes: Vec<FileHash> = [],
+    pub metadata_size: Option<u64> = .None,
 }
 
 @derive(std.Eq, std.Show)
 pub struct PackageIndex {
     pub name: str,
     pub files: Vec<FileEntry>,
+    pub api_version: Option<str> = .None,
 }
 
 /// Default public index URL.
@@ -86,7 +90,7 @@ priv fn http_error(err: http.ClientError) -> uv.Error {
     uv.Error { message: http.ClientError.describe(err) }
 }
 
-priv fn http_get(url: str, accept: str, max_bytes: u64) -> http.ClientResponse needs { http.Client } fails { uv.Error } {
+priv fn http_send(url: str, accept: str, max_bytes: u64) -> http.ClientResponse needs { http.Client } fails { uv.Error } {
     let req0: http.ClientRequest = http.ClientRequest.get(url)
     let req1: http.ClientRequest = try {
         req0.with_header("Accept", accept)?
@@ -94,11 +98,21 @@ priv fn http_get(url: str, accept: str, max_bytes: u64) -> http.ClientResponse n
         _ => fail uv.Error { message: "invalid HTTP request header" },
     }
     let req2: http.ClientRequest = req1.with_max_response_bytes(max_bytes)
-    let resp: http.ClientResponse = try {
+    try {
         http.Client.execute(req2)?
     } catch {
         err => fail http_error(err),
     }
+}
+
+priv fn ensure_status_ok(status: u16) fails { uv.Error } {
+    if status < 200u16 || status >= 300u16 {
+        fail uv.Error { message: "HTTP request failed with status $status" }
+    }
+}
+
+priv fn http_get(url: str, accept: str, max_bytes: u64) -> http.ClientResponse needs { http.Client } fails { uv.Error } {
+    let resp: http.ClientResponse = http_send(url, accept, max_bytes)?
     try {
         let ok: http.ClientResponse = resp.filter_status_ok()?
         ok
@@ -132,8 +146,19 @@ priv fn trim_index_base(index_url: str) -> str fails { uv.Error } {
     index_url[0..end].clone()
 }
 
-/// Fetches (or reads offline) a package's PEP 691 simple-index JSON page.
+/// Fetches (or reads offline) a package's simple-index page (PEP 691 JSON or PEP 503 HTML).
 pub fn fetch_package(index_url: str, name: str, cache_root: str, offline: bool) -> PackageIndex needs { http.Client, std.sys.Fs } fails { uv.Error } {
+    fetch_package_with_cache(index_url, name, cache_root, offline, false)?
+}
+
+/// Like `fetch_package`, optionally reusing an existing cached index without any network request.
+pub fn fetch_package_with_cache(
+    index_url: str,
+    name: str,
+    cache_root: str,
+    offline: bool,
+    prefer_cache: bool,
+) -> PackageIndex needs { http.Client, std.sys.Fs } fails { uv.Error } {
     let normalized: str = normalize_package_name(name)
     check_component("package name", normalized)?
     let base: str = trim_index_base(index_url)?
@@ -144,23 +169,551 @@ pub fn fetch_package(index_url: str, name: str, cache_root: str, offline: bool) 
             fail uv.Error { message: "package $name is not cached for offline use" }
         }
         let text: str = uv.read_text_file(cache_path)?
-        parse_simple_json(text, request_url, normalized)?
-    } else {
-        let resp: http.ClientResponse = http_get(request_url, SIMPLE_ACCEPT, MAX_RESPONSE_BYTES)?
-        let body: str = response_text(resp)?
-        let parsed: PackageIndex = parse_simple_json(body, request_url, normalized)?
-        cache_write_text(cache_path, body)?
-        parsed
+        return parse_simple_auto(text, request_url, normalized)?
     }
+    if prefer_cache {
+        if uv.file_exists(cache_path)? {
+            let text: str = uv.read_text_file(cache_path)?
+            let cached: Option<PackageIndex> = try {
+                .Some(parse_simple_auto(text, request_url, normalized)?)
+            } catch {
+                uv.Error { .. } => .None,
+            }
+            if cached is .Some(index) {
+                return index
+            }
+        }
+    }
+    let resp: http.ClientResponse = http_send(request_url, SIMPLE_ACCEPT, MAX_RESPONSE_BYTES)?
+    if resp.status == 406u16 {
+        let html_resp: http.ClientResponse = http_send(request_url, SIMPLE_HTML_ACCEPT, MAX_RESPONSE_BYTES)?
+        ensure_status_ok(html_resp.status)?
+        let body: str = response_text(html_resp)?
+        let parsed: PackageIndex = parse_simple_html(body, request_url, normalized)?
+        cache_write_text(cache_path, body)?
+        return parsed
+    }
+    ensure_status_ok(resp.status)?
+    let body: str = response_text(resp)?
+    let parsed: PackageIndex = parse_simple_auto(body, request_url, normalized)?
+    cache_write_text(cache_path, body)?
+    parsed
+}
+
+priv fn parse_simple_auto(text: str, base_url: str, package_name: str) -> PackageIndex fails { uv.Error } {
+    if looks_like_html(text) {
+        return parse_simple_html(text, base_url, package_name)?
+    }
+    let parsed: Result<PackageIndex, uv.Error> = try parse_simple_json(text, base_url, package_name)
+    match move parsed {
+        .Ok(index) => index,
+        .Err(err) => {
+            if looks_like_html(text) {
+                parse_simple_html(text, base_url, package_name)?
+            } else {
+                fail err
+            }
+        },
+    }
+}
+
+priv fn looks_like_html(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() && is_ascii_ws(b[i]) {
+        i += 1
+    }
+    if i >= b.len() {
+        return false
+    }
+    b[i] == '<'
+}
+
+priv fn byte_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12u8
+}
+
+priv fn is_anchor_at(b: [u8], at: u64) -> bool {
+    if at + 2 >= b.len() {
+        return false
+    }
+    if b[at] != '<' || byte_lower(b[at + 1]) != 'a' {
+        return false
+    }
+    let c: u8 = b[at + 2]
+    is_ascii_ws(c) || c == '>' || c == '/'
+}
+
+priv struct AnchorAttrs {
+    priv end: u64 = 0,
+    priv href: Option<str> = .None,
+    priv requires_python: Option<str> = .None,
+    priv yanked: bool = false,
+    priv dist_info_metadata: bool = false,
+    priv dist_info_value: Option<str> = .None,
+    priv core_metadata: bool = false,
+    priv core_value: Option<str> = .None,
+}
+
+priv fn parse_anchor_attrs(text: str, start: u64) -> AnchorAttrs {
+    let b: [u8] = text
+    let i: u64 = start
+    let href: Option<str> = .None
+    let requires_python: Option<str> = .None
+    let yanked = false
+    let dist_present = false
+    let dist_value: Option<str> = .None
+    let core_present = false
+    let core_value: Option<str> = .None
+    while i < b.len() {
+        while i < b.len() && is_ascii_ws(b[i]) {
+            i += 1
+        }
+        if i >= b.len() {
+            break
+        }
+        let c: u8 = b[i]
+        if c == '>' {
+            i += 1
+            break
+        }
+        if c == '/' {
+            i += 1
+            continue
+        }
+        let name_start: u64 = i
+        while i < b.len() {
+            let d: u8 = b[i]
+            if is_ascii_ws(d) || d == '=' || d == '>' || d == '/' {
+                break
+            }
+            i += 1
+        }
+        let name_end: u64 = i
+        if name_end == name_start {
+            i += 1
+            continue
+        }
+        let name: view str = text[name_start..name_end]
+        while i < b.len() && is_ascii_ws(b[i]) {
+            i += 1
+        }
+        let has_value = false
+        let value: Option<str> = .None
+        if i < b.len() && b[i] == '=' {
+            has_value = true
+            i += 1
+            while i < b.len() && is_ascii_ws(b[i]) {
+                i += 1
+            }
+            if i < b.len() {
+                let q: u8 = b[i]
+                if q == '"' || q == '\'' {
+                    i += 1
+                    let vs: u64 = i
+                    while i < b.len() && b[i] != q {
+                        i += 1
+                    }
+                    let ve: u64 = i
+                    if i < b.len() {
+                        i += 1
+                    }
+                    value = .Some(html_decode_entities(text[vs..ve].clone()))
+                } else {
+                    let vs: u64 = i
+                    while i < b.len() && !is_ascii_ws(b[i]) && b[i] != '>' {
+                        i += 1
+                    }
+                    value = .Some(html_decode_entities(text[vs..i].clone()))
+                }
+            }
+        }
+        if std.text.eq_ignore_ascii_case(name, "href") {
+            if has_value && value is .Some(v) {
+                if href.is_none() {
+                    href = .Some(v.clone())
+                }
+            }
+        } else if std.text.eq_ignore_ascii_case(name, "data-requires-python") {
+            if has_value && value is .Some(v) {
+                if requires_python.is_none() {
+                    requires_python = .Some(v.clone())
+                }
+            }
+        } else if std.text.eq_ignore_ascii_case(name, "data-yanked") {
+            yanked = true
+        } else if std.text.eq_ignore_ascii_case(name, "data-dist-info-metadata") {
+            dist_present = true
+            if has_value && value is .Some(v) {
+                dist_value = .Some(v.clone())
+            }
+        } else if std.text.eq_ignore_ascii_case(name, "data-core-metadata") {
+            core_present = true
+            if has_value && value is .Some(v) {
+                core_value = .Some(v.clone())
+            }
+        }
+    }
+    AnchorAttrs {
+        end: i,
+        href,
+        requires_python,
+        yanked,
+        dist_info_metadata: dist_present,
+        dist_info_value: dist_value,
+        core_metadata: core_present,
+        core_value,
+    }
+}
+
+priv fn decode_entity(ent: str) -> Option<str> {
+    let e: str = ent.trim()
+    if std.text.eq_ignore_ascii_case(e, "amp") {
+        return .Some("&".clone())
+    }
+    if std.text.eq_ignore_ascii_case(e, "lt") {
+        return .Some("<".clone())
+    }
+    if std.text.eq_ignore_ascii_case(e, "gt") {
+        return .Some(">".clone())
+    }
+    if std.text.eq_ignore_ascii_case(e, "quot") {
+        return .Some("\"".clone())
+    }
+    if std.text.eq_ignore_ascii_case(e, "apos") {
+        return .Some("'".clone())
+    }
+    if e.starts_with("#") && e.len() > 1 {
+        let b: [u8] = e
+        let hex = b[1] == 'x' || b[1] == 'X'
+        let start: u64 = if hex { 2 } else { 1 }
+        if start < b.len() {
+            let code: u64 = 0
+            let valid = true
+            for i in start..b.len() {
+                let ch: u8 = b[i]
+                let digit: u64 = if ch >= '0' && ch <= '9' {
+                    (ch - '0').to_u64()
+                } else if hex && ch >= 'a' && ch <= 'f' {
+                    (ch - 'a' + 10u8).to_u64()
+                } else if hex && ch >= 'A' && ch <= 'F' {
+                    (ch - 'A' + 10u8).to_u64()
+                } else {
+                    valid = false
+                    break
+                }
+                let base: u64 = if hex { 16u64 } else { 10u64 }
+                code = code * base + digit
+            }
+            if valid && code > 0 && code < 128 {
+                let out = std.bytes.Bytes.new()
+                out.push_byte(code.to_u8())
+                return .Some(out.into_str_lossy())
+            }
+        }
+    }
+    .None
+}
+
+priv fn html_decode_entities(raw: str) -> str {
+    if find_str(raw, "&") is .None {
+        return raw.clone()
+    }
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '&' {
+            out.push_byte(b[i])
+            i += 1
+            continue
+        }
+        let semi: u64 = 0
+        let found = false
+        let j: u64 = i + 1
+        let limit: u64 = if i + 12 < b.len() { i + 12 } else { b.len() }
+        while j < limit {
+            if b[j] == ';' {
+                semi = j
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            out.push_byte(b[i])
+            i += 1
+            continue
+        }
+        let ent: view str = raw[i + 1..semi]
+        match decode_entity(ent) {
+            .Some(decoded) => {
+                out.push_str(decoded)
+                i = semi + 1
+            },
+            .None => {
+                out.push_byte(b[i])
+                i += 1
+            },
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn filename_from_href(raw_href: str) -> str fails { uv.Error } {
+    let b: [u8] = raw_href
+    let cut: u64 = b.len()
+    for i in 0..b.len() {
+        if b[i] == '?' || b[i] == '#' {
+            cut = i
+            break
+        }
+    }
+    let path: str = raw_href[0..cut].clone()
+    let slash: u64 = 0
+    let found = false
+    for i in 0..cut {
+        if b[i] == '/' {
+            slash = i
+            found = true
+        }
+    }
+    let name: str = if found {
+        raw_href[slash + 1..cut].clone()
+    } else {
+        path
+    }
+    if name.len() == 0 {
+        fail uv.Error { message: "HTML simple index anchor has no filename" }
+    }
+    name
+}
+
+priv fn hash_from_fragment(raw_url: str) -> Option<FileHash> {
+    let b: [u8] = raw_url
+    let hash_at: u64 = 0
+    let found = false
+    for i in 0..b.len() {
+        if b[i] == '#' {
+            hash_at = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        return .None
+    }
+    let frag: str = raw_url[hash_at + 1..b.len()].clone()
+    match parse_hash_string(frag, false) {
+        .Some(h) => .Some(h),
+        .None => .None,
+    }
+}
+
+priv fn hash_spec_strings(raw: str) -> Vec<FileHash> {
+    let out: Vec<FileHash> = []
+    let parts: Vec<str> = raw.split(",")
+    for part in parts {
+        let p: str = part.trim()
+        if p.len() == 0 {
+            continue
+        }
+        match find_str(p, "=") {
+            .Some(eq) => {
+                if eq > 0 && eq + 1 < p.len() {
+                    let algo: str = p[0..eq].trim()
+                    let value: str = p[eq + 1..p.len()].trim()
+                    if algo.len() > 0 && value.len() > 0 {
+                        out.push(FileHash { algorithm: algo, value })
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn parse_hash_string(raw: str, allow_bool_words: bool) -> Option<FileHash> {
+    let p: str = raw.trim()
+    if p.len() == 0 {
+        return .None
+    }
+    if allow_bool_words && (std.text.eq_ignore_ascii_case(p, "true") || std.text.eq_ignore_ascii_case(p, "false")) {
+        return .None
+    }
+    match find_str(p, "=") {
+        .Some(eq) => {
+            if eq == 0 || eq + 1 >= p.len() {
+                return .None
+            }
+            let algo: str = p[0..eq].trim()
+            let value: str = p[eq + 1..p.len()].trim()
+            if algo.len() == 0 || value.len() == 0 {
+                return .None
+            }
+            .Some(FileHash { algorithm: algo, value })
+        },
+        .None => .None,
+    }
+}
+
+priv fn metadata_html_spec(present: bool, value: Option<str>) -> (bool, Vec<FileHash>) {
+    if !present {
+        return (false, [])
+    }
+    match value {
+        .None => (true, []),
+        .Some(raw) => {
+            let p: str = raw.trim()
+            if p.len() == 0 || std.text.eq_ignore_ascii_case(p, "true") {
+                return (true, [])
+            }
+            if std.text.eq_ignore_ascii_case(p, "false") {
+                return (false, [])
+            }
+            let hashes: Vec<FileHash> = hash_spec_strings(p)
+            (true, hashes)
+        },
+    }
+}
+
+priv fn has_hash_algorithm(hashes: Vec<FileHash>, algorithm: str) -> bool {
+    for h in hashes {
+        if std.text.eq_ignore_ascii_case(h.algorithm, algorithm) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_simple_html(text: str, base_url: str, package_name: str) -> PackageIndex fails { uv.Error } {
+    let b: [u8] = text
+    let files: Vec<FileEntry> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if !is_anchor_at(b, i) {
+            i += 1
+            continue
+        }
+        let attrs: AnchorAttrs = parse_anchor_attrs(text, i + 2)
+        let tag_end: u64 = attrs.end
+        let text_start: u64 = tag_end
+        let text_end: u64 = match find_char_from(b, text_start, '<') {
+            .Some(p) => p,
+            .None => b.len(),
+        }
+        let raw_inner: str = html_decode_entities(text[text_start..text_end].clone())
+        let inner_name: str = raw_inner.trim().clone()
+        let raw_href: str = match attrs.href.clone() {
+            .Some(h) => h,
+            .None => {
+                i = if text_end > i { text_end } else { i + 1 }
+                continue
+            },
+        }
+        if raw_href.len() == 0 {
+            fail uv.Error { message: "HTML simple index anchor has an empty href" }
+        }
+        let filename: str = if inner_name.len() > 0 {
+            inner_name
+        } else {
+            filename_from_href(raw_href)?
+        }
+        check_component("filename", filename)?
+        let url: str = resolve_url(base_url, raw_href)
+        let hashes: Vec<FileHash> = []
+        match hash_from_fragment(raw_href) {
+            .Some(h) => hashes.push(h),
+            .None => (),
+        }
+        let metadata_pair: (bool, Vec<FileHash>) = if attrs.core_metadata {
+            metadata_html_spec(true, attrs.core_value.clone())
+        } else {
+            metadata_html_spec(attrs.dist_info_metadata, attrs.dist_info_value.clone())
+        }
+        let advertised: bool = metadata_pair.0
+        let metadata_hashes: Vec<FileHash> = metadata_pair.1
+        let metadata_url: Option<str> = if advertised {
+            .Some(metadata_url_for(url.clone()))
+        } else {
+            .None
+        }
+        files.push(FileEntry {
+            filename,
+            url,
+            hashes,
+            requires_python: attrs.requires_python.clone(),
+            size: .None,
+            yanked: attrs.yanked,
+            metadata_url,
+            metadata_hashes,
+            metadata_size: .None,
+        })
+        i = if text_end > i { text_end } else { i + 1 }
+    }
+    PackageIndex {
+        name: package_name.clone(),
+        files,
+        api_version: .None,
+    }
+}
+
+priv fn find_char_from(b: [u8], start: u64, target: u8) -> Option<u64> {
+    let i: u64 = start
+    while i < b.len() {
+        if b[i] == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
 }
 
 priv fn parse_simple_json(text: str, base_url: str, package_name: str) -> PackageIndex fails { uv.Error } {
     let src: [u8] = text
     let root: std.json.Cursor = std.json.Cursor.new(src)
+    let root_kind: std.json.Kind = json_kind(root)?
+    if root_kind is std.json.Kind.Array {
+        let files: Vec<FileEntry> = parse_json_file_list(root, base_url)?
+        return PackageIndex {
+            name: package_name.clone(),
+            files,
+            api_version: .None,
+        }
+    }
+    if !(root_kind is std.json.Kind.Object) {
+        fail uv.Error { message: "invalid simple index JSON" }
+    }
+    let api_version: Option<str> = parse_api_version(root)?
     let files_c: std.json.Cursor = match cursor_get_field(root, "files")? {
         .Some(c) => c,
         .None => fail uv.Error { message: "simple index response has no files field" },
     }
+    let files_kind: std.json.Kind = json_kind(files_c)?
+    if files_kind is .Null {
+        return PackageIndex {
+            name: package_name.clone(),
+            files: [],
+            api_version,
+        }
+    }
+    if !(files_kind is .Array) {
+        fail uv.Error { message: "simple index files field must be an array" }
+    }
+    let files: Vec<FileEntry> = parse_json_file_list(files_c, base_url)?
+    PackageIndex {
+        name: package_name.clone(),
+        files,
+        api_version,
+    }
+}
+
+priv fn parse_json_file_list(files_c: std.json.Cursor, base_url: str) -> Vec<FileEntry> fails { uv.Error } {
     let files: Vec<FileEntry> = []
     let it: std.json.Cursor = files_c
     loop {
@@ -176,7 +729,49 @@ priv fn parse_simple_json(text: str, base_url: str, package_name: str) -> Packag
             },
         }
     }
-    PackageIndex { name: package_name.clone(), files }
+    files
+}
+
+priv fn parse_api_version(root: std.json.Cursor) -> Option<str> fails { uv.Error } {
+    match cursor_get_field(root, "meta")? {
+        .Some(meta_c) => {
+            if json_kind(meta_c)? is .Object {
+                match opt_json_str_lenient(meta_c, "api-version")? {
+                    .Some(v) => {
+                        if v.len() > 0 {
+                            return .Some(v)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    match opt_json_str_lenient(root, "version")? {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn opt_json_str_lenient(c: std.json.Cursor, key: str) -> Option<str> fails { uv.Error } {
+    match cursor_get_field(c, key)? {
+        .None => .None,
+        .Some(v) => match json_kind(v)? {
+            .Str => .Some(json_as_str(v)?),
+            .Number => {
+                try {
+                    let n: u64 = v.as_u64()?
+                    let out = ""
+                    std.text.push_u64(mut out, n)
+                    .Some(out)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+            },
+            _ => .None,
+        },
+    }
 }
 
 priv fn cursor_get_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { uv.Error } {
@@ -241,6 +836,34 @@ priv fn opt_json_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { uv.Err
     }
 }
 
+priv fn parse_hash_map_object(c: std.json.Cursor) -> Vec<FileHash> fails { uv.Error } {
+    let out: Vec<FileHash> = []
+    let it: std.json.Cursor = c
+    loop {
+        let field_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail uv.Error { message: "invalid simple index JSON" },
+        }
+        match field_opt {
+            .None => break,
+            .Some(f) => {
+                let algo: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => fail uv.Error { message: "invalid simple index JSON" },
+                }
+                match json_kind(f.value)? {
+                    .Str => out.push(FileHash { algorithm: algo, value: json_as_str(f.value)? }),
+                    .Null => (),
+                    _ => fail uv.Error { message: "hash value for $algo must be a string" },
+                }
+            },
+        }
+    }
+    out
+}
+
 priv fn parse_hashes(elem: std.json.Cursor) -> Vec<FileHash> fails { uv.Error } {
     let out: Vec<FileHash> = []
     let hashes_c: std.json.Cursor = match cursor_get_field(elem, "hashes")? {
@@ -248,28 +871,28 @@ priv fn parse_hashes(elem: std.json.Cursor) -> Vec<FileHash> fails { uv.Error } 
         .None => return out,
     }
     match json_kind(hashes_c)? {
-        .Null => return out,
-        .Object => {
+        .Null => out,
+        .Object => parse_hash_map_object(hashes_c)?,
+        .Array => {
             let it: std.json.Cursor = hashes_c
             loop {
-                let field_opt: Option<std.json.Field> = try {
-                    it.next_field()?
+                let elem_opt: Option<std.json.Cursor> = try {
+                    it.next_elem()?
                 } catch {
                     std.json.Bad { .. } => fail uv.Error { message: "invalid simple index JSON" },
                 }
-                match field_opt {
+                match elem_opt {
                     .None => break,
-                    .Some(f) => {
-                        let algo: str = try {
-                            f.key_str()?
-                        } catch {
-                            std.json.Bad { .. } => fail uv.Error { message: "invalid simple index JSON" },
+                    .Some(h) => {
+                        let algo: str = match opt_json_str(h, "algorithm")? {
+                            .Some(a) => a,
+                            .None => fail uv.Error { message: "hash entry has no algorithm" },
                         }
-                        match json_kind(f.value)? {
-                            .Str => out.push(FileHash { algorithm: algo, value: json_as_str(f.value)? }),
-                            .Null => (),
-                            _ => fail uv.Error { message: "hash value for $algo must be a string" },
+                        let value: str = match opt_json_str(h, "value")? {
+                            .Some(v) => v,
+                            .None => fail uv.Error { message: "hash entry has no value" },
                         }
+                        out.push(FileHash { algorithm: algo, value })
                     },
                 }
             }
@@ -291,24 +914,40 @@ priv fn parse_yanked(elem: std.json.Cursor) -> bool fails { uv.Error } {
     }
 }
 
-priv fn metadata_field_truthy(c: std.json.Cursor, key: str) -> bool fails { uv.Error } {
-    match cursor_get_field(c, key)? {
-        .None => false,
-        .Some(v) => match json_kind(v)? {
-            .Null => false,
-            .Bool => json_as_bool(v)?,
-            .Object => true,
-            .Str => true,
-            _ => false,
+priv fn parse_metadata_attr_cursor(c: std.json.Cursor) -> (bool, Vec<FileHash>) fails { uv.Error } {
+    match json_kind(c)? {
+        .Null => (false, []),
+        .Bool => (json_as_bool(c)?, []),
+        .Object => (true, parse_hash_map_object(c)?),
+        .Str => {
+            let raw: str = json_as_str(c)?
+            metadata_html_spec(true, .Some(raw))
+        },
+        _ => fail uv.Error { message: "metadata field must be a boolean, string, or object" },
+    }
+}
+
+priv fn opt_metadata_field(elem: std.json.Cursor, key: str) -> Option<(bool, Vec<FileHash>)> fails { uv.Error } {
+    match cursor_get_field(elem, key)? {
+        .None => .None,
+        .Some(c) => {
+            if json_kind(c)? is .Null {
+                .None
+            } else {
+                .Some(parse_metadata_attr_cursor(c)?)
+            }
         },
     }
 }
 
-priv fn metadata_advertised(elem: std.json.Cursor) -> bool fails { uv.Error } {
-    if metadata_field_truthy(elem, "dist-info-metadata")? {
-        return true
+priv fn parse_metadata_info(elem: std.json.Cursor) -> (bool, Vec<FileHash>) fails { uv.Error } {
+    match opt_metadata_field(elem, "core-metadata")? {
+        .Some(info) => info,
+        .None => match opt_metadata_field(elem, "dist-info-metadata")? {
+            .Some(info) => info,
+            .None => (false, []),
+        },
     }
-    metadata_field_truthy(elem, "core-metadata")?
 }
 
 priv fn parse_file_entry(elem: std.json.Cursor, base_url: str) -> FileEntry fails { uv.Error } {
@@ -326,15 +965,37 @@ priv fn parse_file_entry(elem: std.json.Cursor, base_url: str) -> FileEntry fail
     }
     let url: str = resolve_url(base_url, raw_url)
     let hashes: Vec<FileHash> = parse_hashes(elem)?
+    match hash_from_fragment(raw_url) {
+        .Some(fh) => {
+            if !has_hash_algorithm(hashes, fh.algorithm) {
+                hashes.push(fh)
+            }
+        },
+        .None => (),
+    }
     let requires_python: Option<str> = opt_json_str(elem, "requires-python")?
     let size: Option<u64> = opt_json_u64(elem, "size")?
     let yanked: bool = parse_yanked(elem)?
-    let metadata_url: Option<str> = if metadata_advertised(elem)? {
-        Option.Some(metadata_url_for(url))
+    let metadata_info: (bool, Vec<FileHash>) = parse_metadata_info(elem)?
+    let advertised: bool = metadata_info.0
+    let metadata_hashes: Vec<FileHash> = metadata_info.1
+    let metadata_size: Option<u64> = opt_json_u64(elem, "metadata-size")?
+    let metadata_url: Option<str> = if advertised {
+        Option.Some(metadata_url_for(url.clone()))
     } else {
         Option.None
     }
-    FileEntry { filename, url, hashes, requires_python, size, yanked, metadata_url }
+    FileEntry {
+        filename,
+        url,
+        hashes,
+        requires_python,
+        size,
+        yanked,
+        metadata_url,
+        metadata_hashes,
+        metadata_size,
+    }
 }
 
 priv fn metadata_url_for(file_url: str) -> str {
@@ -465,10 +1126,48 @@ priv fn normalize_url_path(path: str) -> str {
     out
 }
 
-/// Resolves `raw` (absolute, scheme-relative, root-relative, or path-relative) against `base`.
+priv fn strip_query(url: str) -> str {
+    let b: [u8] = url
+    for i in 0..b.len() {
+        if b[i] == '?' || b[i] == '#' {
+            return url[0..i].clone()
+        }
+    }
+    url.clone()
+}
+
+priv fn has_absolute_scheme(url: str) -> bool {
+    match find_str(url, "://") {
+        .Some(sep) => {
+            if sep == 0 {
+                return false
+            }
+            let b: [u8] = url
+            if !((b[0] >= 'a' && b[0] <= 'z') || (b[0] >= 'A' && b[0] <= 'Z')) {
+                return false
+            }
+            for i in 1..sep {
+                let c: u8 = b[i]
+                let ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '+'
+                    || c == '-'
+                    || c == '.'
+                if !ok {
+                    return false
+                }
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Resolves `raw` (absolute, scheme-relative, root-relative, query-only, or path-relative) against `base`.
 pub fn resolve_url(base: str, raw: str) -> str {
     let cleaned: str = strip_fragment(raw)
-    if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+    if has_absolute_scheme(cleaned) {
         return cleaned
     }
     if cleaned.starts_with("//") {
@@ -476,18 +1175,32 @@ pub fn resolve_url(base: str, raw: str) -> str {
             .Some(sep) => base[0..sep].clone(),
             .None => "http".clone(),
         }
-        let out: str = std.text.with_capacity(scheme.len() + cleaned.len() + 1)
-        out.push(scheme)
-        out.push(":")
-        out.push(cleaned)
-        return out
+        let full: str = std.text.with_capacity(scheme.len() + cleaned.len() + 1)
+        full.push(scheme)
+        full.push(":")
+        full.push(cleaned)
+        let origin: str = url_origin(full)
+        let normalized: str = normalize_url_path(url_path(full))
+        return std.text.concat(origin, normalized)
+    }
+    if cleaned.starts_with("?") {
+        let origin: str = url_origin(base)
+        let base_path: str = strip_query(url_path(base))
+        let combined: str = std.text.with_capacity(base_path.len() + cleaned.len())
+        combined.push(base_path)
+        combined.push(cleaned)
+        let normalized: str = normalize_url_path(combined)
+        return std.text.concat(origin, normalized)
+    }
+    if cleaned.len() == 0 {
+        return strip_fragment(base)
     }
     let origin: str = url_origin(base)
     if cleaned.starts_with("/") {
         let normalized: str = normalize_url_path(cleaned)
         return std.text.concat(origin, normalized)
     }
-    let base_path: str = url_path(base)
+    let base_path: str = strip_query(url_path(base))
     let b: [u8] = base_path
     let slash: u64 = 0
     let found: bool = false
@@ -537,23 +1250,69 @@ priv fn expected_sha256(entry: FileEntry) -> Option<str> {
     .None
 }
 
-priv fn sha256_matches(entry: FileEntry, data: [u8]) -> bool {
-    match expected_sha256(entry) {
-        .None => true,
-        .Some(expected) => std.text.eq_ignore_ascii_case(sha256_hex(data), expected),
+priv fn expected_metadata_sha256(entry: FileEntry) -> Option<str> {
+    for h in entry.metadata_hashes {
+        if std.text.eq_ignore_ascii_case(h.algorithm, "sha256") {
+            return .Some(h.value.clone())
+        }
     }
+    .None
 }
 
-priv fn verify_sha256(entry: FileEntry, data: [u8], context: str) fails { uv.Error } {
-    match expected_sha256(entry) {
+priv fn verify_sha256_value(expected: Option<str>, data: [u8], context: str, label: str) fails { uv.Error } {
+    match expected {
         .None => (),
-        .Some(expected) => {
+        .Some(value) => {
             let actual: str = sha256_hex(data)
-            if !std.text.eq_ignore_ascii_case(actual, expected) {
-                fail uv.Error { message: "sha256 mismatch for $context: expected $expected, got $actual" }
+            if !std.text.eq_ignore_ascii_case(actual, value) {
+                fail uv.Error { message: "$label mismatch for $context: expected $value, got $actual" }
             }
         },
     }
+}
+
+priv fn verify_file_data(entry: FileEntry, data: [u8], context: str) fails { uv.Error } {
+    verify_sha256_value(expected_sha256(entry), data, context, "sha256")?
+    match entry.size {
+        .None => (),
+        .Some(expected) => {
+            if data.len() != expected {
+                fail uv.Error { message: "size mismatch for $context: expected $expected, got ${data.len()}" }
+            }
+        },
+    }
+}
+
+priv fn verify_metadata_data(entry: FileEntry, data: [u8], context: str) fails { uv.Error } {
+    verify_sha256_value(expected_metadata_sha256(entry), data, context, "metadata sha256")?
+    match entry.metadata_size {
+        .None => (),
+        .Some(expected) => {
+            if data.len() != expected {
+                fail uv.Error { message: "metadata size mismatch for $context: expected $expected, got ${data.len()}" }
+            }
+        },
+    }
+}
+
+priv fn file_data_matches(entry: FileEntry, data: [u8]) -> bool {
+    let valid = true
+    try {
+        verify_file_data(entry, data, entry.filename)?
+    } catch {
+        uv.Error { .. } => valid = false,
+    }
+    valid
+}
+
+priv fn metadata_data_matches(entry: FileEntry, data: [u8]) -> bool {
+    let valid = true
+    try {
+        verify_metadata_data(entry, data, entry.filename)?
+    } catch {
+        uv.Error { .. } => valid = false,
+    }
+    valid
 }
 
 /// Downloads `entry` into `{cache_root}/wheels/{normalized}/{filename}`, reusing it when cached.
@@ -564,18 +1323,18 @@ pub fn download_file(entry: FileEntry, cache_root: str, offline: bool) -> str ne
     let cached: bool = uv.file_exists(path)?
     if cached {
         let data: Vec<u8> = uv.read_bytes_file(path)?
-        if sha256_matches(entry, data.view_of()) {
+        if file_data_matches(entry, data.view_of()) {
             return path
         }
         if offline {
-            fail uv.Error { message: "cached file ${entry.filename} failed sha256 verification" }
+            fail uv.Error { message: "cached file ${entry.filename} failed verification" }
         }
     } else if offline {
         fail uv.Error { message: "file ${entry.filename} is not cached for offline use" }
     }
     let resp: http.ClientResponse = http_get(entry.url, "*/*", MAX_RESPONSE_BYTES)?
     let data: Vec<u8> = response_bytes(move resp)?
-    verify_sha256(entry, data.view_of(), entry.filename)?
+    verify_file_data(entry, data.view_of(), entry.filename)?
     cache_write_bytes(path, data)?
     path
 }
@@ -586,18 +1345,29 @@ pub fn download_metadata(name: str, version: str, entry: FileEntry, cache_root: 
     check_component("package name", normalized)?
     check_component("version", version)?
     let path: str = std.path.join(cache_root, "metadata/$normalized/${version}.metadata")
-    if uv.file_exists(path)? {
-        return path
-    }
-    if offline {
+    let cached: bool = uv.file_exists(path)?
+    if cached {
+        let existing: Vec<u8> = uv.read_bytes_file(path)?
+        if metadata_data_matches(entry, existing.view_of()) {
+            return path
+        }
+        if offline {
+            fail uv.Error { message: "cached metadata for $name $version failed verification" }
+        }
+    } else if offline {
         fail uv.Error { message: "metadata for $name $version is not cached for offline use" }
     }
     let metadata_url: str = match entry.metadata_url.clone() {
         .Some(u) => u,
         .None => fail uv.Error { message: "no metadata URL advertised for $name $version" },
     }
-    let resp: http.ClientResponse = http_get(metadata_url, "text/plain, */*", MAX_RESPONSE_BYTES)?
+    let limit: u64 = match entry.metadata_size {
+        .Some(advertised) => if advertised < MAX_RESPONSE_BYTES { advertised } else { MAX_RESPONSE_BYTES },
+        .None => MAX_RESPONSE_BYTES,
+    }
+    let resp: http.ClientResponse = http_get(metadata_url, "text/plain, */*", limit)?
     let data: Vec<u8> = response_bytes(move resp)?
+    verify_metadata_data(entry, data.view_of(), "$name $version")?
     cache_write_bytes(path, data)?
     path
 }
