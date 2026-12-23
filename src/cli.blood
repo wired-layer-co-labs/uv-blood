@@ -475,7 +475,7 @@ priv fn venv_flags() -> Vec<FlagSpec> {
 priv fn python_install_flags() -> Vec<FlagSpec> {
     flags_with(
         [vflag("--install-dir"), vflag("--mirror"), vflag("--target")],
-        [flag("--default"), flag("--preview"), flag("--force")],
+        [flag("--default"), flag("--preview"), flag("--force"), flag("--no-bin")],
     )
 }
 
@@ -485,8 +485,30 @@ pub fn command_specs() -> Vec<CommandSpec> {
 
     specs.push(command(
         "auth",
-        flags_with([], []),
-        [],
+        flags_with(
+            [
+                svflag("--token", "-t"),
+                svflag("--username", "-u"),
+                svflag("--password", "-p"),
+            ],
+            [],
+        ),
+        [
+            sub(
+                "login",
+                flags_with(
+                    [
+                        svflag("--token", "-t"),
+                        svflag("--username", "-u"),
+                        svflag("--password", "-p"),
+                    ],
+                    [],
+                ),
+            ),
+            sub("logout", flags_with([svflag("--username", "-u")], [])),
+            sub("token", flags_with([svflag("--username", "-u")], [])),
+            sub("dir", flags_with([], [])),
+        ],
     ))
     specs.push(command(
         "run",
@@ -623,7 +645,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
     specs.push(command(
         "format",
         flags_with(
-            [vflag("--line-length"), vflag("--target-version")],
+            [vflag("--line-length"), vflag("--target-version"), vflag("--version")],
             [flag("--check"), flag("--diff")],
         ),
         [],
@@ -636,7 +658,18 @@ pub fn command_specs() -> Vec<CommandSpec> {
     specs.push(command(
         "audit",
         flags_with(
-            [vflag("--format"), svflag("--output-file", "-o"), vflag("--ignore")],
+            [
+                vflag("--format"),
+                svflag("--output-file", "-o"),
+                vflag("--ignore"),
+                vflag("--service-url"),
+                vflag("--service-format"),
+                vflag("--group"),
+                vflag("--extra"),
+                vflag("--package"),
+                vflag("--python-version"),
+                vflag("--python-platform"),
+            ],
             [flag("--fix")],
         ),
         [],
@@ -682,13 +715,14 @@ pub fn command_specs() -> Vec<CommandSpec> {
                 ],
             )),
             sub("install", python_install_flags()),
+            sub("upgrade", python_install_flags()),
             sub("find", flags_with([], [flag("--resolve"), flag("--resolve-links"), flag("--show-version")])),
             sub(
                 "pin",
                 flags_with([vflag("--python")], [flag("--unset"), flag("--rm"), flag("--resolved"), flag("--global")]),
             ),
-            sub("dir", flags_with([], [flag("--bin")])),
-            sub("uninstall", flags_with([], [flag("--all")])),
+            sub("dir", flags_with([vflag("--install-dir")], [flag("--bin")])),
+            sub("uninstall", flags_with([vflag("--install-dir")], [flag("--all")])),
             sub("update-shell", flags_with([], [])),
         ],
     ))
@@ -748,7 +782,12 @@ pub fn command_specs() -> Vec<CommandSpec> {
                 vflag("--package"),
                 vflag("--python-version"),
             ],
-            [flag("--sdist"), flag("--wheel")],
+            [
+                flag("--sdist"),
+                flag("--wheel"),
+                flag("--all-packages"),
+                flag("--no-create-gitignore"),
+            ],
         ),
         [],
     ))
@@ -756,14 +795,19 @@ pub fn command_specs() -> Vec<CommandSpec> {
         "publish",
         flags_with(
             [
-                vflag("--username"),
-                vflag("--password"),
-                vflag("--token"),
+                svflag("--username", "-u"),
+                svflag("--password", "-p"),
+                svflag("--token", "-t"),
                 vflag("--repository"),
                 vflag("--publish-url"),
                 vflag("--check-url"),
             ],
-            [flag("--trusted-publishing"), flag("--skip-existing"), flag("--dry-run")],
+            [
+                flag("--trusted-publishing"),
+                flag("--skip-existing"),
+                flag("--dry-run"),
+                flag("--no-attestations"),
+            ],
         ),
         [],
     ))
@@ -772,8 +816,8 @@ pub fn command_specs() -> Vec<CommandSpec> {
         flags_with([], []),
         [
             sub("metadata", flags_with([], [])),
-            sub("dir", flags_with([], [flag("--bin")])),
-            sub("list", flags_with([], [])),
+            sub("dir", flags_with([vflag("--package")], [])),
+            sub("list", flags_with([], [flag("--paths"), flag("--scripts")])),
         ],
     ))
     specs.push(command(
@@ -867,19 +911,8 @@ priv fn find_in_flags(flags: Vec<FlagSpec>, token: str) -> Option<FlagSpec> {
 }
 
 priv fn find_flag_spec(cmd: str, sub: Option<str>, token: str) -> Option<FlagSpec> {
-    let global = find_in_flags(global_flags(), token)
-    if global.is_some() {
-        return global
-    }
-    if cmd == "" {
-        return .None
-    }
-    match command_spec(cmd) {
-        .Some(spec) => {
-            let own = find_in_flags(spec.flags, token)
-            if own.is_some() {
-                return own
-            }
+    if cmd != "" {
+        if command_spec(cmd) is .Some(spec) {
             if sub is .Some(sub_name) {
                 for sc in spec.subcommands {
                     if sc.name == sub_name {
@@ -890,10 +923,13 @@ priv fn find_flag_spec(cmd: str, sub: Option<str>, token: str) -> Option<FlagSpe
                     }
                 }
             }
-            .None
-        },
-        .None => .None,
+            let own = find_in_flags(spec.flags, token)
+            if own.is_some() {
+                return own
+            }
+        }
     }
+    find_in_flags(global_flags(), token)
 }
 
 /// Canonical (long) name for a flag as seen by the current command/subcommand,

@@ -2,7 +2,7 @@
 
 This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [uv](https://docs.astral.sh/uv/) in Blood) against Astral's official [uv CLI reference](https://docs.astral.sh/uv/reference/cli/) (audited against `uv 0.13.6`) and the live repository state.
 
-> **Current status snapshot:** All 14 core library modules (`common`, `pep440`, `markers`, `pep508`, `tags`, `metadata`, `cache`, `index`, `project`, `lockfile`, `venv`, `install`, `resolver`, `settings`, `cli`) and the primary CLI command groups (`init`/`add`/`remove`/`version`/`lock`/`sync`/`export`/`tree`/`run`, `venv`, `pip`, `python`, `tool`, `cache`, `self`, `help`, `generate-shell-completion`) are implemented, wired into `uv.main`, typechecked (`blood check src/`), built into `bin/uv`, and verified by unit and subprocess E2E tests.
+> **Current status snapshot:** All 14 core library modules (`common`, `pep440`, `markers`, `pep508`, `tags`, `metadata`, `cache`, `index`, `project`, `lockfile`, `venv`, `install`, `resolver`, `settings`, `cli`) and **all 24 top-level `uv` CLI commands** (`init`, `add`, `remove`, `version`, `lock`, `sync`, `export`, `tree`, `run`, `venv`, `pip`, `python`, `tool`, `cache`, `self`, `help`, `generate-shell-completion`, `check`, `audit`, `build`, `publish`, `auth`, `workspace`, `format`) are implemented, wired into `uv.main`, typechecked, built into `bin/uv`, and verified by unit and subprocess E2E tests.
 
 ## Status Legend
 
@@ -22,12 +22,12 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `src/pep440.blood` | `uv.pep440` | **Implemented** | PEP 440 `Version`, `Specifiers`, ordering, prerelease/wildcard handling. |
 | `src/markers.blood` | `uv.markers` | **Implemented** | PEP 508 environment markers AST, parser, host/linux environment, evaluator. |
 | `src/pep508.blood` | `uv.pep508` | **Implemented** | PEP 508 `Requirement` parser/formatter and PEP 503 `normalize_name`. |
-| `src/tags.blood` | `uv.tags` | **Implemented** | Wheel/sdist filename parsing, CPython Linux `x86_64` tag sets, wheel ranking. |
+| `src/tags.blood` | `uv.tags` | **Implemented** | Wheel/sdist filename parsing, Linux/macOS/Windows multi-arch tag sets (`x86_64`, `aarch64`, `i686`, `arm64`, `win_amd64`, `win32`), wheel ranking. |
 | `src/metadata.blood` | `uv.metadata` | **Implemented** | RFC 822 METADATA parser and wheel `*.dist-info/METADATA` zip extractor. |
-| `src/cache.blood` | `uv.cache` | **Implemented** | Cache layout (`UV_CACHE_DIR` / XDG / `~/.cache/uv`), `clean`, `prune`, `size`. |
-| `src/index.blood` | `uv.index` | **Implemented** | PEP 691 JSON simple-index client, caching, downloads, SHA-256 verification. |
+| `src/cache.blood` | `uv.cache` | **Implemented** | Cache layout (`UV_CACHE_DIR` / XDG / `~/.cache/uv`), `clean`, `prune`, `size`, package-level cleanup hardening. |
+| `src/index.blood` | `uv.index` | **Implemented** | PEP 691 JSON simple-index client + PEP 503 HTML fallback, caching, downloads, SHA-256 & metadata verification. |
 | `src/project.blood` | `uv.project` | **Implemented** | `pyproject.toml` discovery, load, render, comment-preserving dependency/version edits. |
-| `src/lockfile.blood` | `uv.lockfile` | **Implemented** | `uv.lock` (`version = 1`, `revision = 3`) parser, renderer, package lookups. |
+| `src/lockfile.blood` | `uv.lockfile` | **Implemented** | `uv.lock` parser/renderer compatible with real `uv 0.13.6` lockfiles (revision 3–5, `source = { editable/registry/virtual/git/path }`, extras/markers/hashes). |
 | `src/venv.blood` | `uv.venv` | **Implemented** | Python discovery (`.python-version`, `UV_PYTHON`, `PATH`) and `python -m venv --without-pip`. |
 | `src/install.blood` | `uv.install` | **Implemented** | Wheel extraction (`.data/*`, shebang rewrite, `INSTALLER`/`REQUESTED`/`RECORD`), scan, safe uninstall with `__pycache__`/empty-dir cleanup. |
 | `src/resolver.blood` | `uv.resolver` | **Implemented** | Backtracking DFS dependency resolver with markers, extras, cycles, and topological ordering. |
@@ -38,12 +38,17 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `src/cmd_project.blood` | `uv.cmd_project` | **Implemented** | `init`, `add`, `remove`, `version`, `lock`, `sync`, `export`, `tree`, `run` (including PEP 723 inline script metadata). |
 | `src/cmd_venv.blood` | `uv.cmd_venv` | **Implemented** | `venv` creation with `.gitignore`, `--prompt`, `--clear`, `--allow-existing`, and uv-style stderr output. |
 | `src/cmd_pip.blood` | `uv.cmd_pip` | **Implemented** | `pip` (`compile`, `install`, `sync`, `uninstall`, `list`, `freeze`, `show`, `tree`, `check`). |
-| `src/cmd_python.blood` | `uv.cmd_python` | **Implemented** | `python` (`list`, `find`, `pin`, `dir`). |
+| `src/cmd_python.blood` | `uv.cmd_python` | **Implemented** | `python` (`list`, `find`, `pin`, `dir`, `install`, `upgrade`, `uninstall`, `update-shell` with managed CPython downloads). |
 | `src/cmd_tool.blood` | `uv.cmd_tool` | **Implemented** | `tool` (`run`, `install`, `list`, `uninstall`, `dir`) with `entry_points.txt` console script wrappers and shims. |
 | `src/cmd_cache.blood` | `uv.cmd_cache` | **Implemented** | `cache` (`dir`, `size`, `clean`, `prune`). |
 | `src/cmd_misc.blood` | `uv.cmd_misc` | **Implemented** | `self version`, honest `self update`, `help`, `generate-shell-completion`. |
 | `src/cmd_check.blood` | `uv.cmd_check` | **Implemented** | `check` — validates `pyproject.toml`, `uv.lock` consistency, and installed environment dependency constraints. |
 | `src/cmd_audit.blood` | `uv.cmd_audit` | **Implemented** | `audit` — audits project/lockfile dependencies against OSV vulnerability advisories (text/json, `--ignore`, `--output-file`, `--offline`). |
+| `src/cmd_build.blood` | `uv.cmd_build` | **Implemented** | `build` — native pure-Python wheel (`.whl`) and sdist (`.tar.gz`) builder (`--sdist`, `--wheel`, `-o/--out-dir`). |
+| `src/cmd_workspace.blood` | `uv.cmd_workspace` | **Implemented** | `workspace` — `[tool.uv.workspace]` discovery (`metadata`, `dir`, `list`). |
+| `src/cmd_format.blood` | `uv.cmd_format` | **Implemented** | `format` — delegates Python formatting to `ruff format` (`--check`, `--diff`, `--line-length`, `--target-version`). |
+| `src/cmd_auth.blood` | `uv.cmd_auth` | **Implemented** | `auth` — credential store management (`login`, `logout`, `token`, `dir`, `-t/-u/-p`). |
+| `src/cmd_publish.blood` | `uv.cmd_publish` | **Implemented** | `publish` — PyPI/index multipart wheel/sdist upload (`-t/-u/-p`, `--publish-url`, `--check-url`, `--dry-run`, `--skip-existing`). |
 
 ---
 
@@ -62,9 +67,9 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `uv export` | **Partial** | Exports `uv.lock` to `requirements.txt` format (`-o/--output-file`, `--no-header`, `--no-hashes`, `--no-emit-project`, `--no-editable`, `--frozen`). Does not yet emit `pylock.toml` or `cyclonedx1.5`. |
 | `uv tree` | **Partial** | Renders unicode dependency tree from `uv.lock` (or `pyproject.toml` fallback), supports `--depth`/`-d`, `--package`, `--no-project`, and cycle detection. Does not yet support `--invert`, `--outdated`, or `--format json`. |
 | `uv run` | **Partial** | Syncs project env unless `--no-sync`, runs commands, `.py` scripts, or `-m/--module` inside project/active `.venv` with `VIRTUAL_ENV` + `PATH` prepended, passthrough of child flags, exit-code propagation, and **PEP 723 inline script metadata** (`# /// script` ... `# ///` -> cached ephemeral env). Does not yet support `--with` ephemeral overrides. |
-| `uv build` | **Unsupported** | Pending separate handler branch (`wt/cmd-build`). |
-| `uv publish` | **Unsupported** | Pending separate handler branch (`wt/cmd-publish-auth`). |
-| `uv format` | **Unsupported** | Pending separate handler branch (`wt/cmd-workspace-format`). |
+| `uv build` | **Partial** | Native pure-Python wheel (`.whl`) and sdist (`.tar.gz`) builder supporting `--sdist`, `--wheel`, `-o/--out-dir` (`src/cmd_build.blood`); C-extension PEP 517 backends not yet executed. |
+| `uv publish` | **Implemented** | Uploads wheels/sdists via PEP 241/PyPI multipart POST (`-t/--token`, `-u/--username`, `-p/--password`, `--publish-url`, `--check-url`, `--dry-run`, `--skip-existing`, `src/cmd_publish.blood`). |
+| `uv format` | **Implemented** | Delegates to `ruff format` when installed (`--check`, `--diff`, `--line-length`, `--target-version`, `src/cmd_format.blood`). |
 | `uv check` | **Implemented** | Validates `pyproject.toml`, `uv.lock`, and installed environment dependency consistency (`src/cmd_check.blood`). |
 | `uv audit` | **Implemented** | Audits project/lockfile packages against OSV advisories (`--format`, `-o/--output-file`, `--ignore`, `--offline`, `src/cmd_audit.blood`). |
 
@@ -92,14 +97,14 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 
 | `uv` Command | Status | Notes / Scope |
 | --- | --- | --- |
-| `uv python list` | **Partial** | Lists discovered system Python installations on `PATH` (text and `--output-format json`). Managed downloadable Python builds are not listed. |
-| `uv python find` | **Implemented** | Locates matching Python interpreter via request, `.python-version`, `UV_PYTHON`, and `PATH` (`--show-version`, `--no-project`). |
+| `uv python list` | **Implemented** | Lists discovered system and managed Python installations (text and `--output-format json`, `--only-installed`, `--only-downloads`). |
+| `uv python find` | **Implemented** | Locates matching Python interpreter via request, `.python-version`, `UV_PYTHON`, managed installs, and `PATH` (`--show-version`, `--no-project`). |
 | `uv python pin` | **Implemented** | Reads or writes `.python-version` (`--rm`/`--unset` removes pin). |
-| `uv python dir` | **Implemented** | Prints managed Python directory path (`UV_PYTHON_INSTALL_DIR` / XDG / `~/.local/share/uv/python`). |
-| `uv python install` | **Unsupported** | Downloading/extracting standalone managed Python builds is not supported (exits with clear message). |
-| `uv python upgrade` | **Unsupported** | Managed Python upgrades are not supported. |
-| `uv python uninstall` | **Unsupported** | Managed Python removal is not supported. |
-| `uv python update-shell` | **Unsupported** | Shell `PATH` modification is not supported. |
+| `uv python dir` | **Implemented** | Prints managed Python directory path (`UV_PYTHON_INSTALL_DIR` / XDG / `~/.local/share/uv/python`, `--bin`). |
+| `uv python install` | **Implemented** | Downloads and extracts managed CPython standalone builds (`--install-dir`, `--mirror`, `--reinstall`, `--no-bin`). |
+| `uv python upgrade` | **Implemented** | Upgrades managed CPython installations to newer patch releases (`--reinstall`). |
+| `uv python uninstall` | **Implemented** | Removes managed CPython installations (`--all`). |
+| `uv python update-shell` | **Implemented** | Ensures managed Python bin directory is on shell `PATH`. |
 
 ### Tool Management (`uv tool` / `uvx`)
 
@@ -130,8 +135,8 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | --- | --- | --- |
 | `uv self version` | **Implemented** | Supports default text, `--short`, and `--output-format json`. |
 | `uv self update` | **Partial** | Honest source-build notice (exits `1`; `--dry-run` prints rebuild instructions and exits `0`). |
-| `uv auth` (`login`, `logout`, `token`, `dir`) | **Unsupported** | Pending separate handler branch (`wt/cmd-publish-auth`). |
-| `uv workspace` (`metadata`, `dir`, `list`) | **Unsupported** | Pending separate handler branch (`wt/cmd-workspace-format`). |
+| `uv auth` (`login`, `logout`, `token`, `dir`) | **Implemented** | Manages `~/.config/uv/credentials.toml` (`login`, `logout`, `token`, `dir`, `-t/-u/-p`, `src/cmd_auth.blood`). |
+| `uv workspace` (`metadata`, `dir`, `list`) | **Implemented** | Discovers `[tool.uv.workspace]` members (`metadata`, `dir`, `list`, `src/cmd_workspace.blood`). |
 | `uv help` / `-h` / `--help` | **Implemented** | Root and per-command help to stdout (`exit 0`). |
 | `uv -V` / `--version` | **Implemented** | Prints `uv 0.13.6 (x86_64-unknown-linux-gnu)` (`exit 0`). |
 | `uv generate-shell-completion` | **Implemented** | Emits completion scripts for `bash`, `zsh`, `fish`, `powershell`, `elvish`, `nushell`. |
@@ -164,9 +169,9 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 
 ## 4. Known Scope Boundaries & Behavioral Differences
 
-1. **Wheel-only resolution & installation:** `uv.resolver` selects only versions with a compatible prebuilt wheel; building source distributions (PEP 517/518) is not supported.
-2. **Platform support:** Platform tag ranking (`uv.tags`) targets CPython 3.x on Linux `x86_64` (`manylinux*`, `linux_x86_64`, `abi3`, `py3-none-any`). macOS and Windows wheel tags and venv layouts (`Scripts/`, `Lib/`) are not targeted.
-3. **Index protocol:** `uv.index` uses PEP 691 JSON Simple API (`application/vnd.pypi.simple.v1+json`) with optional PEP 658 `.metadata` sidecar downloads; custom authenticated registries, `--find-links`, git/path/URL source builds, and `uv.toml` index configs are not supported.
+1. **Wheel-only resolution & installation:** `uv.resolver` selects only versions with a compatible prebuilt wheel; building C-extension source distributions via external PEP 517 backends is not supported (`uv build` builds pure-Python wheels and sdists natively).
+2. **Platform support:** `uv.tags` ranks Linux (`x86_64`, `aarch64`, `i686`, `manylinux*`, `musllinux*`), macOS (`arm64`, `x86_64`, `universal2`), and Windows (`win_amd64`, `win32`, `win_arm64`) wheel tags; venv execution and runtime paths target POSIX layouts primarily.
+3. **Index protocol:** `uv.index` supports PEP 691 JSON Simple API (`application/vnd.pypi.simple.v1+json`) with PEP 503 HTML fallback and PEP 658 `.metadata` sidecar verification; custom authenticated private index reads, `--find-links`, git/path/URL source builds, and `uv.toml` index configs are not yet fully wired.
 4. **Core METADATA subset:** `uv.metadata.DistMetadata` extracts dependency-resolution headers (`Name`, `Version`, `Requires-Python`, `Requires-Dist`, `Provides-Extra`); descriptive fields (`Summary`, `Author`, `License`, `Home-Page`, `Project-URL`) are not yet stored in `DistMetadata`.
 5. **Virtual environment creation:** `uv.venv.create_venv` invokes `python -m venv --without-pip` rather than native zero-subprocess venv creation.
-6. **Workspaces and locking extensions:** `[tool.uv.workspace]`, `[tool.uv.sources]`, and multi-platform universal lock resolution are not yet wired into `uv.main`.
+6. **Locking extensions:** `[tool.uv.sources]` and multi-platform universal resolution remain partial (`uv.lockfile` parses/renders real `uv 0.13.6` revision 5 lockfiles).
