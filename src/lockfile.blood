@@ -1,11 +1,102 @@
 /// uv.lock model, parser, and canonical renderer.
+/// Supports uv lockfile format revision 3 through revision 5: root and registry packages,
+/// source variants, dependency details (extras/markers/versions/sources), resolution markers,
+/// conflicts, package metadata tables, and workspace manifest/options tables.
 namespace uv.lockfile
+
+/// A generic TOML value used to preserve table shapes this module does not model directly
+/// (for example top-level `[options]`, `[manifest]`, and unknown fields inside package tables).
+@derive(std.Eq, std.Show)
+pub enum RawValue {
+    Str { v: str },
+    Int { v: i64 },
+    Float { v: f64 },
+    Bool { v: bool },
+    DateTime { raw: str },
+    Array { items: Vec<RawValue> },
+    Table { entries: Vec<RawEntry> },
+}
+
+@derive(std.Eq, std.Show)
+pub struct RawEntry {
+    pub key: str,
+    pub value: RawValue,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockedSource {
+    pub kind: str,
+    pub value: str,
+    pub extra_fields: Vec<RawEntry> = [],
+}
 
 @derive(std.Eq, std.Show)
 pub struct LockedFile {
     pub url: str,
     pub hash: Option<str>,
     pub size: Option<u64>,
+    pub upload_time: Option<str> = .None,
+    pub extra_fields: Vec<RawEntry> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockedDependency {
+    pub name: str,
+    pub extra: Vec<str> = [],
+    pub marker: Option<str> = .None,
+    pub version: Option<str> = .None,
+    pub source: Option<LockedSource> = .None,
+    pub extra_fields: Vec<RawEntry> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockedDependencyGroup {
+    pub name: str,
+    pub dependencies: Vec<LockedDependency> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockedRequirement {
+    pub name: str,
+    pub specifier: Option<str> = .None,
+    pub extras: Vec<str> = [],
+    pub marker: Option<str> = .None,
+    pub editable: Option<str> = .None,
+    pub directory: Option<str> = .None,
+    pub path: Option<str> = .None,
+    pub git: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub hashes: Vec<str> = [],
+    pub extra_fields: Vec<RawEntry> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockedRequirementGroup {
+    pub name: str,
+    pub requirements: Vec<LockedRequirement> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockedMetadata {
+    pub requires_dist: Vec<LockedRequirement> = [],
+    pub provides_extras: Vec<str> = [],
+    pub requires_dev: Vec<LockedRequirementGroup> = [],
+    pub extra_fields: Vec<RawEntry> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockedGroupConstraint {
+    pub group: str,
+    pub specifier: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockedConflict {
+    pub package: Option<str> = .None,
+    pub extra: Option<str> = .None,
+    pub group: Option<str> = .None,
+    pub marker: Option<str> = .None,
+    pub extra_fields: Vec<RawEntry> = [],
 }
 
 @derive(std.Eq, std.Show)
@@ -17,6 +108,14 @@ pub struct LockedPackage {
     pub sdist: Option<LockedFile>,
     pub wheels: Vec<LockedFile>,
     pub requires_python: Option<str>,
+    pub source_detail: Option<LockedSource> = .None,
+    pub resolution_markers: Vec<str> = [],
+    pub dependency_details: Vec<LockedDependency> = [],
+    pub optional_dependencies: Vec<LockedDependencyGroup> = [],
+    pub dev_dependencies: Vec<LockedDependencyGroup> = [],
+    pub group_requires_python: Vec<LockedGroupConstraint> = [],
+    pub metadata: Option<LockedMetadata> = .None,
+    pub extra_fields: Vec<RawEntry> = [],
 }
 
 @derive(std.Eq, std.Show)
@@ -25,6 +124,11 @@ pub struct Lockfile {
     pub revision: u64,
     pub requires_python: Option<str>,
     pub packages: Vec<LockedPackage>,
+    pub resolution_markers: Vec<str> = [],
+    pub conflicts: Vec<Vec<LockedConflict>> = [],
+    pub manifest: Option<RawValue> = .None,
+    pub options: Option<RawValue> = .None,
+    pub extra_fields: Vec<RawEntry> = [],
 }
 
 priv fn normalize_name(name: str) -> str {
@@ -87,6 +191,14 @@ priv fn as_array(v: toml.Value, what: str) -> Vec<toml.Value> fails { uv.Error }
     }
 }
 
+priv fn as_entries(v: toml.Value, what: str) -> Vec<toml.Entry> fails { uv.Error } {
+    if v is toml.Value.Table { entries } {
+        entries.clone()
+    } else {
+        fail uv.Error { message: "${what} must be a table" }
+    }
+}
+
 priv fn optional_str_field(tbl: toml.Value, field: str, what: str) -> Option<str> fails { uv.Error } {
     match tbl.get(field) {
         .Some(v) => .Some(value_as_str(v, "${what}.${field}")?),
@@ -108,13 +220,293 @@ priv fn optional_u64_field(tbl: toml.Value, field: str, what: str) -> Option<u64
     }
 }
 
+priv fn parse_str_array(v: toml.Value, what: str) -> Vec<str> fails { uv.Error } {
+    let items = as_array(v, what)?
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    for item in items {
+        out.push(value_as_str(item, "${what}[${i}]")?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn optional_str_array_field(tbl: toml.Value, field: str, what: str) -> Vec<str> fails { uv.Error } {
+    match tbl.get(field) {
+        .Some(v) => parse_str_array(v, "${what}.${field}")?,
+        .None => [],
+    }
+}
+
+priv fn raw_from_toml(v: toml.Value) -> RawValue {
+    if v is toml.Value.Str { v: s } {
+        return RawValue.Str { v: s.clone() }
+    }
+    if v is toml.Value.Int { v: n } {
+        return RawValue.Int { v: n }
+    }
+    if v is toml.Value.Float { v: f } {
+        return RawValue.Float { v: f }
+    }
+    if v is toml.Value.Bool { v: b } {
+        return RawValue.Bool { v: b }
+    }
+    if v is toml.Value.DateTime { raw, kind: _ } {
+        return RawValue.DateTime { raw: raw.clone() }
+    }
+    if v is toml.Value.Array { items } {
+        let out: Vec<RawValue> = []
+        for item in items {
+            out.push(raw_from_toml(item.clone()))
+        }
+        return RawValue.Array { items: out }
+    }
+    if v is toml.Value.Table { entries } {
+        let out: Vec<RawEntry> = []
+        for e in entries {
+            out.push(RawEntry { key: e.key.clone(), value: raw_from_toml(e.value.clone()) })
+        }
+        return RawValue.Table { entries: out }
+    }
+    RawValue.Str { v: "" }
+}
+
+priv fn is_known_key(key: str, known: Vec<str>) -> bool {
+    for k in known {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extra_entries(tbl: toml.Value, known: Vec<str>) -> Vec<RawEntry> {
+    let out: Vec<RawEntry> = []
+    if tbl is toml.Value.Table { entries } {
+        for e in entries {
+            if !is_known_key(e.key, known) {
+                out.push(RawEntry { key: e.key.clone(), value: raw_from_toml(e.value.clone()) })
+            }
+        }
+    }
+    out
+}
+
+priv fn raw_is_table(v: RawValue) -> bool {
+    if v is RawValue.Table { .. } {
+        true
+    } else {
+        false
+    }
+}
+
 priv fn parse_locked_file(v: toml.Value, what: str) -> LockedFile fails { uv.Error } {
     let tbl = as_table(v, what)?
     let url_opt = optional_str_field(tbl, "url", what)?
     let url: str = url_opt ?? ""
     let hash: Option<str> = optional_str_field(tbl, "hash", what)?
     let size: Option<u64> = optional_u64_field(tbl, "size", what)?
-    LockedFile { url, hash, size }
+    let upload_time: Option<str> = optional_str_field(tbl, "upload-time", what)?
+    let extra_fields = extra_entries(tbl, ["url", "hash", "size", "upload-time"])
+    LockedFile { url, hash, size, upload_time, extra_fields }
+}
+
+priv fn parse_source_detail(v: toml.Value, what: str) -> LockedSource fails { uv.Error } {
+    let tbl = as_table(v, what)?
+    let entries = as_entries(tbl, what)?
+    let kind: str = ""
+    let value: str = ""
+    let found: bool = false
+    let extra: Vec<RawEntry> = []
+    for e in entries {
+        if !found && e.value is toml.Value.Str { v: s } {
+            kind = e.key.clone()
+            value = s.clone()
+            found = true
+        } else {
+            extra.push(RawEntry { key: e.key.clone(), value: raw_from_toml(e.value.clone()) })
+        }
+    }
+    if !found {
+        fail uv.Error { message: "${what} must contain a string source key" }
+    }
+    LockedSource { kind, value, extra_fields: extra }
+}
+
+priv fn dependency_is_simple(d: LockedDependency) -> bool {
+    d.extra.len() == 0u64 && d.marker is .None && d.version is .None && d.source is .None && d.extra_fields.len() == 0u64
+}
+
+priv fn parse_dependency(v: toml.Value, what: str) -> LockedDependency fails { uv.Error } {
+    let tbl = as_table(v, what)?
+    let raw_name = required_str_field(tbl, "name", what)?
+    let name = normalize_name(raw_name)
+    let extra: Vec<str> = []
+    match tbl.get("extra") {
+        .Some(ev) => {
+            if ev is toml.Value.Str { v: s } {
+                extra.push(s.clone())
+            } else if ev is toml.Value.Array { items } {
+                let ei: u64 = 0u64
+                for item in items {
+                    extra.push(value_as_str(item.clone(), "${what}.extra[${ei}]")?)
+                    ei += 1u64
+                }
+            } else {
+                fail uv.Error { message: "${what}.extra must be a string or array of strings" }
+            }
+        },
+        .None => {},
+    }
+    let marker: Option<str> = optional_str_field(tbl, "marker", what)?
+    let version: Option<str> = optional_str_field(tbl, "version", what)?
+    let source: Option<LockedSource> = .None
+    match tbl.get("source") {
+        .Some(sv) => source = .Some(parse_source_detail(sv, "${what}.source")?),
+        .None => {},
+    }
+    let extra_fields = extra_entries(tbl, ["name", "extra", "marker", "version", "source"])
+    LockedDependency { name, extra, marker, version, source, extra_fields }
+}
+
+priv fn parse_dependency_groups(v: toml.Value, what: str) -> Vec<LockedDependencyGroup> fails { uv.Error } {
+    let tbl = as_table(v, what)?
+    let entries = as_entries(tbl, what)?
+    let out: Vec<LockedDependencyGroup> = []
+    for e in entries {
+        let gwhat: str = "${what}.${e.key}"
+        let items = as_array(e.value.clone(), gwhat)?
+        let deps: Vec<LockedDependency> = []
+        let di: u64 = 0u64
+        for item in items {
+            deps.push(parse_dependency(item.clone(), "${gwhat}[${di}]")?)
+            di += 1u64
+        }
+        out.push(LockedDependencyGroup { name: e.key.clone(), dependencies: deps })
+    }
+    out
+}
+
+priv fn parse_requirement(v: toml.Value, what: str) -> LockedRequirement fails { uv.Error } {
+    let tbl = as_table(v, what)?
+    let raw_name = required_str_field(tbl, "name", what)?
+    let name = normalize_name(raw_name)
+    let specifier: Option<str> = optional_str_field(tbl, "specifier", what)?
+    let extras = optional_str_array_field(tbl, "extras", what)?
+    let marker: Option<str> = optional_str_field(tbl, "marker", what)?
+    let editable: Option<str> = optional_str_field(tbl, "editable", what)?
+    let directory: Option<str> = optional_str_field(tbl, "directory", what)?
+    let path: Option<str> = optional_str_field(tbl, "path", what)?
+    let git: Option<str> = optional_str_field(tbl, "git", what)?
+    let url: Option<str> = optional_str_field(tbl, "url", what)?
+    let hashes = optional_str_array_field(tbl, "hashes", what)?
+    let extra_fields = extra_entries(tbl, [
+        "name",
+        "specifier",
+        "extras",
+        "marker",
+        "editable",
+        "directory",
+        "path",
+        "git",
+        "url",
+        "hashes",
+    ])
+    LockedRequirement {
+        name,
+        specifier,
+        extras,
+        marker,
+        editable,
+        directory,
+        path,
+        git,
+        url,
+        hashes,
+        extra_fields,
+    }
+}
+
+priv fn parse_requirement_groups(v: toml.Value, what: str) -> Vec<LockedRequirementGroup> fails { uv.Error } {
+    let tbl = as_table(v, what)?
+    let entries = as_entries(tbl, what)?
+    let out: Vec<LockedRequirementGroup> = []
+    for e in entries {
+        let gwhat: str = "${what}.${e.key}"
+        let items = as_array(e.value.clone(), gwhat)?
+        let reqs: Vec<LockedRequirement> = []
+        let ri: u64 = 0u64
+        for item in items {
+            reqs.push(parse_requirement(item.clone(), "${gwhat}[${ri}]")?)
+            ri += 1u64
+        }
+        out.push(LockedRequirementGroup { name: e.key.clone(), requirements: reqs })
+    }
+    out
+}
+
+priv fn parse_metadata(v: toml.Value, what: str) -> LockedMetadata fails { uv.Error } {
+    let tbl = as_table(v, what)?
+    let requires_dist: Vec<LockedRequirement> = []
+    match tbl.get("requires-dist") {
+        .Some(rv) => {
+            let items = as_array(rv, "${what}.requires-dist")?
+            let ri: u64 = 0u64
+            for item in items {
+                requires_dist.push(parse_requirement(item, "${what}.requires-dist[${ri}]")?)
+                ri += 1u64
+            }
+        },
+        .None => {},
+    }
+    let provides_extras = optional_str_array_field(tbl, "provides-extras", what)?
+    let requires_dev: Vec<LockedRequirementGroup> = []
+    match tbl.get("requires-dev") {
+        .Some(dv) => requires_dev = parse_requirement_groups(dv, "${what}.requires-dev")?,
+        .None => {},
+    }
+    let extra_fields = extra_entries(tbl, ["requires-dist", "provides-extras", "requires-dev"])
+    LockedMetadata { requires_dist, provides_extras, requires_dev, extra_fields }
+}
+
+priv fn parse_group_requires_python(v: toml.Value, what: str) -> Vec<LockedGroupConstraint> fails { uv.Error } {
+    let tbl = as_table(v, what)?
+    let entries = as_entries(tbl, what)?
+    let out: Vec<LockedGroupConstraint> = []
+    for e in entries {
+        let spec = value_as_str(e.value.clone(), "${what}.${e.key}")?
+        out.push(LockedGroupConstraint { group: e.key.clone(), specifier: spec })
+    }
+    out
+}
+
+priv fn parse_conflict(v: toml.Value, what: str) -> LockedConflict fails { uv.Error } {
+    let tbl = as_table(v, what)?
+    let package: Option<str> = optional_str_field(tbl, "package", what)?
+    let extra: Option<str> = optional_str_field(tbl, "extra", what)?
+    let group: Option<str> = optional_str_field(tbl, "group", what)?
+    let marker: Option<str> = optional_str_field(tbl, "marker", what)?
+    let extra_fields = extra_entries(tbl, ["package", "extra", "group", "marker"])
+    LockedConflict { package, extra, group, marker, extra_fields }
+}
+
+priv fn parse_conflicts(v: toml.Value, what: str) -> Vec<Vec<LockedConflict>> fails { uv.Error } {
+    let sets = as_array(v, what)?
+    let out: Vec<Vec<LockedConflict>> = []
+    let si: u64 = 0u64
+    for set_val in sets {
+        let swhat: str = "${what}[${si}]"
+        let items = as_array(set_val, swhat)?
+        let set_out: Vec<LockedConflict> = []
+        let ci: u64 = 0u64
+        for item in items {
+            set_out.push(parse_conflict(item, "${swhat}[${ci}]")?)
+            ci += 1u64
+        }
+        out.push(set_out)
+        si += 1u64
+    }
+    out
 }
 
 priv fn parse_package(v: toml.Value, idx: u64) -> LockedPackage fails { uv.Error } {
@@ -125,32 +517,73 @@ priv fn parse_package(v: toml.Value, idx: u64) -> LockedPackage fails { uv.Error
     let version = required_str_field(tbl, "version", what)?
 
     let source: str = ""
+    let source_detail: Option<LockedSource> = .None
     match tbl.get("source") {
         .Some(sv) => {
-            let stbl = as_table(sv, "${what}.source")?
-            match stbl.get("registry") {
-                .Some(rv) => source = value_as_str(rv, "${what}.source.registry")?,
-                .None => {},
+            let detail = parse_source_detail(sv, "${what}.source")?
+            if detail.kind == "registry" {
+                source = detail.value.clone()
+                if detail.extra_fields.len() == 0u64 {
+                    source_detail = .None
+                } else {
+                    source_detail = .Some(detail)
+                }
+            } else if detail.kind == "virtual" && detail.value == "." && detail.extra_fields.len() == 0u64 {
+                source_detail = .None
+            } else {
+                source_detail = .Some(detail)
             }
         },
         .None => {},
     }
 
     let requires_python: Option<str> = optional_str_field(tbl, "requires-python", what)?
+    let resolution_markers = optional_str_array_field(tbl, "resolution-markers", what)?
 
     let dependencies: Vec<str> = []
+    let dependency_details: Vec<LockedDependency> = []
+    let has_detailed_dependency: bool = false
     match tbl.get("dependencies") {
         .Some(dv) => {
             let items = as_array(dv, "${what}.dependencies")?
             let di: u64 = 0u64
             for item in items {
-                let dwhat: str = "${what}.dependencies[${di}]"
-                let dtbl = as_table(item, dwhat)?
-                let dname = required_str_field(dtbl, "name", dwhat)?
-                dependencies.push(normalize_name(dname))
+                let dep = parse_dependency(item, "${what}.dependencies[${di}]")?
+                dependencies.push(dep.name.clone())
+                if !dependency_is_simple(dep) {
+                    has_detailed_dependency = true
+                }
+                dependency_details.push(dep)
                 di += 1u64
             }
         },
+        .None => {},
+    }
+    if !has_detailed_dependency {
+        dependency_details.clear()
+    }
+
+    let optional_dependencies: Vec<LockedDependencyGroup> = []
+    match tbl.get("optional-dependencies") {
+        .Some(ov) => optional_dependencies = parse_dependency_groups(ov, "${what}.optional-dependencies")?,
+        .None => {},
+    }
+
+    let dev_dependencies: Vec<LockedDependencyGroup> = []
+    match tbl.get("dev-dependencies") {
+        .Some(dv) => dev_dependencies = parse_dependency_groups(dv, "${what}.dev-dependencies")?,
+        .None => {},
+    }
+
+    let group_requires_python: Vec<LockedGroupConstraint> = []
+    match tbl.get("group-requires-python") {
+        .Some(gv) => group_requires_python = parse_group_requires_python(gv, "${what}.group-requires-python")?,
+        .None => {},
+    }
+
+    let metadata: Option<LockedMetadata> = .None
+    match tbl.get("metadata") {
+        .Some(mv) => metadata = .Some(parse_metadata(mv, "${what}.metadata")?),
         .None => {},
     }
 
@@ -173,7 +606,38 @@ priv fn parse_package(v: toml.Value, idx: u64) -> LockedPackage fails { uv.Error
         .None => {},
     }
 
-    LockedPackage { name, version, source, dependencies, sdist, wheels, requires_python }
+    let extra_fields = extra_entries(tbl, [
+        "name",
+        "version",
+        "source",
+        "requires-python",
+        "resolution-markers",
+        "dependencies",
+        "optional-dependencies",
+        "dev-dependencies",
+        "group-requires-python",
+        "metadata",
+        "sdist",
+        "wheels",
+    ])
+
+    LockedPackage {
+        name,
+        version,
+        source,
+        dependencies,
+        sdist,
+        wheels,
+        requires_python,
+        source_detail,
+        resolution_markers,
+        dependency_details,
+        optional_dependencies,
+        dev_dependencies,
+        group_requires_python,
+        metadata,
+        extra_fields,
+    }
 }
 
 pub fn parse_lockfile(text: str) -> Lockfile fails { uv.Error } {
@@ -191,6 +655,24 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { uv.Error } {
     let revision_opt = optional_u64_field(root, "revision", "lockfile")?
     let revision: u64 = revision_opt ?? 3u64
     let requires_python: Option<str> = optional_str_field(root, "requires-python", "lockfile")?
+    let resolution_markers = optional_str_array_field(root, "resolution-markers", "lockfile")?
+
+    let conflicts: Vec<Vec<LockedConflict>> = []
+    match root.get("conflicts") {
+        .Some(cv) => conflicts = parse_conflicts(cv, "lockfile.conflicts")?,
+        .None => {},
+    }
+
+    let manifest: Option<RawValue> = .None
+    match root.get("manifest") {
+        .Some(mv) => manifest = .Some(raw_from_toml(mv)),
+        .None => {},
+    }
+    let options: Option<RawValue> = .None
+    match root.get("options") {
+        .Some(ov) => options = .Some(raw_from_toml(ov)),
+        .None => {},
+    }
 
     let packages: Vec<LockedPackage> = []
     match root.get("package") {
@@ -205,7 +687,146 @@ pub fn parse_lockfile(text: str) -> Lockfile fails { uv.Error } {
         .None => {},
     }
 
-    Lockfile { version, revision, requires_python, packages }
+    let extra_fields = extra_entries(root, [
+        "version",
+        "revision",
+        "requires-python",
+        "resolution-markers",
+        "conflicts",
+        "manifest",
+        "options",
+        "package",
+    ])
+
+    Lockfile {
+        version,
+        revision,
+        requires_python,
+        packages,
+        resolution_markers,
+        conflicts,
+        manifest,
+        options,
+        extra_fields,
+    }
+}
+
+priv fn format_key(key: str) -> str {
+    if toml.is_valid_bare_key(key) {
+        key.clone()
+    } else {
+        toml.format_toml_string(key)
+    }
+}
+
+priv fn render_raw_inline(mut out: str, v: RawValue) {
+    if v is RawValue.Str { v: s } {
+        out.push(toml.format_toml_string(s))
+    } else if v is RawValue.Int { v: n } {
+        std.text.push_i64(mut out, n)
+    } else if v is RawValue.Float { v: f } {
+        std.text.push_f64_shortest(mut out, f)
+    } else if v is RawValue.Bool { v: b } {
+        out.push(if b { "true" } else { "false" })
+    } else if v is RawValue.DateTime { raw } {
+        out.push(raw)
+    } else if v is RawValue.Array { items } {
+        out.push("[")
+        for i in 0..items.len() {
+            if i > 0u64 { out.push(", ") }
+            render_raw_inline(mut out, items[i].clone())
+        }
+        out.push("]")
+    } else if v is RawValue.Table { entries } {
+        out.push("{ ")
+        for i in 0..entries.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(format_key(entries[i].key))
+            out.push(" = ")
+            render_raw_inline(mut out, entries[i].value.clone())
+        }
+        out.push(" }")
+    }
+}
+
+priv fn render_raw_table_entries(mut out: str, header: str, entries: Vec<RawEntry>) {
+    for e in entries {
+        if !raw_is_table(e.value) {
+            out.push(format_key(e.key))
+            out.push(" = ")
+            render_raw_inline(mut out, e.value.clone())
+            out.push("\n")
+        }
+    }
+    for e in entries {
+        if raw_is_table(e.value) {
+            let child: str = "${header}.${format_key(e.key)}"
+            out.push("\n[${child}]\n")
+            if e.value is RawValue.Table { entries: child_entries } {
+                render_raw_table_entries(mut out, child, child_entries.clone())
+            }
+        }
+    }
+}
+
+priv fn render_raw_named(mut out: str, name: str, v: RawValue) {
+    if v is RawValue.Table { entries } {
+        out.push("\n[${name}]\n")
+        render_raw_table_entries(mut out, name, entries.clone())
+    } else {
+        out.push(format_key(name))
+        out.push(" = ")
+        render_raw_inline(mut out, v)
+        out.push("\n")
+    }
+}
+
+priv fn render_str_array_inline(mut out: str, items: Vec<str>) {
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(toml.format_toml_string(items[i]))
+    }
+    out.push("]")
+}
+
+priv fn render_str_array_multiline(mut out: str, key: str, items: Vec<str>) {
+    out.push(format_key(key))
+    out.push(" = [\n")
+    for i in 0..items.len() {
+        out.push("    ")
+        out.push(toml.format_toml_string(items[i]))
+        out.push(",\n")
+    }
+    out.push("]")
+}
+
+priv fn render_extra_inline(mut out: str, entries: Vec<RawEntry>) {
+    for e in entries {
+        out.push(", ")
+        out.push(format_key(e.key))
+        out.push(" = ")
+        render_raw_inline(mut out, e.value.clone())
+    }
+}
+
+priv fn render_source_inline(mut out: str, s: LockedSource) {
+    out.push("{ ")
+    let any: bool = false
+    if s.kind.len() > 0u64 {
+        out.push(format_key(s.kind))
+        out.push(" = ")
+        out.push(toml.format_toml_string(s.value))
+        any = true
+    }
+    for e in s.extra_fields {
+        if any { out.push(", ") }
+        out.push(format_key(e.key))
+        out.push(" = ")
+        render_raw_inline(mut out, e.value.clone())
+        any = true
+    }
+    out.push(" }")
 }
 
 priv fn render_locked_file_entry(mut out: str, f: LockedFile) {
@@ -219,7 +840,205 @@ priv fn render_locked_file_entry(mut out: str, f: LockedFile) {
         out.push(", size = ")
         out.push_u64(n)
     }
+    if f.upload_time is .Some(t) {
+        out.push(", upload-time = ")
+        out.push(toml.format_toml_string(t))
+    }
+    render_extra_inline(mut out, f.extra_fields)
     out.push(" }")
+}
+
+priv fn render_dependency_inline(mut out: str, d: LockedDependency) {
+    out.push("{ name = ")
+    out.push(toml.format_toml_string(d.name))
+    if d.version is .Some(v) {
+        out.push(", version = ")
+        out.push(toml.format_toml_string(v))
+    }
+    if d.source is .Some(s) {
+        out.push(", source = ")
+        render_source_inline(mut out, s)
+    }
+    if d.marker is .Some(m) {
+        out.push(", marker = ")
+        out.push(toml.format_toml_string(m))
+    }
+    if d.extra.len() > 0u64 {
+        out.push(", extra = ")
+        render_str_array_inline(mut out, d.extra)
+    }
+    render_extra_inline(mut out, d.extra_fields)
+    out.push(" }")
+}
+
+priv fn render_requirement_inline(mut out: str, r: LockedRequirement) {
+    out.push("{ name = ")
+    out.push(toml.format_toml_string(r.name))
+    if r.extras.len() > 0u64 {
+        out.push(", extras = ")
+        render_str_array_inline(mut out, r.extras)
+    }
+    if r.marker is .Some(m) {
+        out.push(", marker = ")
+        out.push(toml.format_toml_string(m))
+    }
+    if r.specifier is .Some(s) {
+        out.push(", specifier = ")
+        out.push(toml.format_toml_string(s))
+    }
+    if r.editable is .Some(e) {
+        out.push(", editable = ")
+        out.push(toml.format_toml_string(e))
+    }
+    if r.directory is .Some(d) {
+        out.push(", directory = ")
+        out.push(toml.format_toml_string(d))
+    }
+    if r.path is .Some(p) {
+        out.push(", path = ")
+        out.push(toml.format_toml_string(p))
+    }
+    if r.git is .Some(g) {
+        out.push(", git = ")
+        out.push(toml.format_toml_string(g))
+    }
+    if r.url is .Some(u) {
+        out.push(", url = ")
+        out.push(toml.format_toml_string(u))
+    }
+    if r.hashes.len() > 0u64 {
+        out.push(", hashes = ")
+        render_str_array_inline(mut out, r.hashes)
+    }
+    render_extra_inline(mut out, r.extra_fields)
+    out.push(" }")
+}
+
+priv fn render_conflict_inline(mut out: str, c: LockedConflict) {
+    out.push("{ ")
+    let any: bool = false
+    if c.package is .Some(v) {
+        out.push("package = ")
+        out.push(toml.format_toml_string(v))
+        any = true
+    }
+    if c.extra is .Some(v) {
+        if any { out.push(", ") }
+        out.push("extra = ")
+        out.push(toml.format_toml_string(v))
+        any = true
+    }
+    if c.group is .Some(v) {
+        if any { out.push(", ") }
+        out.push("group = ")
+        out.push(toml.format_toml_string(v))
+        any = true
+    }
+    if c.marker is .Some(v) {
+        if any { out.push(", ") }
+        out.push("marker = ")
+        out.push(toml.format_toml_string(v))
+        any = true
+    }
+    for e in c.extra_fields {
+        if any { out.push(", ") }
+        out.push(format_key(e.key))
+        out.push(" = ")
+        render_raw_inline(mut out, e.value.clone())
+        any = true
+    }
+    out.push(" }")
+}
+
+priv fn render_conflicts(mut out: str, conflicts: Vec<Vec<LockedConflict>>) {
+    out.push("conflicts = [")
+    for si in 0..conflicts.len() {
+        if si > 0u64 { out.push(", ") }
+        let set_items = conflicts[si].clone()
+        out.push("[")
+        for ci in 0..set_items.len() {
+            if ci > 0u64 { out.push(",") }
+            out.push("\n    ")
+            render_conflict_inline(mut out, set_items[ci].clone())
+        }
+        if set_items.len() > 0u64 {
+            out.push(",\n")
+        } else {
+            out.push("\n")
+        }
+        out.push("]")
+    }
+    out.push("]\n")
+}
+
+priv fn render_dep_groups(mut out: str, header: str, groups: Vec<LockedDependencyGroup>) {
+    out.push("\n[${header}]\n")
+    for g in groups {
+        out.push(format_key(g.name))
+        if g.dependencies.len() == 0u64 {
+            out.push(" = []\n")
+        } else {
+            out.push(" = [\n")
+            for d in g.dependencies {
+                out.push("    ")
+                render_dependency_inline(mut out, d.clone())
+                out.push(",\n")
+            }
+            out.push("]\n")
+        }
+    }
+}
+
+priv fn render_requirement_groups(mut out: str, header: str, groups: Vec<LockedRequirementGroup>) {
+    out.push("\n[${header}]\n")
+    for g in groups {
+        out.push(format_key(g.name))
+        if g.requirements.len() == 0u64 {
+            out.push(" = []\n")
+        } else {
+            out.push(" = [\n")
+            for r in g.requirements {
+                out.push("    ")
+                render_requirement_inline(mut out, r.clone())
+                out.push(",\n")
+            }
+            out.push("]\n")
+        }
+    }
+}
+
+priv fn render_metadata(mut out: str, md: LockedMetadata) {
+    out.push("\n[package.metadata]\n")
+    if md.requires_dist.len() > 0u64 {
+        out.push("requires-dist = [\n")
+        for r in md.requires_dist {
+            out.push("    ")
+            render_requirement_inline(mut out, r.clone())
+            out.push(",\n")
+        }
+        out.push("]\n")
+    }
+    if md.provides_extras.len() > 0u64 {
+        out.push("provides-extras = ")
+        render_str_array_inline(mut out, md.provides_extras)
+        out.push("\n")
+    }
+    for e in md.extra_fields {
+        if !raw_is_table(e.value) {
+            out.push(format_key(e.key))
+            out.push(" = ")
+            render_raw_inline(mut out, e.value.clone())
+            out.push("\n")
+        }
+    }
+    if md.requires_dev.len() > 0u64 {
+        render_requirement_groups(mut out, "package.metadata.requires-dev", md.requires_dev)
+    }
+    for e in md.extra_fields {
+        if raw_is_table(e.value) {
+            render_raw_named(mut out, "package.metadata.${format_key(e.key)}", e.value.clone())
+        }
+    }
 }
 
 priv fn render_package(mut out: str, p: LockedPackage) {
@@ -227,27 +1046,54 @@ priv fn render_package(mut out: str, p: LockedPackage) {
     out.push(toml.format_toml_string(p.name))
     out.push("\nversion = ")
     out.push(toml.format_toml_string(p.version))
-    out.push("\nsource = { ")
-    if p.source.len() == 0u64 {
-        out.push("virtual = \".\"")
+    out.push("\nsource = ")
+    if p.source_detail is .Some(sd) {
+        render_source_inline(mut out, sd)
     } else {
-        out.push("registry = ")
-        out.push(toml.format_toml_string(p.source))
+        out.push("{ ")
+        if p.source.len() == 0u64 {
+            out.push("virtual = \".\"")
+        } else {
+            out.push("registry = ")
+            out.push(toml.format_toml_string(p.source))
+        }
+        out.push(" }")
     }
-    out.push(" }\n")
+    out.push("\n")
 
+    if p.resolution_markers.len() > 0u64 {
+        render_str_array_multiline(mut out, "resolution-markers", p.resolution_markers)
+        out.push("\n")
+    }
     if p.requires_python is .Some(rp) {
         out.push("requires-python = ")
         out.push(toml.format_toml_string(rp))
         out.push("\n")
     }
 
+    for e in p.extra_fields {
+        if !raw_is_table(e.value) {
+            out.push(format_key(e.key))
+            out.push(" = ")
+            render_raw_inline(mut out, e.value.clone())
+            out.push("\n")
+        }
+    }
+
     if p.dependencies.len() > 0u64 {
         out.push("dependencies = [\n")
-        for i in 0..p.dependencies.len() {
-            out.push("    { name = ")
-            out.push(toml.format_toml_string(p.dependencies[i]))
-            out.push(" },\n")
+        if p.dependency_details.len() > 0u64 {
+            for d in p.dependency_details {
+                out.push("    ")
+                render_dependency_inline(mut out, d.clone())
+                out.push(",\n")
+            }
+        } else {
+            for i in 0..p.dependencies.len() {
+                out.push("    { name = ")
+                out.push(toml.format_toml_string(p.dependencies[i]))
+                out.push(" },\n")
+            }
         }
         out.push("]\n")
     }
@@ -262,10 +1108,35 @@ priv fn render_package(mut out: str, p: LockedPackage) {
         out.push("wheels = [\n")
         for i in 0..p.wheels.len() {
             out.push("    ")
-            render_locked_file_entry(mut out, p.wheels[i])
+            render_locked_file_entry(mut out, p.wheels[i].clone())
             out.push(",\n")
         }
         out.push("]\n")
+    }
+
+    if p.optional_dependencies.len() > 0u64 {
+        render_dep_groups(mut out, "package.optional-dependencies", p.optional_dependencies)
+    }
+    if p.dev_dependencies.len() > 0u64 {
+        render_dep_groups(mut out, "package.dev-dependencies", p.dev_dependencies)
+    }
+    if p.group_requires_python.len() > 0u64 {
+        out.push("\n[package.group-requires-python]\n")
+        for g in p.group_requires_python {
+            out.push(format_key(g.group))
+            out.push(" = ")
+            out.push(toml.format_toml_string(g.specifier))
+            out.push("\n")
+        }
+    }
+
+    if p.metadata is .Some(md) {
+        render_metadata(mut out, md)
+    }
+    for e in p.extra_fields {
+        if raw_is_table(e.value) {
+            render_raw_named(mut out, "package.${format_key(e.key)}", e.value.clone())
+        }
     }
 }
 
@@ -281,9 +1152,35 @@ pub fn render_lockfile(l: Lockfile) -> str {
         out.push(toml.format_toml_string(rp))
         out.push("\n")
     }
+    if l.resolution_markers.len() > 0u64 {
+        render_str_array_multiline(mut out, "resolution-markers", l.resolution_markers)
+        out.push("\n")
+    }
+    if l.conflicts.len() > 0u64 {
+        render_conflicts(mut out, l.conflicts)
+    }
+    for e in l.extra_fields {
+        if !raw_is_table(e.value) {
+            out.push(format_key(e.key))
+            out.push(" = ")
+            render_raw_inline(mut out, e.value.clone())
+            out.push("\n")
+        }
+    }
+    if l.options is .Some(v) {
+        render_raw_named(mut out, "options", v)
+    }
+    if l.manifest is .Some(v) {
+        render_raw_named(mut out, "manifest", v)
+    }
+    for e in l.extra_fields {
+        if raw_is_table(e.value) {
+            render_raw_named(mut out, format_key(e.key), e.value.clone())
+        }
+    }
     for i in 0..l.packages.len() {
         out.push("\n")
-        render_package(mut out, l.packages[i])
+        render_package(mut out, l.packages[i].clone())
     }
     out
 }
