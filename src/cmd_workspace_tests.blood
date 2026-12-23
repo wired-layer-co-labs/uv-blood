@@ -1,0 +1,254 @@
+namespace uv.cmd_workspace_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn ctx_for(argv: Vec<str>) -> uv.cmd.Context needs { std.sys.Fs, std.sys.Env } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    uv.cmd.Context.from_parsed(move parsed)
+}
+
+test "glob_match supports *, ?, exact paths, and **" {
+    assert uv.cmd_workspace.glob_match("packages/*", "packages/alpha")
+    assert !uv.cmd_workspace.glob_match("packages/*", "packages/alpha/nested")
+    assert uv.cmd_workspace.glob_match("packages/alpha", "packages/alpha")
+    assert !uv.cmd_workspace.glob_match("packages/a*", "packages/beta")
+    assert uv.cmd_workspace.glob_match("packages/a*", "packages/alpha")
+    assert uv.cmd_workspace.glob_match("pkg-?", "pkg-a")
+    assert !uv.cmd_workspace.glob_match("pkg-?", "pkg-ab")
+    assert uv.cmd_workspace.glob_match("packages/**", "packages/alpha/nested/deep")
+    assert uv.cmd_workspace.glob_match("**", "a/b/c")
+    assert uv.cmd_workspace.glob_match("./packages/*", "packages/alpha")
+    assert uv.cmd_workspace.glob_match("packages/*/", "packages/alpha")
+}
+
+test "parse_workspace_config reads members and exclude; parse_project_manifest reads project fields" {
+    let text = "[tool.uv.workspace]\nmembers = [\"packages/*\", \"tools/**\"]\nexclude = [\"packages/beta\"]\n"
+    let cfg = uv.cmd_workspace.parse_workspace_config(text)?
+    assert cfg.0 == ["packages/*", "tools/**"]
+    assert cfg.1 == ["packages/beta"]
+
+    let empty = uv.cmd_workspace.parse_workspace_config("[project]\nname = \"solo\"\n")?
+    assert empty.0.is_empty()
+    assert empty.1.is_empty()
+
+    let manifest = "[project]\nname = \"alpha\"\nversion = \"0.2.0\"\nrequires-python = \">=3.11\"\ndependencies = [\"beta>=1\", \"gamma\"]\n"
+    let parsed = uv.cmd_workspace.parse_project_manifest(manifest, "/ws/packages/alpha", "packages/alpha")?
+    match parsed {
+        .Some(m) => {
+            assert m.name == "alpha"
+            assert m.version == "0.2.0"
+            assert m.path == "/ws/packages/alpha"
+            assert m.rel_path == "packages/alpha"
+            assert m.requires_python == Option.Some(">=3.11")
+            assert m.dependencies == ["beta>=1", "gamma"]
+        },
+        .None => assert false,
+    }
+
+    let virtual_root = "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n"
+    let none = uv.cmd_workspace.parse_project_manifest(virtual_root, "/ws", ".")?
+    assert none.is_none()
+
+    let bad = try {
+        let _ = uv.cmd_workspace.parse_workspace_config("members = [")?
+        false
+    } catch {
+        uv.Error { .. } => true,
+    }
+    assert bad
+}
+
+test "render_metadata_json matches uv workspace metadata shape" {
+    let member = uv.cmd_workspace.Member {
+        name: "alpha",
+        version: "0.2.0",
+        path: "/ws/packages/alpha",
+        rel_path: "packages/alpha",
+        requires_python: Option.Some(">=3.11"),
+        dependencies: ["beta"],
+    }
+    let beta = uv.cmd_workspace.Member {
+        name: "beta",
+        version: "0.3.0",
+        path: "/ws/packages/beta",
+        rel_path: "packages/beta",
+        requires_python: Option.None,
+        dependencies: [],
+    }
+    let ws = uv.cmd_workspace.Workspace {
+        root: "/ws",
+        requires_python: Option.Some(">=3.11"),
+        members: [member, beta],
+    }
+    let json = uv.cmd_workspace.render_metadata_json(ws)
+    assert json.starts_with("{\n  \"schema\": {\n    \"version\": \"preview\"\n  },\n")
+    assert json.contains("\"workspace_root\": \"/ws\"")
+    assert json.contains("\"id\": \"workspace+/ws\"")
+    assert json.contains("\"requires_python\": \">=3.11\"")
+    assert json.contains("\"conflicts\": {\n    \"sets\": []\n  }")
+    assert json.contains("\"name\": \"alpha\"")
+    assert json.contains("\"id\": \"alpha==0.2.0@virtual+/ws/packages/alpha\"")
+    assert json.contains("\"name\": \"beta\"")
+    assert json.contains("\"version\": \"0.3.0\"")
+    assert json.contains("\"virtual\": \"/ws/packages/alpha\"")
+    assert json.contains("\"id\": \"beta==0.3.0@virtual+/ws/packages/beta\"")
+    assert json.contains("\"kind\": \"workspace\"")
+    assert json.ends_with("  }\n}\n")
+
+    let escaped = ""
+    uv.cmd_workspace.push_json_string(mut escaped, "a\"b\\c\nd")
+    assert escaped == "\"a\\\"b\\\\c\\nd\""
+}
+
+test "workspace list, dir, metadata work on a MemFs workspace" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+    } {
+        uv.make_dir_all("/ws/packages/alpha")?
+        uv.make_dir_all("/ws/packages/beta")?
+        uv.make_dir_all("/ws/packages/alpha/nested/gamma")?
+        uv.make_dir_all("/ws/tools/nested/delta")?
+        uv.make_dir_all("/ws/.venv/hidden")?
+        uv.write_text_file(
+            "/ws/pyproject.toml",
+            "[project]\nname = \"root\"\nversion = \"0.1.0\"\nrequires-python = \">=3.10\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"packages/*\", \"tools/**\"]\nexclude = [\"packages/beta\"]\n",
+        )?
+        uv.write_text_file(
+            "/ws/packages/alpha/pyproject.toml",
+            "[project]\nname = \"alpha\"\nversion = \"0.2.0\"\nrequires-python = \">=3.11\"\ndependencies = [\"delta\"]\n",
+        )?
+        uv.write_text_file(
+            "/ws/packages/beta/pyproject.toml",
+            "[project]\nname = \"beta\"\nversion = \"0.3.0\"\n",
+        )?
+        uv.write_text_file(
+            "/ws/packages/alpha/nested/gamma/pyproject.toml",
+            "[project]\nname = \"gamma\"\nversion = \"0.4.0\"\n",
+        )?
+        uv.write_text_file(
+            "/ws/tools/nested/delta/pyproject.toml",
+            "[project]\nname = \"delta\"\nversion = \"1.2.3\"\n",
+        )?
+        uv.write_text_file(
+            "/ws/.venv/hidden/pyproject.toml",
+            "[project]\nname = \"hidden\"\nversion = \"9.9.9\"\n",
+        )?
+        uv.write_text_file("/ws/hello.py", "# /// script\n# dependencies = []\n# ///\nprint(\"hi\")\n")?
+
+        // list prints names sorted by name, honoring globs and exclude, including the root project.
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws", "workspace", "list"]))? == 0
+        let names = take_out()?
+        assert names == "alpha\ndelta\nroot\n"
+
+        // list --paths prints absolute member paths in name order.
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws", "workspace", "list", "--paths"]))? == 0
+        let paths = take_out()?
+        assert paths == "/ws/packages/alpha\n/ws/tools/nested/delta\n/ws\n"
+
+        // list --scripts lists PEP 723 inline scripts relative to the workspace root.
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws", "workspace", "list", "--scripts"]))? == 0
+        let scripts = take_out()?
+        assert scripts == "hello.py\n"
+
+        // dir without a package prints the workspace root.
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws", "workspace", "dir"]))? == 0
+        assert take_out()?.trim() == "/ws"
+
+        // dir --package resolves a member directory.
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws", "workspace", "dir", "--package", "alpha"]))? == 0
+        assert take_out()?.trim() == "/ws/packages/alpha"
+
+        // Positional convenience `dir alpha` works too, and names normalize case/separators.
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws", "workspace", "dir", "alpha"]))? == 0
+        assert take_out()?.trim() == "/ws/packages/alpha"
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws", "workspace", "dir", "--package", "DELTA"]))? == 0
+        assert take_out()?.trim() == "/ws/tools/nested/delta"
+
+        // Unknown member is an error matching uv 0.13.6 (`Package \`x\` not found in workspace.`).
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws", "workspace", "dir", "--package", "nope"]))? == 2
+        assert take_err()?.contains("Package `nope` not found in workspace.")
+
+        // metadata prints uv-style JSON with strongest requires-python and member dependencies.
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws", "workspace", "metadata"]))? == 0
+        let meta = take_out()?
+        assert meta.starts_with("{\n  \"schema\"")
+        assert meta.contains("\"workspace_root\": \"/ws\"")
+        assert meta.contains("\"requires_python\": \">=3.11\"")
+        assert meta.contains("\"name\": \"alpha\"")
+        assert meta.contains("\"name\": \"delta\"")
+        assert meta.contains("\"name\": \"root\"")
+        assert !meta.contains("\"name\": \"beta\"")
+        assert !meta.contains("\"name\": \"gamma\"")
+        assert !meta.contains("\"name\": \"hidden\"")
+        assert meta.contains("\"id\": \"delta==1.2.3@virtual+/ws/tools/nested/delta\"")
+
+        // Extra positional arguments are CLI usage errors.
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws", "workspace", "list", "bogus"]))? == 2
+        assert take_err()?.contains("unexpected argument 'bogus'")
+
+        // Discovery from a member subdirectory still finds the enclosing workspace root.
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws/packages/alpha", "workspace", "list"]))? == 0
+        assert take_out()? == "alpha\ndelta\nroot\n"
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/ws/packages/alpha", "workspace", "dir"]))? == 0
+        assert take_out()?.trim() == "/ws"
+    }
+}
+
+test "workspace discovery handles single projects, virtual roots, and missing pyproject" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+    } {
+        // Single project without [tool.uv.workspace] is a one-member workspace.
+        uv.make_dir_all("/single")?
+        uv.write_text_file("/single/pyproject.toml", "[project]\nname = \"solo\"\nversion = \"0.5.0\"\n")?
+
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/single", "workspace", "list"]))? == 0
+        assert take_out()? == "solo\n"
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/single", "workspace", "dir"]))? == 0
+        assert take_out()?.trim() == "/single"
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/single", "workspace", "metadata"]))? == 0
+        let single_meta = take_out()?
+        assert single_meta.contains("\"requires_python\": \">=3.12\"")
+        assert single_meta.contains("\"name\": \"solo\"")
+
+        // Virtual workspace root (no [project]) is not itself a member.
+        uv.make_dir_all("/v/pkgs/a")?
+        uv.write_text_file("/v/pyproject.toml", "[tool.uv.workspace]\nmembers = [\"pkgs/*\"]\n")?
+        uv.write_text_file("/v/pkgs/a/pyproject.toml", "[project]\nname = \"vv\"\nversion = \"1.0.0\"\n")?
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/v", "workspace", "list"]))? == 0
+        assert take_out()? == "vv\n"
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/v", "workspace", "dir"]))? == 0
+        assert take_out()?.trim() == "/v"
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/v", "workspace", "metadata"]))? == 0
+        let v_meta = take_out()?
+        assert v_meta.contains("\"workspace_root\": \"/v\"")
+        assert v_meta.contains("\"name\": \"vv\"")
+        assert !v_meta.contains("\"name\": \"root\"")
+
+        // No pyproject anywhere exits 2 with uv's missing-project message.
+        uv.make_dir_all("/empty")?
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/empty", "workspace", "list"]))? == 2
+        assert take_err()?.contains("No `pyproject.toml` found")
+        assert uv.cmd_workspace.run(ctx_for(["--directory", "/empty", "workspace", "dir"]))? == 2
+        assert take_err()?.contains("No `pyproject.toml` found")
+
+        // Missing subcommand prints workspace help and exits 2.
+        assert uv.cmd_workspace.run(ctx_for(["workspace"]))? == 2
+        let help = take_out()?
+        assert help.contains("Usage: uv workspace")
+    }
+}

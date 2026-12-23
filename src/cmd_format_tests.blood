@@ -1,0 +1,174 @@
+namespace uv.cmd_format_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn ctx_for(argv: Vec<str>) -> uv.cmd.Context needs { std.sys.Fs, std.sys.Env } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    uv.cmd.Context.from_parsed(move parsed)
+}
+
+priv fn make_executable(path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    out.status == std.sys.Exit.Code { code: 0u8 }
+}
+
+test "build_ruff_args maps --check, --diff, line length, target version, and extra args" {
+    let plain = uv.cmd_format.build_ruff_args(false, false, Option.None, Option.None, [])
+    assert plain == ["format"]
+
+    let checked = uv.cmd_format.build_ruff_args(true, false, Option.None, Option.None, [])
+    assert checked == ["format", "--check"]
+
+    let diffed = uv.cmd_format.build_ruff_args(false, true, Option.None, Option.None, [])
+    assert diffed == ["format", "--diff"]
+
+    let full = uv.cmd_format.build_ruff_args(
+        true,
+        false,
+        Option.Some("88"),
+        Option.Some("py311"),
+        ["--preview", "src"],
+    )
+    assert full == ["format", "--check", "--line-length", "88", "--target-version", "py311", "--preview", "src"]
+}
+
+test "locate_ruff prefers project .venv/bin/ruff, then PATH, then None" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+    } {
+        uv.make_dir_all("/proj/.venv/bin")?
+        uv.write_text_file("/proj/.venv/bin/ruff", "#!/bin/sh\n")?
+        uv.make_dir_all("/usr/bin")?
+        uv.write_text_file("/usr/bin/ruff", "#!/bin/sh\n")?
+
+        let from_venv = uv.cmd_format.locate_ruff(Option.Some("/proj"), "/usr/bin")?
+        assert from_venv == Option.Some("/proj/.venv/bin/ruff")
+
+        let from_path = uv.cmd_format.locate_ruff(Option.None, "/nope:/usr/bin")?
+        assert from_path == Option.Some("/usr/bin/ruff")
+
+        let missing_venv_uses_path = uv.cmd_format.locate_ruff(Option.Some("/other"), "/usr/bin")?
+        assert missing_venv_uses_path == Option.Some("/usr/bin/ruff")
+
+        let none = uv.cmd_format.locate_ruff(Option.Some("/other"), "/nope")?
+        assert none.is_none()
+
+        let empty_path = uv.cmd_format.locate_ruff(Option.None, "")?
+        assert empty_path.is_none()
+    }
+}
+
+test "format runs project ruff in project root, passes args, streams output, propagates exit code" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+    } {
+        let base_dir = "/home/luis/.cache/build-tmp/opencode"
+        uv.make_dir_all(base_dir)?
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in(base_dir, "uv-fmt-test-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+
+        let proj = std.path.join(root, "proj")
+        uv.make_dir_all(std.path.join(proj, ".venv/bin"))?
+        uv.write_text_file(
+            std.path.join(proj, "pyproject.toml"),
+            "[project]\nname = \"fmtproj\"\nversion = \"0.1.0\"\n",
+        )?
+        let ruff = std.path.join(std.path.join(std.path.join(proj, ".venv"), "bin"), "ruff")
+        uv.write_text_file(
+            ruff.clone(),
+            "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\nprintf 'PWD:'\npwd\nexit 0\n",
+        )?
+        assert make_executable(ruff.clone())?
+
+        let empty_bin = std.path.join(root, "emptybin")
+        uv.make_dir_all(empty_bin.clone())?
+        std.sys.Env.Test.set("PATH", empty_bin.clone())
+
+        // Project `.venv/bin/ruff` wins over PATH; cwd is the project root; options + passthrough are forwarded.
+        assert uv.cmd_format.run(ctx_for([
+            "--directory",
+            proj.clone(),
+            "format",
+            "--check",
+            "--line-length",
+            "100",
+            "--",
+            "--preview",
+        ]))? == 0
+        let out1 = take_out()?
+        assert out1.contains("ARGS:format --check --line-length 100 --preview")
+        assert out1.contains("PWD:${proj}")
+
+        assert uv.cmd_format.run(ctx_for(["--directory", proj.clone(), "format", "--diff"]))? == 0
+        let out2 = take_out()?
+        assert out2.contains("ARGS:format --diff")
+        assert out2.contains("PWD:${proj}")
+
+        // Non-zero child exit code is propagated and stdout/stderr are streamed.
+        uv.write_text_file(
+            ruff.clone(),
+            "#!/bin/sh\nprintf 'oops\\n' >&2\nprintf 'out\\n'\nexit 2\n",
+        )?
+        assert make_executable(ruff.clone())?
+        assert uv.cmd_format.run(ctx_for(["--directory", proj.clone(), "format"]))? == 2
+        let out3 = take_out()?
+        let err3 = take_err()?
+        assert out3.contains("out")
+        assert err3.contains("oops")
+
+        // PATH fallback and --no-project run in cwd.
+        let other = std.path.join(root, "other")
+        let bin = std.path.join(other, "bin")
+        uv.make_dir_all(bin.clone())?
+        let path_ruff = std.path.join(bin, "ruff")
+        uv.write_text_file(
+            path_ruff.clone(),
+            "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\nprintf 'PWD:'\npwd\nexit 0\n",
+        )?
+        assert make_executable(path_ruff)?
+        std.sys.Env.Test.set("PATH", bin.clone())
+
+        assert uv.cmd_format.run(ctx_for([
+            "--directory",
+            other.clone(),
+            "format",
+            "--no-project",
+            "--check",
+            "--",
+            "src",
+        ]))? == 0
+        let out4 = take_out()?
+        assert out4.contains("ARGS:format --check src")
+        assert out4.contains("PWD:${other}")
+
+        // Without --no-project and without a pyproject, cwd is used and PATH ruff still works.
+        assert uv.cmd_format.run(ctx_for(["--directory", other.clone(), "format", "--check"]))? == 0
+        let out5 = take_out()?
+        assert out5.contains("ARGS:format --check")
+        assert out5.contains("PWD:${other}")
+
+        // Missing ruff fails clearly with exit code 1.
+        std.sys.Env.Test.set("PATH", empty_bin.clone())
+        assert uv.cmd_format.run(ctx_for(["--directory", other.clone(), "format", "--no-project"]))? == 1
+        let err6 = take_err()?
+        assert err6.contains("ruff not found; install ruff or add it to the project environment")
+    }
+}

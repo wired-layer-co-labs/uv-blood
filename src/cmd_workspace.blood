@@ -1,0 +1,666 @@
+/// Handlers for `uv workspace` (`list`, `dir`, `metadata`).
+namespace uv.cmd_workspace
+
+@derive(std.Eq, std.Show)
+pub struct Member {
+    pub name: str,
+    pub version: str,
+    pub path: str,
+    pub rel_path: str,
+    pub requires_python: Option<str>,
+    pub dependencies: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Workspace {
+    pub root: str,
+    pub requires_python: Option<str>,
+    pub members: Vec<Member>,
+}
+
+// ── TOML helpers ──────────────────────────────────────────────────────────────────────────
+
+priv fn parse_toml(text: str) -> toml.Value fails { uv.Error } {
+    try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail uv.Error { message: "invalid TOML at line $line, column $col: $msg" },
+    }
+}
+
+priv fn workspace_table(doc: toml.Value) -> Option<toml.Value> {
+    let tool = match doc.get_table("tool") {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let uv_tbl = match tool.get_table("uv") {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    uv_tbl.get_table("workspace")
+}
+
+priv fn string_array(table: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if table.get_array(key) is .Some(items) {
+        for item in items {
+            if item is toml.Value.Str { v: s } {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn patterns_from_doc(doc: toml.Value) -> (Vec<str>, Vec<str>) {
+    match workspace_table(doc) {
+        .Some(tbl) => (string_array(tbl, "members"), string_array(tbl, "exclude")),
+        .None => ([], []),
+    }
+}
+
+/// Parse `[tool.uv.workspace]` into `(members, exclude)` glob lists.
+pub fn parse_workspace_config(text: str) -> (Vec<str>, Vec<str>) fails { uv.Error } {
+    let doc = parse_toml(text)?
+    patterns_from_doc(doc)
+}
+
+priv fn parse_project_doc(doc: toml.Value, abs_path: str, rel_path: str) -> Option<Member> {
+    let project = match doc.get_table("project") {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let name = match project.get_str("name") {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if name.len() == 0 {
+        return .None
+    }
+    let version = project.get_str("version") ?? "0.0.0"
+    let requires_python = project.get_str("requires-python")
+    let dependencies = string_array(project, "dependencies")
+    .Some(Member {
+        name,
+        version,
+        path: abs_path.clone(),
+        rel_path: rel_path.clone(),
+        requires_python,
+        dependencies,
+    })
+}
+
+/// Parse a project manifest; `None` when the file has no named `[project]` (e.g. a virtual root).
+pub fn parse_project_manifest(text: str, abs_path: str, rel_path: str) -> Option<Member> fails { uv.Error } {
+    let doc = parse_toml(text)?
+    parse_project_doc(doc, abs_path, rel_path)
+}
+
+// ── Glob matching ─────────────────────────────────────────────────────────────────────────
+
+priv fn path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cleaned = std.text.trim(path)
+    while cleaned.starts_with("./") {
+        cleaned = cleaned[2..cleaned.len()].clone()
+    }
+    while cleaned.len() > 0 && cleaned.ends_with("/") {
+        cleaned = cleaned[0..cleaned.len() - 1].clone()
+    }
+    if cleaned.is_empty() || cleaned == "." {
+        return out
+    }
+    for seg in cleaned.split("/") {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+priv fn segment_match(pattern: str, text: str) -> bool {
+    let p: [u8] = pattern
+    let t: [u8] = text
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0u64
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = .Some(pi)
+            pi += 1
+            star_t = ti
+        } else if star_p is .Some(sp) {
+            pi = sp + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
+priv fn glob_segments(pat: Vec<str>, path: Vec<str>, pi: u64, si: u64) -> bool {
+    if pi == pat.len() {
+        return si == path.len()
+    }
+    let seg = pat[pi].clone()
+    if seg == "**" {
+        if glob_segments(pat, path, pi + 1, si) {
+            return true
+        }
+        if si < path.len() {
+            return glob_segments(pat, path, pi, si + 1)
+        }
+        return false
+    }
+    if si == path.len() {
+        return false
+    }
+    if segment_match(seg, path[si]) {
+        return glob_segments(pat, path, pi + 1, si + 1)
+    }
+    false
+}
+
+/// Match a workspace member glob (`*`, `?`, `**`) against a workspace-relative directory.
+pub fn glob_match(pattern: str, path: str) -> bool {
+    let pat = path_segments(pattern)
+    let segs = path_segments(path)
+    glob_segments(pat, segs, 0, 0)
+}
+
+/// Whether `rel_path` matches any workspace member glob.
+pub fn matches_any(rel_path: str, patterns: Vec<str>) -> bool {
+    for pat in patterns {
+        if glob_match(pat, rel_path) {
+            return true
+        }
+    }
+    false
+}
+
+// ── Workspace discovery ───────────────────────────────────────────────────────────────────
+
+priv fn has_workspace(doc: toml.Value) -> bool {
+    workspace_table(doc) is .Some(_)
+}
+
+/// Find the nearest enclosing workspace root, falling back to the nearest project.
+pub fn find_workspace_root(start: str) -> Option<str> needs { std.sys.Fs } fails { uv.Error } {
+    let cur: str = std.path.normalize(start)
+    let fallback: Option<str> = .None
+    loop {
+        let candidate: str = std.path.join(cur, "pyproject.toml")
+        if uv.file_exists(candidate.clone())? {
+            let text = uv.read_text_file(candidate)?
+            let doc = parse_toml(text)?
+            if has_workspace(doc) {
+                return .Some(cur)
+            }
+            if fallback.is_none() && doc.get_table("project") is .Some(_) {
+                fallback = .Some(cur.clone())
+            }
+        }
+        if cur == "/" || cur == "." {
+            return fallback
+        }
+        let parent: str = std.path.parent(cur) ?? ""
+        if parent.len() > 0 {
+            cur = parent
+        } else {
+            cur = "."
+        }
+    }
+    fallback
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules" || name == "__pycache__" || name == "target"
+}
+
+priv fn collect_candidates(root: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { uv.Error } {
+    let stack: Vec<(str, str)> = [(root.clone(), ".".clone())]
+    let candidates: Vec<(str, str)> = []
+    let idx: u64 = 0u64
+    while idx < stack.len() {
+        let dir = stack[idx].0.clone()
+        let rel = stack[idx].1.clone()
+        idx += 1
+        let entries = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot list $p: ${kind.message()}" },
+        }
+        for e in entries {
+            if e.kind is std.sys.FileKind.Dir && !should_skip_dir(e.name) {
+                let child_abs = std.path.join(dir, e.name)
+                let child_rel = if rel == "." {
+                    e.name.clone()
+                } else {
+                    let s = rel.clone()
+                    s.push("/")
+                    s.push(e.name)
+                    s
+                }
+                let has_manifest = uv.file_exists(std.path.join(child_abs.clone(), "pyproject.toml"))?
+                if has_manifest {
+                    candidates.push((child_abs.clone(), child_rel.clone()))
+                }
+                stack.push((child_abs, child_rel))
+            }
+        }
+    }
+    candidates
+}
+
+priv fn parse_ge_version(spec: str) -> Option<(u64, u64, u64)> {
+    let parts0 = spec.split(",")
+    if parts0.is_empty() {
+        return .None
+    }
+    let first = std.text.trim(parts0[0])
+    if !first.starts_with(">=") {
+        return .None
+    }
+    let rest = first[2..first.len()].clone()
+    let nums = rest.split(".")
+    let major = if nums.len() > 0 { std.text.parse_u64(std.text.trim(nums[0])) ?? 0u64 } else { 0u64 }
+    let minor = if nums.len() > 1 { std.text.parse_u64(std.text.trim(nums[1])) ?? 0u64 } else { 0u64 }
+    let patch = if nums.len() > 2 { std.text.parse_u64(std.text.trim(nums[2])) ?? 0u64 } else { 0u64 }
+    .Some((major, minor, patch))
+}
+
+priv fn ver_gt(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 {
+        return a.0 > b.0
+    }
+    if a.1 != b.1 {
+        return a.1 > b.1
+    }
+    a.2 > b.2
+}
+
+priv fn strongest_requires_python(members: Vec<Member>) -> Option<str> {
+    let best_text: Option<str> = .None
+    let best_ver: Option<(u64, u64, u64)> = .None
+    for m in members {
+        match m.requires_python {
+            .Some(raw) => {
+                let text = std.text.trim(raw)
+                if text.is_empty() {
+                    continue
+                }
+                let parsed = parse_ge_version(text)
+                if best_text is .None {
+                    best_text = .Some(text.clone())
+                    best_ver = parsed
+                } else if parsed is .Some(v) {
+                    match best_ver {
+                        .Some(cur) => if ver_gt(v, cur) {
+                            best_text = .Some(text.clone())
+                            best_ver = .Some(v)
+                        },
+                        .None => {
+                            best_text = .Some(text.clone())
+                            best_ver = .Some(v)
+                        },
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    best_text
+}
+
+/// Discover the workspace or single-project workspace enclosing `start`.
+pub fn discover_workspace(start: str) -> Option<Workspace> needs { std.sys.Fs } fails { uv.Error } {
+    let root = match find_workspace_root(start)? {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let root_pyproject = std.path.join(root, "pyproject.toml")
+    if !uv.file_exists(root_pyproject.clone())? {
+        return .None
+    }
+    let root_text = uv.read_text_file(root_pyproject)?
+    let root_doc = parse_toml(root_text)?
+    let patterns = patterns_from_doc(root_doc)
+    let member_patterns = patterns.0
+    let exclude_patterns = patterns.1
+
+    let members: Vec<Member> = []
+    if parse_project_doc(root_doc, root.clone(), ".".clone()) is .Some(root_member) {
+        let excluded = matches_any(".", exclude_patterns)
+        if !excluded {
+            members.push(root_member)
+        }
+    }
+
+    let candidates = collect_candidates(root.clone())?
+    for cand in candidates {
+        let abs_path = cand.0
+        let rel_path = cand.1
+        if !matches_any(rel_path, member_patterns) {
+            continue
+        }
+        if matches_any(rel_path, exclude_patterns) {
+            continue
+        }
+        let manifest_path = std.path.join(abs_path.clone(), "pyproject.toml")
+        let text = uv.read_text_file(manifest_path)?
+        let doc = parse_toml(text)?
+        if parse_project_doc(doc, abs_path, rel_path) is .Some(m) {
+            members.push(m)
+        }
+    }
+
+    members.sort_by { (a: Member, b: Member) -> Ordering => std.text.cmp(a.name, b.name) }
+    let requires_python = strongest_requires_python(members.clone())
+    .Some(Workspace {
+        root,
+        requires_python,
+        members,
+    })
+}
+
+pub fn find_member(ws: Workspace, name: str) -> Option<Member> {
+    let target = uv.pep508.normalize_name(name)
+    for m in ws.members {
+        if uv.pep508.normalize_name(m.name) == target {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+pub fn member_id(m: Member) -> str {
+    "${m.name}==${m.version}@virtual+${m.path}"
+}
+
+priv fn dependency_id(ws: Workspace, dep: str) -> str {
+    let name = try {
+        let req = uv.pep508.Requirement.parse(dep.clone())?
+        req.name
+    } catch {
+        uv.Error { .. } => dep.clone(),
+    }
+    let target = uv.pep508.normalize_name(name)
+    for m in ws.members {
+        if uv.pep508.normalize_name(m.name) == target {
+            return member_id(m)
+        }
+    }
+    dep.clone()
+}
+
+// ── JSON rendering ────────────────────────────────────────────────────────────────────────
+
+priv fn push_hex4(mut out: str, cp: u32) {
+    out.push("\\u")
+    for shift in [12u32, 8u32, 4u32, 0u32] {
+        let nib = (cp >> shift) & 15u32
+        if nib < 10u32 {
+            out.push_byte(48u8 + nib.to_u8())
+        } else {
+            out.push_byte(97u8 + (nib - 10u32).to_u8())
+        }
+    }
+}
+
+/// Append `s` as a JSON string literal (with quotes) to `out`.
+pub fn push_json_string(mut out: str, s: str) {
+    out.push("\"")
+    for c: u32 in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 {
+            push_hex4(mut out, c)
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+}
+
+priv fn json_quote(s: str) -> str {
+    let out: str = ""
+    push_json_string(mut out, s)
+    out
+}
+
+/// Render `uv workspace metadata` JSON for the workspace.
+pub fn render_metadata_json(ws: Workspace) -> str {
+    let out: str = ""
+    let root_q = json_quote(ws.root)
+    let workspace_id = "workspace+${ws.root}"
+    let workspace_id_q = json_quote(workspace_id)
+    let rp = ws.requires_python ?? ">=3.12"
+    let rp_q = json_quote(rp)
+
+    out.push("{\n")
+    out.push("  \"schema\": {\n")
+    out.push("    \"version\": \"preview\"\n")
+    out.push("  },\n")
+    out.push("  \"workspace_root\": $root_q,\n")
+    out.push("  \"workspace\": {\n")
+    out.push("    \"path\": $root_q,\n")
+    out.push("    \"id\": $workspace_id_q\n")
+    out.push("  },\n")
+    out.push("  \"requires_python\": $rp_q,\n")
+    out.push("  \"conflicts\": {\n")
+    out.push("    \"sets\": []\n")
+    out.push("  },\n")
+    out.push("  \"members\": [\n")
+    for i in 0..ws.members.len() {
+        let m = ws.members[i]
+        let id_q = json_quote(member_id(m))
+        out.push("    {\n")
+        out.push("      \"name\": ${json_quote(m.name)},\n")
+        out.push("      \"path\": ${json_quote(m.path)},\n")
+        out.push("      \"id\": $id_q\n")
+        out.push("    }")
+        if i + 1 < ws.members.len() {
+            out.push(",")
+        }
+        out.push("\n")
+    }
+    out.push("  ],\n")
+    out.push("  \"resolution\": {\n")
+    for i in 0..ws.members.len() {
+        let m = ws.members[i]
+        let mid = member_id(m)
+        let mid_q = json_quote(mid)
+        out.push("    $mid_q: {\n")
+        out.push("      \"name\": ${json_quote(m.name)},\n")
+        out.push("      \"version\": ${json_quote(m.version)},\n")
+        out.push("      \"source\": {\n")
+        out.push("        \"virtual\": ${json_quote(m.path)}\n")
+        out.push("      },\n")
+        out.push("      \"kind\": \"package\",\n")
+        if m.dependencies.is_empty() {
+            out.push("      \"dependencies\": []\n")
+        } else {
+            out.push("      \"dependencies\": [\n")
+            for j in 0..m.dependencies.len() {
+                let did_q = json_quote(dependency_id(ws, m.dependencies[j]))
+                out.push("        {\n")
+                out.push("          \"id\": $did_q\n")
+                out.push("        }")
+                if j + 1 < m.dependencies.len() {
+                    out.push(",")
+                }
+                out.push("\n")
+            }
+            out.push("      ]\n")
+        }
+        out.push("    },\n")
+    }
+    out.push("    $workspace_id_q: {\n")
+    out.push("      \"kind\": \"workspace\",\n")
+    out.push("      \"path\": $root_q,\n")
+    out.push("      \"dependencies\": []\n")
+    out.push("    }\n")
+    out.push("  }\n")
+    out.push("}\n")
+    out
+}
+
+// ── Inline script discovery (`list --scripts`) ────────────────────────────────────────────
+
+/// Find Python files under `root` containing PEP 723 `# /// script` metadata.
+pub fn find_inline_scripts(root: str) -> Vec<str> needs { std.sys.Fs } fails { uv.Error } {
+    let scripts: Vec<str> = []
+    let stack: Vec<(str, str)> = [(root.clone(), ".".clone())]
+    let idx: u64 = 0u64
+    while idx < stack.len() {
+        let dir = stack[idx].0.clone()
+        let rel = stack[idx].1.clone()
+        idx += 1
+        let entries = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot list $p: ${kind.message()}" },
+        }
+        for e in entries {
+            let child_abs = std.path.join(dir, e.name)
+            let child_rel = if rel == "." {
+                e.name.clone()
+            } else {
+                let s = rel.clone()
+                s.push("/")
+                s.push(e.name)
+                s
+            }
+            if e.kind is std.sys.FileKind.Dir {
+                if !should_skip_dir(e.name) {
+                    stack.push((child_abs, child_rel))
+                }
+            } else if e.kind is std.sys.FileKind.File && e.name.ends_with(".py") {
+                let is_script = try {
+                    let text = uv.read_text_file(child_abs.clone())?
+                    text.contains("# /// script")
+                } catch {
+                    uv.Error { .. } => false,
+                }
+                if is_script {
+                    scripts.push(child_rel)
+                }
+            }
+        }
+    }
+    scripts.sort()
+    scripts
+}
+
+// ── Commands ──────────────────────────────────────────────────────────────────────────────
+
+priv fn require_workspace(ctx: uv.cmd.Context) -> Option<Workspace> needs { std.sys.Fs } fails { uv.Error } {
+    let start = uv.cmd.Context.project_start_dir(ctx)
+    discover_workspace(start)?
+}
+
+priv fn cmd_list(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { uv.Error } {
+    if !ctx.args.positionals.is_empty() {
+        return uv.cmd.fail_usage("unexpected argument '${ctx.args.positionals[0]}' found")
+    }
+    let ws = match require_workspace(ctx)? {
+        .Some(w) => w,
+        .None => return uv.cmd.fail_missing_project(.None),
+    }
+    if ctx.args.has_option("--scripts") {
+        let scripts = find_inline_scripts(ws.root)?
+        for s in scripts {
+            uv.cmd.println_out(s)?
+        }
+        return 0
+    }
+    let show_paths = ctx.args.has_option("--paths")
+    for m in ws.members {
+        if show_paths {
+            uv.cmd.println_out(m.path)?
+        } else {
+            uv.cmd.println_out(m.name)?
+        }
+    }
+    0
+}
+
+priv fn cmd_dir(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { uv.Error } {
+    let package: Option<str> = ctx.args.option_value("--package")
+    if ctx.args.positionals.len() > 1 {
+        return uv.cmd.fail_usage("unexpected argument '${ctx.args.positionals[1]}' found")
+    }
+    let requested: Option<str> = match package {
+        .Some(p) => .Some(p),
+        .None => if ctx.args.positionals.len() == 1 { .Some(ctx.args.positionals[0].clone()) } else { .None },
+    }
+    let ws = match require_workspace(ctx)? {
+        .Some(w) => w,
+        .None => return uv.cmd.fail_missing_project(.None),
+    }
+    match requested {
+        .Some(name) => {
+            match find_member(ws, name) {
+                .Some(m) => {
+                    uv.cmd.println_out(m.path)?
+                    0
+                },
+                .None => {
+                    uv.cmd.eprintln_err("error: Package `$name` not found in workspace.")
+                    2
+                },
+            }
+        },
+        .None => {
+            uv.cmd.println_out(ws.root)?
+            0
+        },
+    }
+}
+
+priv fn cmd_metadata(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { uv.Error } {
+    if !ctx.args.positionals.is_empty() {
+        return uv.cmd.fail_usage("unexpected argument '${ctx.args.positionals[0]}' found")
+    }
+    let ws = match require_workspace(ctx)? {
+        .Some(w) => w,
+        .None => return uv.cmd.fail_missing_project(.None),
+    }
+    let json = render_metadata_json(ws)
+    uv.cmd.write_stdout(json)?
+    0
+}
+
+/// Dispatch `uv workspace <list|dir|metadata>`.
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let sub = match ctx.args.subcommand {
+        .Some(s) => s,
+        .None => {
+            uv.cmd.write_stdout(uv.cli.help_text(false, "workspace"))?
+            return 2
+        },
+    }
+    match sub {
+        "list" => cmd_list(ctx)?,
+        "dir" => cmd_dir(ctx)?,
+        "metadata" => cmd_metadata(ctx)?,
+        _ => uv.cmd.fail_usage("unrecognized subcommand 'uv workspace $sub'"),
+    }
+}

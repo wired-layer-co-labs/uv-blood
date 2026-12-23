@@ -1,0 +1,140 @@
+/// Handler for `uv format`: locate Ruff and invoke `ruff format` with passthrough args.
+namespace uv.cmd_format
+
+/// Build the Ruff argv (without the program path) for `uv format`.
+pub fn build_ruff_args(
+    check: bool,
+    diff: bool,
+    line_length: Option<str>,
+    target_version: Option<str>,
+    extra_args: Vec<str>,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("format")
+    if check {
+        args.push("--check")
+    }
+    if diff {
+        args.push("--diff")
+    }
+    match line_length {
+        .Some(v) => {
+            args.push("--line-length")
+            args.push(v.clone())
+        },
+        .None => {},
+    }
+    match target_version {
+        .Some(v) => {
+            args.push("--target-version")
+            args.push(v.clone())
+        },
+        .None => {},
+    }
+    for a in extra_args {
+        args.push(a.clone())
+    }
+    args
+}
+
+/// Look up an executable by bare name along a `PATH`-style `:`-separated string.
+pub fn find_on_path(executable: str, path_env: str) -> Option<str> needs { std.sys.Fs } fails { uv.Error } {
+    for dir in path_env.split(":") {
+        if dir.is_empty() {
+            continue
+        }
+        let candidate = std.path.join(dir, executable)
+        if uv.file_exists(candidate.clone())? {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Find Ruff: prefer `<project>/.venv/bin/ruff`, then `ruff` on `PATH`.
+pub fn locate_ruff(project_root: Option<str>, path_env: str) -> Option<str> needs { std.sys.Fs } fails { uv.Error } {
+    match project_root {
+        .Some(root) => {
+            let candidate = std.path.join(std.path.join(std.path.join(root, ".venv"), "bin"), "ruff")
+            if uv.file_exists(candidate.clone())? {
+                return .Some(candidate)
+            }
+        },
+        .None => {},
+    }
+    find_on_path("ruff", path_env)?
+}
+
+/// Run `ruff format` over the project (or cwd with `--no-project`), propagating its exit code.
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let no_project = ctx.args.has_option("--no-project")
+    let project_root: Option<str> = .None
+    let workdir: str = if no_project {
+        ctx.cwd.clone()
+    } else {
+        let start = uv.cmd.Context.project_start_dir(ctx)
+        let found: Option<uv.project.Project> = try {
+            uv.project.find_project(start)?
+        } catch {
+            uv.Error { .. } => Option.None,
+        }
+        match found {
+            .Some(p) => {
+                project_root = .Some(p.root.clone())
+                p.root
+            },
+            .None => ctx.cwd.clone(),
+        }
+    }
+
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let ruff = match locate_ruff(project_root, path_env)? {
+        .Some(path) => path,
+        .None => {
+            uv.cmd.eprintln_err("error: ruff not found; install ruff or add it to the project environment")
+            return 1
+        },
+    }
+
+    let check = ctx.args.has_option("--check")
+    let diff = ctx.args.has_option("--diff")
+    let line_length = ctx.args.option_value("--line-length")
+    let target_version = ctx.args.option_value("--target-version")
+    let extra_args: Vec<str> = []
+    for p in ctx.args.positionals {
+        extra_args.push(p.clone())
+    }
+    let args = build_ruff_args(check, diff, line_length, target_version, extra_args)
+
+    if ctx.settings.verbose {
+        let line = "Running: $ruff"
+        for a in args {
+            line.push(" ")
+            line.push(a)
+        }
+        std.sys.Stdio.eprintln(line)
+    }
+
+    let cmd = std.sys.command(ruff)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, workdir)
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "failed to run ruff at $p: ${kind.message()}" },
+    }
+    if !out.stdout.is_empty() {
+        uv.cmd.write_stdout(out.stdout)?
+    }
+    if !out.stderr.is_empty() {
+        try {
+            std.sys.Stdio.write_err_bytes(out.stderr)?
+        } catch {
+            std.sys.IoError { .. } => {},
+        }
+    }
+    uv.cmd.exit_code_from_status(out.status)
+}
