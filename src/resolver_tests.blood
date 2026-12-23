@@ -682,3 +682,47 @@ test "normalizes PEP 503 names and produces deterministic sorted dependencies" {
         assert res.packages[2].dependencies == ["alpha-lib", "zeta-lib"]
     }
 }
+
+priv fn make_sdist_gz(root: str, pkg_info: str) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    let data = std.bytes.of_str(pkg_info)
+    let header = tar.Header.file("$root/PKG-INFO", data.len())
+    w.write_entry(header, data.view_of(), mut out)?
+    w.finish(mut out)?
+    std.compress.gzip.compress(out.view_of())
+}
+
+test "resolves sdist-only package using PKG-INFO metadata and preserves sdist file" {
+    let sdist = make_sdist_gz(
+        "sdonly-1.0.0",
+        "Metadata-Version: 2.1\nName: sdonly\nVersion: 1.0.0\nRequires-Python: >=3.8\nRequires-Dist: dep>=1.0\n",
+    )?
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(route_json("sdonly", simple_json("sdonly", [
+            file_json("sdonly-1.0.0.tar.gz", "https://index.test/files/sdonly-1.0.0.tar.gz", .None, false, false),
+        ])))
+        .with_route(route_bytes("/files/sdonly-1.0.0.tar.gz", move sdist))
+        .with_route(route_json("dep", simple_json("dep", [
+            file_json("dep-1.1.0-py3-none-any.whl", "https://index.test/files/dep-1.1.0-py3-none-any.whl", .None, false, true),
+        ])))
+        .with_route(route_text(
+            "/files/dep-1.1.0-py3-none-any.whl.metadata",
+            "Metadata-Version: 2.1\nName: dep\nVersion: 1.1.0\n",
+        ))
+
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let res = uv.resolver.resolve(parse_reqs(["sdonly>=1.0"])?, default_opts("3.12.5"))?
+        assert res.packages.len() == 2
+        assert res.packages[0].name == "dep"
+        assert res.packages[0].version == "1.1.0"
+        let p = res.packages[1]
+        assert p.name == "sdonly"
+        assert p.version == "1.0.0"
+        assert p.metadata.requires_python == .Some(">=3.8")
+        assert p.metadata.requires_dist == ["dep>=1.0"]
+        assert p.dependencies == ["dep"]
+        assert p.files.len() == 1
+        assert p.files[0].filename == "sdonly-1.0.0.tar.gz"
+    }
+}

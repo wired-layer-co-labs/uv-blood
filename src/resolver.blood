@@ -39,6 +39,8 @@ priv struct VersionCandidate {
     best_wheel_rank: u64,
     best_yanked_wheel_idx: Option<u64>,
     best_yanked_wheel_rank: u64,
+    best_sdist_idx: Option<u64>,
+    best_yanked_sdist_idx: Option<u64>,
 }
 
 priv struct Assignment {
@@ -79,6 +81,7 @@ priv struct FilterResult {
     candidates: Vec<VersionCandidate>,
     total_versions: u64,
     compat_wheel_count: u64,
+    compat_sdist_count: u64,
     python_compat_count: u64,
     used_prerelease_policy: bool,
 }
@@ -153,8 +156,30 @@ priv fn candidate_wheel_idx(cand: VersionCandidate, allow_yanked: bool) -> Optio
     .None
 }
 
-priv fn candidate_requires_python(cand: VersionCandidate, allow_yanked: bool) -> Option<str> {
+priv fn candidate_sdist_idx(cand: VersionCandidate, allow_yanked: bool) -> Option<u64> {
+    if cand.best_sdist_idx is .Some(idx) {
+        return .Some(idx)
+    }
+    if allow_yanked {
+        return cand.best_yanked_sdist_idx
+    }
+    .None
+}
+
+/// Index of the file to use for metadata/downloads: a compatible wheel when available, else sdist.
+priv fn candidate_dist_idx(cand: VersionCandidate, allow_yanked: bool) -> Option<u64> {
     if candidate_wheel_idx(cand, allow_yanked) is .Some(idx) {
+        return .Some(idx)
+    }
+    candidate_sdist_idx(cand, allow_yanked)
+}
+
+priv fn candidate_has_dist(cand: VersionCandidate, allow_yanked: bool) -> bool {
+    candidate_dist_idx(cand, allow_yanked) is .Some(_)
+}
+
+priv fn candidate_requires_python(cand: VersionCandidate, allow_yanked: bool) -> Option<str> {
+    if candidate_dist_idx(cand, allow_yanked) is .Some(idx) {
         if cand.files[idx].requires_python is .Some(rp) {
             return .Some(rp.clone())
         }
@@ -214,6 +239,7 @@ priv fn build_candidates(
     for entry in index.files {
         let ver_str: Option<str> = .None
         let is_wheel = false
+        let is_sdist = false
         let rank_opt: Option<u64> = .None
 
         if uv.tags.parse_wheel_filename(entry.filename) is .Some(wf) {
@@ -225,6 +251,7 @@ priv fn build_candidates(
         } else if uv.tags.parse_sdist_filename(entry.filename) is .Some(sp) {
             if sp.0 == pkg_name {
                 ver_str = .Some(sp.1.clone())
+                is_sdist = true
             }
         }
 
@@ -270,6 +297,15 @@ priv fn build_candidates(
                     }
                 }
             }
+            if is_sdist {
+                if !yanked {
+                    if result[gidx].best_sdist_idx is .None {
+                        result[gidx].best_sdist_idx = .Some(fidx)
+                    }
+                } else if result[gidx].best_yanked_sdist_idx is .None {
+                    result[gidx].best_yanked_sdist_idx = .Some(fidx)
+                }
+            }
         } else {
             let files: Vec<uv.index.FileEntry> = []
             files.push(move file_clone)
@@ -277,6 +313,8 @@ priv fn build_candidates(
             let best_wheel_rank: u64 = 0
             let best_yanked_wheel_idx: Option<u64> = .None
             let best_yanked_wheel_rank: u64 = 0
+            let best_sdist_idx: Option<u64> = .None
+            let best_yanked_sdist_idx: Option<u64> = .None
             if is_wheel {
                 if rank_opt is .Some(rank) {
                     if !yanked {
@@ -288,6 +326,13 @@ priv fn build_candidates(
                     }
                 }
             }
+            if is_sdist {
+                if !yanked {
+                    best_sdist_idx = .Some(0)
+                } else {
+                    best_yanked_sdist_idx = .Some(0)
+                }
+            }
             let cand = VersionCandidate {
                 version: canon.clone(),
                 parsed_version: parsed_ver,
@@ -297,6 +342,8 @@ priv fn build_candidates(
                 best_wheel_rank,
                 best_yanked_wheel_idx,
                 best_yanked_wheel_rank,
+                best_sdist_idx,
+                best_yanked_sdist_idx,
             }
             let new_idx = result.len()
             result.push(move cand)
@@ -345,15 +392,23 @@ priv fn filter_candidates(
     let mentions_pre = constraints_mention_prerelease(cs)
 
     let compat_wheel_count: u64 = 0
+    let compat_sdist_count: u64 = 0
     let python_compat_count: u64 = 0
     let has_any_stable = false
 
     let python_ok: Vec<VersionCandidate> = []
     for cand in all {
-        if candidate_wheel_idx(cand, allow_yanked) is .None {
+        let has_wheel = candidate_wheel_idx(cand, allow_yanked) is .Some(_)
+        let has_sdist = candidate_sdist_idx(cand, allow_yanked) is .Some(_)
+        if !has_wheel && !has_sdist {
             continue
         }
-        compat_wheel_count += 1
+        if has_wheel {
+            compat_wheel_count += 1
+        }
+        if has_sdist {
+            compat_sdist_count += 1
+        }
         let rp = candidate_requires_python(cand, allow_yanked)
         if !python_matches(rp, python_ver) {
             continue
@@ -388,6 +443,7 @@ priv fn filter_candidates(
         candidates: matched,
         total_versions,
         compat_wheel_count,
+        compat_sdist_count,
         python_compat_count,
         used_prerelease_policy: allow_pre,
     }
@@ -405,15 +461,23 @@ priv fn fetch_dist_metadata(
         return m
     }
 
-    let .Some(widx) = candidate_wheel_idx(cand, allow_yanked) else {
-        fail uv.Error { message: "no compatible wheel for $pkg_name==${cand.version}" }
+    let wheel_idx = candidate_wheel_idx(cand, allow_yanked)
+    let sdist_idx = candidate_sdist_idx(cand, allow_yanked)
+    let chosen_idx: Option<u64> = if wheel_idx is .Some(_) {
+        wheel_idx
+    } else {
+        sdist_idx
     }
-    let entry = cand.files[widx].clone()
+    let .Some(idx) = chosen_idx else {
+        fail uv.Error { message: "no compatible wheel or source distribution for $pkg_name==${cand.version}" }
+    }
+    let entry = cand.files[idx].clone()
+    let use_wheel: bool = wheel_idx is .Some(_)
 
     let meta_opt: Option<uv.metadata.DistMetadata> = .None
     if entry.metadata_url is .Some(_) {
         let fetched: Option<uv.metadata.DistMetadata> = try {
-            let meta_path = uv.index.download_metadata(pkg_name, cand.version, entry, opts.cache_root, opts.offline)?
+            let meta_path = uv.index.download_metadata(pkg_name, cand.version, entry.clone(), opts.cache_root, opts.offline)?
             let meta_text = uv.read_text_file(meta_path)?
             Option.Some(uv.metadata.parse_metadata(meta_text)?)
         } catch {
@@ -425,9 +489,13 @@ priv fn fetch_dist_metadata(
     let meta = match meta_opt {
         .Some(m) => m,
         .None => {
-            let wheel_path = uv.index.download_file(entry, opts.cache_root, opts.offline)?
-            let wheel_bytes = uv.read_bytes_file(wheel_path)?
-            uv.metadata.extract_wheel_metadata(wheel_bytes.view_of())?
+            let dist_path = uv.index.download_file(entry, opts.cache_root, opts.offline)?
+            if use_wheel {
+                let wheel_bytes = uv.read_bytes_file(dist_path)?
+                uv.metadata.extract_wheel_metadata(wheel_bytes.view_of())?
+            } else {
+                uv.source_build.read_sdist_metadata(dist_path)?
+            }
         },
     }
 
@@ -581,8 +649,8 @@ priv fn format_no_candidate_error(
     if fr.total_versions == 0 {
         return "no distributions found for '$pkg' (required by: $c_text)"
     }
-    if fr.compat_wheel_count == 0 {
-        return "no compatible wheel found for '$pkg' on Python $python_full_version (required by: $c_text)"
+    if fr.compat_wheel_count == 0 && fr.compat_sdist_count == 0 {
+        return "no compatible wheel or source distribution found for '$pkg' on Python $python_full_version (required by: $c_text)"
     }
     if fr.python_compat_count == 0 {
         return "no version of '$pkg' satisfies requires-python for Python $python_full_version (required by: $c_text)"

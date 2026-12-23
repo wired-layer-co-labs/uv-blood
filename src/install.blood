@@ -20,6 +20,142 @@ pub fn install_wheel(venv: uv.venv.Venv, wheel_path: str, direct: bool) needs { 
     install_wheel_into(venv.root, venv.python, venv.bin_dir, venv.site_packages, wheel_path, direct)?
 }
 
+/// Selects the best compatible wheel file entry for `python_full_version`.
+pub fn select_best_wheel_entry(
+    files: Vec<uv.index.FileEntry>,
+    python_full_version: str,
+) -> Option<uv.index.FileEntry> {
+    let supported = uv.tags.supported_tags_host(python_full_version)
+    let best_idx: Option<u64> = .None
+    let best_rank: u64 = 0
+    let best_yanked_idx: Option<u64> = .None
+    let best_yanked_rank: u64 = 0
+    for i in 0u64..files.len() {
+        let f = files[i].clone()
+        if !uv.tags.is_wheel_filename(f.filename.clone()) {
+            continue
+        }
+        if uv.tags.wheel_rank(f.filename.clone(), supported.clone()) is .Some(rank) {
+            if !f.yanked {
+                if best_idx.is_none() || rank < best_rank {
+                    best_idx = .Some(i)
+                    best_rank = rank
+                }
+            } else if best_yanked_idx.is_none() || rank < best_yanked_rank {
+                best_yanked_idx = .Some(i)
+                best_yanked_rank = rank
+            }
+        }
+    }
+    let chosen: Option<u64> = if best_idx is .Some(_) { best_idx } else { best_yanked_idx }
+    match chosen {
+        .Some(idx) => .Some(files[idx].clone()),
+        .None => .None,
+    }
+}
+
+/// Selects the first non-yanked sdist file entry, falling back to a yanked one.
+pub fn select_sdist_entry(files: Vec<uv.index.FileEntry>) -> Option<uv.index.FileEntry> {
+    let yanked_opt: Option<uv.index.FileEntry> = .None
+    for f in files {
+        if !uv.tags.is_sdist_filename(f.filename.clone()) {
+            continue
+        }
+        if !f.yanked {
+            return .Some(f.clone())
+        }
+        if yanked_opt is .None {
+            yanked_opt = .Some(f.clone())
+        }
+    }
+    yanked_opt
+}
+
+/// Installs a resolved package into `venv`, downloading its best wheel or building its sdist
+/// with PEP 517 when no compatible wheel exists. Returns the installed wheel path.
+pub fn install_resolved_package(
+    venv: uv.venv.Venv,
+    pkg: uv.resolver.ResolvedPackage,
+    cache_root: str,
+    offline: bool,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let index_url = default_install_index_url()
+    install_resolved_package_with_index(venv, pkg, cache_root, offline, index_url)?
+}
+
+pub fn install_resolved_package_with_index(
+    venv: uv.venv.Venv,
+    pkg: uv.resolver.ResolvedPackage,
+    cache_root: str,
+    offline: bool,
+    index_url: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    install_resolved_package_with_direct(venv, pkg, cache_root, offline, true, index_url)?
+}
+
+pub fn install_resolved_package_with_direct(
+    venv: uv.venv.Venv,
+    pkg: uv.resolver.ResolvedPackage,
+    cache_root: str,
+    offline: bool,
+    direct: bool,
+    index_url: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    install_package_files(
+        venv,
+        pkg.name,
+        pkg.version,
+        pkg.files,
+        direct,
+        cache_root,
+        offline,
+        index_url,
+    )?
+}
+
+/// Installs a package from index file entries, preferring a compatible wheel and otherwise
+/// downloading the sdist and building a wheel through `uv.source_build`.
+pub fn install_package_files(
+    venv: uv.venv.Venv,
+    name: str,
+    version: str,
+    files: Vec<uv.index.FileEntry>,
+    direct: bool,
+    cache_root: str,
+    offline: bool,
+    index_url: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    match select_best_wheel_entry(files.clone(), venv.python_version.clone()) {
+        .Some(wheel_entry) => {
+            let wheel_path = uv.index.download_file(wheel_entry, cache_root, offline)?
+            install_wheel(venv, wheel_path.clone(), direct)?
+            wheel_path
+        },
+        .None => match select_sdist_entry(files) {
+            .Some(sdist_entry) => {
+                let sdist_path = uv.index.download_file(sdist_entry, cache_root, offline)?
+                let built = uv.source_build.build_wheel_from_sdist_with(
+                    sdist_path,
+                    cache_root,
+                    offline,
+                    index_url,
+                    .Some(venv.python.clone()),
+                )?
+                install_wheel(venv, built.wheel_path.clone(), direct)?
+                built.wheel_path
+            },
+            .None => fail uv.Error { message: "no compatible wheel or source distribution found for $name==$version" },
+        },
+    }
+}
+
+priv fn default_install_index_url() -> str needs { std.sys.Env } {
+    match uv.env_var("UV_INDEX_URL") {
+        .Some(u) => if !u.is_empty() { u } else { uv.index.default_index_url() },
+        .None => uv.index.default_index_url(),
+    }
+}
+
 /// Removes the distribution named `name` (normalized per PEP 503) using its `RECORD` file.
 /// No-op when the distribution is not installed.
 pub fn uninstall_dist(venv: uv.venv.Venv, name: str) needs { std.sys.Fs } fails { uv.Error } {

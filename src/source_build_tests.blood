@@ -1,0 +1,364 @@
+namespace uv.source_build_tests
+
+priv fn make_tar_gz(files: Vec<(str, str)>) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    for f in files {
+        let data = std.bytes.of_str(f.1.clone())
+        let header = tar.Header.file(f.0.clone(), data.len())
+        w.write_entry(header, data.view_of(), mut out)?
+    }
+    w.finish(mut out)?
+    std.compress.gzip.compress(out.view_of())
+}
+
+priv fn mini_backend_source() -> str {
+    r#"
+import io
+import os
+import tarfile
+import zipfile
+
+
+def get_requires_for_build_wheel(config_settings=None):
+    return []
+
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    name = "mini_demo-0.1.0-py3-none-any.whl"
+    path = os.path.join(wheel_directory, name)
+    dist_info = "mini_demo-0.1.0.dist-info"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mini_demo/__init__.py", "VALUE = 42\n")
+        zf.writestr(
+            dist_info + "/METADATA",
+            "Metadata-Version: 2.1\nName: mini-demo\nVersion: 0.1.0\nRequires-Dist: dep>=1.0\n",
+        )
+        zf.writestr(
+            dist_info + "/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: mini\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+    return name
+
+
+def build_sdist(sdist_directory, config_settings=None):
+    name = "mini_demo-0.1.0.tar.gz"
+    path = os.path.join(sdist_directory, name)
+    root = "mini_demo-0.1.0"
+    payload = b"Metadata-Version: 2.1\nName: mini-demo\nVersion: 0.1.0\nRequires-Dist: dep>=1.0\n"
+    with tarfile.open(path, "w:gz") as tf:
+        info = tarfile.TarInfo(root + "/PKG-INFO")
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    return name
+"#
+}
+
+priv fn make_fake_venv(root: str) -> uv.venv.Venv {
+    let bin_dir: str = std.path.join(root, "bin")
+    uv.venv.Venv {
+        root: root.clone(),
+        python: std.path.join(bin_dir, "python"),
+        bin_dir,
+        site_packages: std.path.join(root, "lib/python3.12/site-packages"),
+        python_version: "3.12.5",
+        python_major: 3u64,
+        python_minor: 12u64,
+    }
+}
+
+priv fn extract_fails(src: str, dest: str) -> bool needs { std.sys.Fs } {
+    let res = try uv.source_build.extract_sdist(src.clone(), dest.clone())
+    res.is_err()
+}
+
+priv fn read_metadata_fails(src: str) -> bool needs { std.sys.Fs } {
+    let res = try uv.source_build.read_sdist_metadata(src.clone())
+    res.is_err()
+}
+
+priv fn read_zip_text(raw: Vec<u8>, name: str) -> str fails { uv.Error } {
+    let arch = try {
+        zip.Archive.from_bytes(raw.view_of())?
+    } catch {
+        e => fail uv.Error { message: "invalid wheel zip: $e" },
+    }
+    let data = try {
+        zip.Archive.bytes(arch, name.clone(), zip.Options.default())?
+    } catch {
+        e => fail uv.Error { message: "missing wheel entry `$name`: $e" },
+    }
+    try {
+        std.text.from_utf8_slice(data.view_of())?
+    } catch {
+        std.Malformed { at } => fail uv.Error { message: "wheel entry `$name` is not UTF-8 at byte $at" },
+    }
+}
+
+test "parse_build_system parses setuptools, hatchling, flit, poetry, backend-path, and defaults" {
+    let setuptools = uv.source_build.parse_build_system(r#"
+[project]
+name = "demo"
+version = "1.0.0"
+
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+"#)?
+    assert setuptools.r#requires == ["setuptools>=61", "wheel"]
+    assert setuptools.backend == "setuptools.build_meta"
+    assert setuptools.backend_path is .None
+
+    let hatch = uv.source_build.parse_build_system(r#"
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+"#)?
+    assert hatch.r#requires == ["hatchling"]
+    assert hatch.backend == "hatchling.build"
+
+    let flit = uv.source_build.parse_build_system(r#"
+[build-system]
+requires = ["flit_core>=3.2,<4"]
+build-backend = "flit_core.buildapi"
+"#)?
+    assert flit.r#requires == ["flit_core>=3.2,<4"]
+    assert flit.backend == "flit_core.buildapi"
+
+    let poetry = uv.source_build.parse_build_system(r#"
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
+"#)?
+    assert poetry.r#requires == ["poetry-core>=1.0.0"]
+    assert poetry.backend == "poetry.core.masonry.api"
+
+    let local = uv.source_build.parse_build_system(r#"
+[build-system]
+requires = []
+build-backend = "mini_backend"
+backend-path = ["."]
+"#)?
+    assert local.r#requires.is_empty()
+    assert local.backend == "mini_backend"
+    assert local.backend_path == .Some(".")
+
+    let missing = uv.source_build.parse_build_system("[project]\nname = \"demo\"\nversion = \"1.0.0\"\n")?
+    assert missing.r#requires == ["setuptools>=40.8.0"]
+    assert missing.backend == "setuptools.build_meta:__legacy__"
+    assert missing.backend_path is .None
+
+    let no_backend = uv.source_build.parse_build_system("#[project]\nname = \"demo\"\nversion = \"1.0.0\"\n[build-system]\nrequires = [\"setuptools>=61\"]\n")?
+    assert no_backend.r#requires == ["setuptools>=61"]
+    assert no_backend.backend == "setuptools.build_meta:__legacy__"
+
+    let bad = try uv.source_build.parse_build_system("not = [valid")
+    assert bad.is_err()
+}
+
+test "extract_sdist strips top-level directory and rejects traversal, absolute, and backslash paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("uv-sdist-extract-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+
+        let good_files: Vec<(str, str)> = [
+            ("pkg-1.0.0/pyproject.toml", "[project]\nname = \"pkg\"\nversion = \"1.0.0\"\n"),
+            ("pkg-1.0.0/pkg/mod.py", "VALUE = 7\n"),
+        ]
+        let good_path = td.join("good-1.0.0.tar.gz")?
+        uv.write_bytes_file(good_path.clone(), make_tar_gz(good_files)?)?
+        let dest = td.join("out")?
+        uv.source_build.extract_sdist(good_path, dest.clone())?
+        assert uv.read_text_file(std.path.join(dest, "pkg/mod.py"))? == "VALUE = 7\n"
+        assert uv.read_text_file(std.path.join(dest, "pyproject.toml"))?.contains("name = \"pkg\"")
+        assert !uv.file_exists(td.join("pkg/mod.py")?)?
+
+        assert uv.source_build.validate_sdist_path("pkg/mod.py")? == "pkg/mod.py"
+        let bad_nul = try uv.source_build.validate_sdist_path("pkg/bad\0name.txt")
+        assert bad_nul.is_err()
+
+        let cases: [str; 5] = [
+            "../evil.txt",
+            "/abs/evil.txt",
+            "pkg-1.0.0/../../evil.txt",
+            "pkg-1.0.0\\evil.txt",
+            "C:/evil.txt",
+        ]
+        for i in 0u64..5u64 {
+            let entries: Vec<(str, str)> = []
+            entries.push((cases[i].clone(), "evil\n"))
+            let bytes = make_tar_gz(entries)?
+            let bad_path = td.join("bad-$i.tar.gz")?
+            uv.write_bytes_file(bad_path.clone(), bytes)?
+            let out_dir = td.join("bad-out-$i")?
+            assert extract_fails(bad_path, out_dir)
+            assert !uv.file_exists(td.join("evil.txt")?)?
+            assert !uv.file_exists(std.path.join(td.path(), "evil.txt"))?
+        }
+
+        // Symlink entries are rejected rather than extracted.
+        let link_tar2: Vec<u8> = []
+        let w2 = tar.Writer.with_options(tar.Options.raw())
+        w2.write_entry(tar.Header.symlink("pkg-1.0.0/link", "/etc/passwd"), b"", mut link_tar2)?
+        w2.finish(mut link_tar2)?
+        let link_path = td.join("link-1.0.0.tar.gz")?
+        uv.write_bytes_file(link_path.clone(), std.compress.gzip.compress(link_tar2.view_of()))?
+        assert extract_fails(link_path, td.join("link-out")?)
+    }
+}
+
+test "read_sdist_metadata reads PKG-INFO and falls back to pyproject metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("uv-sdist-meta-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+
+        let files: Vec<(str, str)> = [
+            (
+                "Demo_Pkg-1.2.3/PKG-INFO",
+                "Metadata-Version: 2.1\nName: Demo_Pkg\nVersion: 1.2.3\nRequires-Python: >=3.9\nRequires-Dist: requests>=2.0\nRequires-Dist: click>=8.0\nProvides-Extra: Dev\n",
+            ),
+            ("Demo_Pkg-1.2.3/demo_pkg/__init__.py", "VALUE = 1\n"),
+        ]
+        let pkg_info_path = td.join("demo_pkg-1.2.3.tar.gz")?
+        uv.write_bytes_file(pkg_info_path.clone(), make_tar_gz(files)?)?
+        let md = uv.source_build.read_sdist_metadata(pkg_info_path)?
+        assert md.name == "demo-pkg"
+        assert md.version == "1.2.3"
+        assert md.requires_python == .Some(">=3.9")
+        assert md.requires_dist == ["requests>=2.0", "click>=8.0"]
+        assert md.provides_extras == ["dev"]
+
+        let py_files: Vec<(str, str)> = [
+            (
+                "Proj-Name-0.1.0/pyproject.toml",
+                "[project]\nname = \"Proj-Name\"\nversion = \"0.1.0\"\nrequires-python = \">=3.8\"\ndependencies = [\"a>=1\"]\n[project.optional-dependencies]\nExtra_One = [\"b>=2\"]\n",
+            ),
+        ]
+        let py_path = td.join("proj-0.1.0.tar.gz")?
+        uv.write_bytes_file(py_path.clone(), make_tar_gz(py_files)?)?
+        let py_md = uv.source_build.read_sdist_metadata(py_path)?
+        assert py_md.name == "proj-name"
+        assert py_md.version == "0.1.0"
+        assert py_md.requires_python == .Some(">=3.8")
+        assert py_md.provides_extras == ["extra-one"]
+        assert py_md.requires_dist.len() == 2
+        assert py_md.requires_dist[0] == "a>=1"
+        assert py_md.requires_dist[1].contains("b>=2")
+        assert py_md.requires_dist[1].contains("extra == 'extra-one'")
+
+        let none_files: Vec<(str, str)> = [("nope-1.0.0/README.txt", "hi\n")]
+        let none_path = td.join("nope-1.0.0.tar.gz")?
+        uv.write_bytes_file(none_path.clone(), make_tar_gz(none_files)?)?
+        assert read_metadata_fails(none_path)
+    }
+}
+
+test "PEP 517 backend-path sdist builds wheel offline, caches, and installs from sdist" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, http.Client.Stub(move cfg) } {
+        let td = std.r#test.TempDir.with_prefix("uv-sdist-build-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let cache = td.join("cache")?
+        let sdist_path = td.join("mini_demo-0.1.0.tar.gz")?
+
+        let files: Vec<(str, str)> = [
+            (
+                "mini_demo-0.1.0/pyproject.toml",
+                "[build-system]\nrequires = []\nbuild-backend = \"mini_backend\"\nbackend-path = [\".\"]\n\n[project]\nname = \"mini-demo\"\nversion = \"0.1.0\"\n",
+            ),
+            ("mini_demo-0.1.0/mini_backend.py", mini_backend_source()),
+            (
+                "mini_demo-0.1.0/PKG-INFO",
+                "Metadata-Version: 2.1\nName: mini-demo\nVersion: 0.1.0\nRequires-Dist: dep>=1.0\n",
+            ),
+            ("mini_demo-0.1.0/mini_demo/__init__.py", "VALUE = 42\n"),
+        ]
+        let sdist_bytes = make_tar_gz(files)?
+        uv.write_bytes_file(sdist_path.clone(), sdist_bytes.clone())?
+
+        let built = uv.source_build.build_wheel_from_sdist(sdist_path.clone(), cache.clone(), false)?
+        assert built.wheel_path.ends_with("mini_demo-0.1.0-py3-none-any.whl")
+        assert built.wheel_path.contains("/built-wheels/")
+        assert built.metadata.name == "mini-demo"
+        assert built.metadata.version == "0.1.0"
+        assert built.metadata.requires_dist == ["dep>=1.0"]
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let raw = uv.read_bytes_file(built.wheel_path.clone())?
+        assert read_zip_text(raw, "mini_demo/__init__.py")? == "VALUE = 42\n"
+        assert read_zip_text(raw, "mini_demo-0.1.0.dist-info/METADATA")?.contains("Name: mini-demo\n")
+        assert read_zip_text(raw, "mini_demo-0.1.0.dist-info/WHEEL")?.contains("Tag: py3-none-any")
+
+        // Second build hits the built-wheel cache even after build workspaces/envs disappear.
+        let envs_dir = std.path.join(cache.clone(), "build-envs")
+        let workspaces = std.path.join(cache.clone(), "sdist-builds")
+        if uv.file_exists(envs_dir.clone())? {
+            uv.remove_tree(envs_dir.clone())?
+        }
+        if uv.file_exists(workspaces.clone())? {
+            uv.remove_tree(workspaces.clone())?
+        }
+        let built_again = uv.source_build.build_wheel_from_sdist(sdist_path.clone(), cache.clone(), false)?
+        assert built_again.wheel_path == built.wheel_path
+        assert built_again.metadata.version == "0.1.0"
+        assert !uv.file_exists(envs_dir)?
+        assert !uv.file_exists(workspaces)?
+        assert http.ClientStubCtrl.request_count() == 0
+
+        // install_resolved_package downloads the cached sdist and installs the built wheel.
+        let cached_sdist_dir = std.path.join(cache.clone(), "wheels/mini-demo")
+        uv.make_dir_all(cached_sdist_dir.clone())?
+        uv.write_bytes_file(std.path.join(cached_sdist_dir, "mini_demo-0.1.0.tar.gz"), sdist_bytes)?
+
+        let sdist_files: Vec<uv.index.FileEntry> = []
+        sdist_files.push(uv.index.FileEntry {
+            filename: "mini_demo-0.1.0.tar.gz",
+            url: "https://index.test/files/mini_demo-0.1.0.tar.gz",
+            hashes: [],
+            requires_python: .None,
+            size: .None,
+            yanked: false,
+            metadata_url: .None,
+        })
+        let rp = uv.resolver.ResolvedPackage {
+            name: "mini-demo",
+            version: "0.1.0",
+            metadata: built.metadata.clone(),
+            dependencies: [],
+            files: sdist_files,
+        }
+        let venv = make_fake_venv(td.join("venv")?)
+        let installed = uv.install.install_resolved_package(venv, rp, cache.clone(), false)?
+        assert installed == built.wheel_path
+        assert uv.read_text_file(std.path.join(venv.site_packages, "mini_demo/__init__.py"))? == "VALUE = 42\n"
+        let dists = uv.install.installed_dists(venv)?
+        assert dists.len() == 1u64
+        assert dists[0u64].name == "mini-demo"
+        assert dists[0u64].version == "0.1.0"
+        assert dists[0u64].direct
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+
+test "build_sdist_from_dir runs PEP 517 build_sdist hook" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, http.Client.Stub(move cfg) } {
+        let td = std.r#test.TempDir.with_prefix("uv-sdist-build-dir-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let root = td.join("proj")?
+        uv.make_dir_all(root.clone())?
+        uv.write_text_file(
+            std.path.join(root.clone(), "pyproject.toml"),
+            "[build-system]\nrequires = []\nbuild-backend = \"mini_backend\"\nbackend-path = [\".\"]\n\n[project]\nname = \"mini-demo\"\nversion = \"0.1.0\"\n",
+        )?
+        uv.write_text_file(std.path.join(root.clone(), "mini_backend.py"), mini_backend_source())?
+        let cache = td.join("cache")?
+        let built = uv.source_build.build_sdist_from_dir(root, cache, false)?
+        assert built.sdist_path.ends_with("mini_demo-0.1.0.tar.gz")
+        assert built.metadata.name == "mini-demo"
+        assert built.metadata.version == "0.1.0"
+        assert built.metadata.requires_dist == ["dep>=1.0"]
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
