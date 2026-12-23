@@ -48,12 +48,13 @@ priv fn cmd_size(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         return uv.cmd.fail_usage("invalid value '$fmt' for '--output-format <OUTPUT_FORMAT>' [possible values: auto, human, machine]")
     }
 
-    if fmt == "machine" && !human_flag {
+    // Match real uv 0.13.6: raw byte integer by default; human-readable only with -H/--human or --output-format human.
+    if human_flag || fmt == "human" {
+        uv.cmd.println_out(uv.cmd.format_bytes(total))?
+    } else {
         let raw = ""
         std.text.push_u64(mut raw, total)
         uv.cmd.println_out(raw)?
-    } else {
-        uv.cmd.println_out(uv.cmd.format_bytes(total))?
     }
     0
 }

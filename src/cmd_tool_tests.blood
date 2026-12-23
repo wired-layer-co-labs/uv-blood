@@ -85,3 +85,29 @@ test "tool dir, list, and uninstall work in MemFs with UV_TOOL_DIR / UV_TOOL_BIN
         assert !uv.file_exists("/bin/greet-cli")?
     }
 }
+
+test "tool update-shell appends export line to shell rc idempotently" {
+    let env_map = std.sys.EnvMap.from([
+        ("HOME", "/home/alice"),
+        ("SHELL", "/bin/bash"),
+        ("PATH", "/usr/bin:/bin"),
+        ("UV_TOOL_BIN_DIR", "/home/alice/.local/bin"),
+    ])?
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env_map),
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        uv.make_dir_all("/home/alice")?
+        assert uv.dispatch(["tool", "update-shell"]) == 0
+        let rc = uv.read_text_file("/home/alice/.bashrc")?
+        assert rc.contains("export PATH=\"/home/alice/.local/bin:$$PATH\"")
+
+        // Second run is idempotent.
+        assert uv.dispatch(["tool", "update-shell"]) == 0
+        let rc2 = uv.read_text_file("/home/alice/.bashrc")?
+        assert rc2 == rc
+    }
+}

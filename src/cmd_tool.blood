@@ -618,7 +618,158 @@ priv fn cmd_uninstall(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env
     0
 }
 
-/// Dispatch `uv tool <run|install|list|uninstall|dir>`.
+priv fn cmd_upgrade(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let tools_dir = default_tools_dir()
+    let bin_dir = default_tool_bin_dir()
+
+    let targets: Vec<str> = []
+    if ctx.args.has_option("--all") {
+        if uv.is_dir(tools_dir)? {
+            let dirs = uv.list_dir_names(tools_dir)?
+            dirs.sort()
+            for d in dirs {
+                if uv.is_dir(std.path.join(tools_dir, d))? {
+                    targets.push(d.clone())
+                }
+            }
+        }
+        if targets.is_empty() {
+            ctx.status("Nothing to upgrade")
+            return 0
+        }
+    } else {
+        if ctx.args.positionals.is_empty() {
+            return uv.cmd.fail_usage("the following required arguments were not provided: <NAME> (or --all)")
+        }
+        for p in ctx.args.positionals {
+            targets.push(uv.pep508.normalize_name(p))
+        }
+    }
+
+    let py_path = uv.venv.find_python(ctx.cwd, ctx.settings.python)?
+    let py_ver = uv.venv.interpreter_version(py_path)?
+    let force_reinstall = ctx.args.has_option("--reinstall") || ctx.args.has_option("--force")
+    let upgraded: u64 = 0
+
+    for tool_name in targets {
+        let tool_env = std.path.join(tools_dir, tool_name)
+        if !uv.is_dir(tool_env)? {
+            fail uv.Error { message: "`$tool_name` is not installed" }
+        }
+        let receipt_path = std.path.join(tool_env, "uv-receipt.toml")
+        let old_receipt = if uv.file_exists(receipt_path)? {
+            parse_tool_receipt(uv.read_text_file(receipt_path)?)?
+        } else {
+            ToolReceipt { name: tool_name.clone(), version: "0.0.0", entrypoints: [] }
+        }
+
+        // Refresh simple index entry when online so upgrades discover newer releases.
+        if !ctx.settings.offline {
+            let simple_cache = std.path.join(std.path.join(ctx.settings.cache_dir, "simple"), "$tool_name.json")
+            if uv.file_exists(simple_cache)? {
+                uv.remove_tree(simple_cache)?
+            }
+        }
+
+        let primary = uv.pep508.Requirement.parse(tool_name)?
+        let opts = uv.resolver.ResolveOptions {
+            index_url: ctx.index_url.clone(),
+            cache_root: ctx.settings.cache_dir.clone(),
+            offline: ctx.settings.offline,
+            python_full_version: py_ver.clone(),
+            allow_prereleases: ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow",
+            root_extras: [],
+        }
+        let res = uv.resolver.resolve([primary], opts)?
+        let new_version = "0.0.0"
+        for rp in res.packages {
+            if rp.name == tool_name {
+                new_version = rp.version.clone()
+                break
+            }
+        }
+
+        if new_version == old_receipt.version && !force_reinstall {
+            continue
+        }
+
+        for ep in old_receipt.entrypoints {
+            remove_file_if_exists(std.path.join(bin_dir, ep))?
+        }
+        uv.remove_tree(tool_env)?
+        let venv = install_resolution_into_venv(ctx, res, tool_env, py_path)?
+        let entrypoints = materialize_console_scripts(venv, tool_name)?
+        uv.make_dir_all(bin_dir)?
+        for ep in entrypoints {
+            let target_exe = std.path.join(venv.bin_dir, ep)
+            let shim_path = std.path.join(bin_dir, ep)
+            let shim = "#!/bin/sh\nexec \"$target_exe\" \"$$@\"\n"
+            write_executable_script(shim_path, shim)?
+        }
+        let new_receipt = ToolReceipt {
+            name: tool_name.clone(),
+            version: new_version.clone(),
+            entrypoints: entrypoints.clone(),
+        }
+        uv.write_text_file(receipt_path, render_tool_receipt(new_receipt))?
+        ctx.status("Updated $tool_name v${old_receipt.version} -> v$new_version")
+        upgraded += 1
+    }
+
+    if upgraded == 0 {
+        ctx.status("Nothing to upgrade")
+    }
+    0
+}
+
+priv fn path_contains_dir(path_env: str, target_dir: str) -> bool {
+    let norm_target = std.path.normalize(target_dir)
+    for part in path_env.split(":") {
+        if !part.is_empty() && std.path.normalize(part) == norm_target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cmd_update_shell(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let bin_dir = default_tool_bin_dir()
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if path_contains_dir(path_env, bin_dir) {
+        ctx.status("Nothing to update: `$bin_dir` is already on `PATH`")
+        return 0
+    }
+    let home = uv.home_dir()?
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    let rc_path = if shell.ends_with("/zsh") || shell == "zsh" {
+        std.path.join(home, ".zshrc")
+    } else if shell.ends_with("/bash") || shell == "bash" {
+        std.path.join(home, ".bashrc")
+    } else {
+        std.path.join(home, ".profile")
+    }
+    let export_line = "export PATH=\"$bin_dir:$$PATH\"\n"
+    let existing = if uv.file_exists(rc_path)? {
+        uv.read_text_file(rc_path)?
+    } else {
+        ""
+    }
+    if existing.contains(bin_dir) {
+        ctx.status("Nothing to update: `$rc_path` already references `$bin_dir`")
+        return 0
+    }
+    let updated = existing.clone()
+    if !updated.is_empty() && !updated.ends_with("\n") {
+        updated.push("\n")
+    }
+    updated.push("# Added by uv tool update-shell\n")
+    updated.push(export_line)
+    uv.write_text_file(rc_path, updated)?
+    ctx.status("Updated `$rc_path` to add `$bin_dir` to `PATH`")
+    0
+}
+
+/// Dispatch `uv tool <run|install|upgrade|list|uninstall|update-shell|dir>`.
 pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     let sub = match ctx.args.subcommand {
         .Some(s) => s,
@@ -631,9 +782,11 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         "dir" => cmd_dir(ctx)?,
         "run" => cmd_run(ctx)?,
         "install" => cmd_install(ctx)?,
+        "upgrade" => cmd_upgrade(ctx)?,
         "list" => cmd_list(ctx)?,
         "uninstall" => cmd_uninstall(ctx)?,
-        "upgrade" | "audit" | "update-shell" => uv.cmd.fail_usage("`uv tool $sub` is not supported in uv-blood yet"),
+        "update-shell" => cmd_update_shell(ctx)?,
+        "audit" => uv.cmd.fail_usage("`uv tool audit` is not supported in uv-blood yet"),
         _ => uv.cmd.fail_usage("unrecognized subcommand 'uv tool $sub'"),
     }
 }

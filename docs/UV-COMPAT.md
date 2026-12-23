@@ -115,17 +115,17 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `uv tool list` | **Implemented** | Lists installed tools and their entrypoints (`--show-paths`, `--show-python`). |
 | `uv tool uninstall` | **Implemented** | Removes tool environments and their shims (`<NAME>...` or `--all`). |
 | `uv tool dir` | **Implemented** | Prints persistent tools directory (or `--bin` executable shim directory). |
-| `uv tool upgrade` | **Unsupported** | Not supported yet. |
+| `uv tool upgrade` | **Implemented** | Upgrades installed tool(s) (`<NAME>...` or `--all`, `--reinstall`/`--force`), updating venv, wrappers, shims, and `uv-receipt.toml`. |
 | `uv tool audit` | **Unsupported** | Not supported yet. |
-| `uv tool update-shell` | **Unsupported** | Not supported yet. |
-| `uvx` (alias binary) | **Unsupported** | Only `uv` binary (`uv.main`) is defined in `package.blood`. |
+| `uv tool update-shell` | **Implemented** | Idempotently adds `UV_TOOL_BIN_DIR` (`~/.local/bin`) to shell rc (`~/.bashrc`, `~/.zshrc`, or `~/.profile`). |
+| `uvx` (alias binary) | **Implemented** | Invoking the compiled binary as `uvx` (via symlink or copy named `uvx`) dispatches directly to `uv tool run`. |
 
 ### Cache Management (`uv cache`)
 
 | `uv` Command | Status | Notes / Scope |
 | --- | --- | --- |
 | `uv cache dir` | **Implemented** | Prints resolved cache directory (`--cache-dir` / `UV_CACHE_DIR` / `XDG_CACHE_HOME/uv` / `~/.cache/uv`). |
-| `uv cache size` | **Implemented** | Recursive cache size in human (`72.0KiB`, default / `-H`) or raw bytes (`--output-format machine`). |
+| `uv cache size` | **Implemented** | Recursive cache size as raw byte integer by default (matching `uv 0.13.6`), or human-readable (`72.0KiB`) with `-H`/`--human` or `--output-format human`. |
 | `uv cache clean` | **Implemented** | Clears full cache or targeted normalized package entries (`uv cache clean <pkg>...`), with `--dry-run` and removed file/byte counts. |
 | `uv cache prune` | **Implemented** | Prunes downloaded `wheels`/`sdists` via `uv.cache.Cache.prune` while keeping index metadata, with `--dry-run` and summary counts. |
 

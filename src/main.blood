@@ -147,6 +147,30 @@ priv fn dispatch_inner(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
     }
 }
 
+/// Rewrite argv when invoked through the `uvx` binary alias (`uvx <args>` -> `uv tool run <args>`).
+pub fn rewrite_uvx_argv(argv: Vec<str>) -> Vec<str> {
+    if argv.len() == 1 && (argv[0] == "--version" || argv[0] == "-V") {
+        return argv.clone()
+    }
+    let out: Vec<str> = ["tool", "run"]
+    for a in argv {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// Extract the lowercase basename from a binary path to detect `uvx` invocation.
+pub fn is_uvx_binary_path(exe_path: str) -> bool {
+    let base = try {
+        let p = std.text.rsplit_once(exe_path, "/")?
+        p.after
+    } catch {
+        NotFound => exe_path.clone(),
+    }
+    let lower = std.text.ascii_lower_str(base)
+    lower == "uvx" || lower == "uvx.exe"
+}
+
 /// Testable entry point taking argv (without program name).
 pub fn dispatch(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } {
     try {
@@ -161,6 +185,17 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
 
 pub fn main() -> u8 {
     provide { http.Client.Host } {
-        dispatch(std.os.args())
+        let raw_args = std.os.args()
+        let self_exe = try {
+            std.sys.Process.self_path()?
+        } catch {
+            std.sys.IoError { .. } => "",
+        }
+        let args = if is_uvx_binary_path(self_exe) {
+            rewrite_uvx_argv(raw_args)
+        } else {
+            raw_args
+        }
+        dispatch(args)
     }
 }

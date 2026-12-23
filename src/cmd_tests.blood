@@ -187,3 +187,15 @@ test "parse_pep723_script extracts requires-python and dependencies" {
     let plain = "print('no metadata')\n"
     assert uv.cmd_project.parse_pep723_script(plain)? == .None
 }
+
+test "uvx binary detection and argv rewriting" {
+    assert uv.is_uvx_binary_path("/usr/local/bin/uvx")
+    assert uv.is_uvx_binary_path("uvx")
+    assert uv.is_uvx_binary_path("/opt/UVX.exe")
+    assert !uv.is_uvx_binary_path("/usr/local/bin/uv")
+
+    assert uv.rewrite_uvx_argv(["ruff", "check", "."]) == ["tool", "run", "ruff", "check", "."]
+    assert uv.rewrite_uvx_argv(["--from", "pycowsay", "pycowsay", "hi"]) == ["tool", "run", "--from", "pycowsay", "pycowsay", "hi"]
+    assert uv.rewrite_uvx_argv(["--version"]) == ["--version"]
+    assert uv.rewrite_uvx_argv(["-V"]) == ["-V"]
+}

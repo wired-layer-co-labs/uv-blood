@@ -274,14 +274,18 @@ test "e2e: bin/uv cache dir/size/prune/clean, tool run/install/list/uninstall, a
             ("UV_TOOL_BIN_DIR", tool_bin.clone()),
         ]
 
-        // 1. uv cache dir & size
+        // 1. uv cache dir & size (BUG-04: default raw bytes, -H human-readable)
         let rc_dir = run_uv(bin, ["--cache-dir", cache_dir.clone(), "cache", "dir"], tmp.path())?
         assert rc_dir.0 == 0
         assert rc_dir.1.trim() == cache_dir
 
-        let rc_sz = run_uv(bin, ["--cache-dir", cache_dir.clone(), "cache", "size", "--output-format", "machine"], tmp.path())?
+        let rc_sz = run_uv(bin, ["--cache-dir", cache_dir.clone(), "cache", "size"], tmp.path())?
         assert rc_sz.0 == 0
         assert std.text.parse_u64(rc_sz.1.trim())? > 0
+
+        let rc_sz_h = run_uv(bin, ["--cache-dir", cache_dir.clone(), "cache", "size", "-H"], tmp.path())?
+        assert rc_sz_h.0 == 0
+        assert rc_sz_h.1.trim().ends_with("B")
 
         // 2. uv tool run --from greeter greet-cli --flag world
         let rt_run = run_uv_with_env(
@@ -292,6 +296,21 @@ test "e2e: bin/uv cache dir/size/prune/clean, tool run/install/list/uninstall, a
         )?
         assert rt_run.0 == 0
         assert rt_run.1.trim() == "HI:--flag,world"
+
+        // 2b. uvx binary alias dispatches to `tool run`
+        let uvx_bin = tmp.join("uvx")?
+        let _ = std.sys.Fs.copy_file(bin, uvx_bin)?
+        let fd_uvx = std.sys.Fs.open(uvx_bin, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd_uvx)
+        let _ = try { std.sys.set_file_mode(fd_uvx, 493u32)?; () } catch { _ => () }
+        let r_uvx = run_uv_with_env(
+            uvx_bin,
+            ["--cache-dir", cache_dir.clone(), "--offline", "--from", "greeter", "greet-cli", "via-uvx"],
+            tmp.path(),
+            env_ov,
+        )?
+        assert r_uvx.0 == 0
+        assert r_uvx.1.trim() == "HI:via-uvx"
 
         // 3. uv tool install greeter -> creates shim in tool_bin -> execute shim directly!
         let rt_inst = run_uv_with_env(
