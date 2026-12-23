@@ -1,0 +1,235 @@
+namespace uv.tags_tests
+
+test "parses cp314 native wheel with manylinux platform tags" {
+    let .Some(wheel) = uv.tags.parse_wheel_filename("mypkg-1.0-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl") else {
+        assert false
+        return
+    }
+    assert wheel.name == "mypkg"
+    assert wheel.version == "1.0"
+    assert wheel.build is .None
+    assert wheel.tags.len() == 2u64
+    assert wheel.tags[0u64] == uv.tags.Tag { python: "cp314", abi: "cp314", platform: "manylinux_2_17_x86_64" }
+    assert wheel.tags[1u64] == uv.tags.Tag { python: "cp314", abi: "cp314", platform: "manylinux2014_x86_64" }
+}
+
+test "normalizes distribution names in wheel filenames" {
+    let .Some(wheel) = uv.tags.parse_wheel_filename("My_Package.Name-1.2.3-py3-none-any.whl") else {
+        assert false
+        return
+    }
+    assert wheel.name == "my-package-name"
+    assert wheel.version == "1.2.3"
+    assert wheel.tags.len() == 1u64
+    assert wheel.tags[0u64] == uv.tags.Tag { python: "py3", abi: "none", platform: "any" }
+}
+
+test "parses universal py2.py3 wheel tag set" {
+    let .Some(wheel) = uv.tags.parse_wheel_filename("friendly_bard-1.0-py2.py3-none-any.whl") else {
+        assert false
+        return
+    }
+    assert wheel.name == "friendly-bard"
+    assert wheel.tags.len() == 2u64
+    assert wheel.tags[0u64] == uv.tags.Tag { python: "py2", abi: "none", platform: "any" }
+    assert wheel.tags[1u64] == uv.tags.Tag { python: "py3", abi: "none", platform: "any" }
+}
+
+test "expands compressed wheel tag sets as a cartesian product" {
+    let .Some(wheel) = uv.tags.parse_wheel_filename("pkg-1.0-cp314.py3-abi3.none-manylinux_2_17_x86_64.linux_x86_64.whl") else {
+        assert false
+        return
+    }
+    assert wheel.tags.len() == 8u64
+    assert wheel.tags[0u64] == uv.tags.Tag { python: "cp314", abi: "abi3", platform: "manylinux_2_17_x86_64" }
+    assert wheel.tags[1u64] == uv.tags.Tag { python: "cp314", abi: "abi3", platform: "linux_x86_64" }
+    assert wheel.tags[2u64] == uv.tags.Tag { python: "cp314", abi: "none", platform: "manylinux_2_17_x86_64" }
+    assert wheel.tags[3u64] == uv.tags.Tag { python: "cp314", abi: "none", platform: "linux_x86_64" }
+    assert wheel.tags[4u64] == uv.tags.Tag { python: "py3", abi: "abi3", platform: "manylinux_2_17_x86_64" }
+    assert wheel.tags[7u64] == uv.tags.Tag { python: "py3", abi: "none", platform: "linux_x86_64" }
+}
+
+test "parses abi3 wheels" {
+    let .Some(wheel) = uv.tags.parse_wheel_filename("cryptography-44.0-cp313-abi3-manylinux_2_17_x86_64.whl") else {
+        assert false
+        return
+    }
+    assert wheel.name == "cryptography"
+    assert wheel.version == "44.0"
+    assert wheel.tags.len() == 1u64
+    assert wheel.tags[0u64] == uv.tags.Tag { python: "cp313", abi: "abi3", platform: "manylinux_2_17_x86_64" }
+}
+
+test "parses wheel build tags" {
+    let .Some(wheel) = uv.tags.parse_wheel_filename("pkg-1.0-1abc-py3-none-any.whl") else {
+        assert false
+        return
+    }
+    assert wheel.build == .Some("1abc")
+    assert wheel.tags.len() == 1u64
+    assert wheel.tags[0u64] == uv.tags.Tag { python: "py3", abi: "none", platform: "any" }
+    let .Some(numeric) = uv.tags.parse_wheel_filename("pkg-1.0-1-py3-none-any.whl") else {
+        assert false
+        return
+    }
+    assert numeric.build == .Some("1")
+}
+
+test "rejects invalid wheel filenames" {
+    assert uv.tags.parse_wheel_filename("pkg-1.0-py3-none-any.zip") is .None
+    assert uv.tags.parse_wheel_filename(".whl") is .None
+    assert uv.tags.parse_wheel_filename("pkg-1.0-py3-none.whl") is .None
+    assert uv.tags.parse_wheel_filename("pkg-1.0-1-py3-none-any-extra.whl") is .None
+    assert uv.tags.parse_wheel_filename("pkg-1.0-abc-py3-none-any.whl") is .None
+    assert uv.tags.parse_wheel_filename("pkg--py3-none-any.whl") is .None
+    assert uv.tags.parse_wheel_filename("-1.0-py3-none-any.whl") is .None
+    assert uv.tags.parse_wheel_filename("pkg-1.0-py3--any.whl") is .None
+    assert uv.tags.parse_wheel_filename("pkg-notaversion-py3-none-any.whl") is .None
+    assert uv.tags.parse_wheel_filename("pkg$$name-1.0-py3-none-any.whl") is .None
+    assert uv.tags.parse_wheel_filename("pkg-1.0-py3..3-none-any.whl") is .None
+    assert uv.tags.parse_wheel_filename("pkg-1.0-py3-none-any .whl") is .None
+    assert !uv.tags.is_wheel_filename("pkg-1.0-py3-none-any.tar.gz")
+    assert uv.tags.is_wheel_filename("pkg-1.0-py3-none-any.whl")
+}
+
+test "parses sdist filenames" {
+    let .Some(pair) = uv.tags.parse_sdist_filename("requests-2.31.0.tar.gz") else {
+        assert false
+        return
+    }
+    let (name, version) = pair
+    assert name == "requests"
+    assert version == "2.31.0"
+    let .Some(pair2) = uv.tags.parse_sdist_filename("My_Package.Name-1.2.3.tar.gz") else {
+        assert false
+        return
+    }
+    let (name2, version2) = pair2
+    assert name2 == "my-package-name"
+    assert version2 == "1.2.3"
+    let .Some(pair3) = uv.tags.parse_sdist_filename("zope.interface-6.1.tar.bz2") else {
+        assert false
+        return
+    }
+    let (name3, version3) = pair3
+    assert name3 == "zope-interface"
+    assert version3 == "6.1"
+    let .Some(pair4) = uv.tags.parse_sdist_filename("Django-5.0.1.zip") else {
+        assert false
+        return
+    }
+    let (name4, version4) = pair4
+    assert name4 == "django"
+    assert version4 == "5.0.1"
+}
+
+test "rejects invalid sdist filenames" {
+    assert uv.tags.parse_sdist_filename("pkg-1.0.tar") is .None
+    assert uv.tags.parse_sdist_filename("pkg.tar.gz") is .None
+    assert uv.tags.parse_sdist_filename("pkg-.tar.gz") is .None
+    assert uv.tags.parse_sdist_filename("-1.0.tar.gz") is .None
+    assert uv.tags.parse_sdist_filename("pkg-notaversion.tar.gz") is .None
+    assert uv.tags.parse_sdist_filename("pkg-1.0.whl") is .None
+    assert !uv.tags.is_sdist_filename("pkg-1.0-py3-none-any.whl")
+    assert uv.tags.is_sdist_filename("pkg-1.0.tar.gz")
+    assert uv.tags.is_sdist_filename("pkg-1.0.zip")
+    assert uv.tags.is_sdist_filename("pkg-1.0.tar.bz2")
+}
+
+test "supported linux x86_64 tags start with cp314 native manylinux 2_17" {
+    let supported = uv.tags.supported_tags_linux_x86_64(3u64, 14u64)
+    assert supported[0u64] == uv.tags.Tag { python: "cp314", abi: "cp314", platform: "manylinux_2_17_x86_64" }
+    assert supported[1u64] == uv.tags.Tag { python: "cp314", abi: "cp314", platform: "manylinux2014_x86_64" }
+    assert supported.len() > 10u64
+    let native = uv.tags.Tag { python: "cp314", abi: "cp314", platform: "linux_x86_64" }
+    assert supported.contains(native)
+    let abi3 = uv.tags.Tag { python: "cp314", abi: "abi3", platform: "manylinux_2_17_x86_64" }
+    assert supported.contains(abi3)
+    let old_abi3 = uv.tags.Tag { python: "cp37", abi: "abi3", platform: "manylinux_2_17_x86_64" }
+    assert supported.contains(old_abi3)
+    let py3any = uv.tags.Tag { python: "py3", abi: "none", platform: "any" }
+    assert supported.contains(py3any)
+    let universal = uv.tags.Tag { python: "py2.py3", abi: "none", platform: "any" }
+    assert supported.contains(universal)
+}
+
+test "supported tags prefer cp314 native over abi3 over py3 none any" {
+    let supported = uv.tags.supported_tags_linux_x86_64(3u64, 14u64)
+    let .Some(native) = uv.tags.wheel_rank("pkg-1.0-cp314-cp314-manylinux_2_17_x86_64.whl", supported) else {
+        assert false
+        return
+    }
+    let .Some(native_old_glibc) = uv.tags.wheel_rank("pkg-1.0-cp314-cp314-manylinux_2_5_x86_64.whl", supported) else {
+        assert false
+        return
+    }
+    let .Some(abi3) = uv.tags.wheel_rank("pkg-1.0-cp314-abi3-manylinux_2_17_x86_64.whl", supported) else {
+        assert false
+        return
+    }
+    let .Some(old_abi3) = uv.tags.wheel_rank("pkg-1.0-cp313-abi3-manylinux_2_17_x86_64.whl", supported) else {
+        assert false
+        return
+    }
+    let .Some(py3) = uv.tags.wheel_rank("pkg-1.0-py3-none-any.whl", supported) else {
+        assert false
+        return
+    }
+    let .Some(universal) = uv.tags.wheel_rank("pkg-1.0-py2.py3-none-any.whl", supported) else {
+        assert false
+        return
+    }
+    assert native < native_old_glibc
+    assert native_old_glibc < abi3
+    assert abi3 < old_abi3
+    assert old_abi3 < py3
+    assert py3 == universal
+}
+
+test "wheel ranking picks the best matching wheel tag" {
+    let supported = uv.tags.supported_tags_linux_x86_64(3u64, 14u64)
+    let .Some(rank) = uv.tags.wheel_rank("pkg-1.0-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", supported) else {
+        assert false
+        return
+    }
+    assert rank == 0u64
+    let .Some(legacy) = uv.tags.wheel_rank("pkg-1.0-cp314-cp314-manylinux2014_x86_64.whl", supported) else {
+        assert false
+        return
+    }
+    assert legacy == 1u64
+    assert uv.tags.wheel_rank("pkg-1.0-py3-none-any.whl", supported) is .Some(_)
+    assert uv.tags.wheel_rank("pkg-1.0-py3-none-any.tar.gz", supported) is .None
+    assert uv.tags.wheel_rank("not-a-wheel", supported) is .None
+}
+
+test "rejects incompatible platform and interpreter wheels" {
+    let supported = uv.tags.supported_tags_linux_x86_64(3u64, 14u64)
+    assert uv.tags.wheel_rank("pkg-1.0-cp314-cp314-win_amd64.whl", supported) is .None
+    assert uv.tags.wheel_rank("pkg-1.0-cp314-cp314-macosx_11_0_arm64.whl", supported) is .None
+    assert uv.tags.wheel_rank("pkg-1.0-cp314-cp314-macosx_10_9_x86_64.whl", supported) is .None
+    assert uv.tags.wheel_rank("pkg-1.0-py3-none-win_amd64.whl", supported) is .None
+    assert uv.tags.wheel_rank("pkg-1.0-cp314-abi3-win_amd64.whl", supported) is .None
+    assert uv.tags.wheel_rank("pkg-1.0-cp312-cp312-manylinux_2_17_x86_64.whl", supported) is .None
+    assert uv.tags.wheel_rank("pkg-1.0-cp314-cp314-manylinux_2_28_x86_64.whl", supported) is .None
+    assert uv.tags.wheel_rank("pkg-1.0-cp314-cp314-musllinux_1_2_x86_64.whl", supported) is .None
+}
+
+test "supported host tags parse full and short python versions" {
+    let full = uv.tags.supported_tags_host("3.14.10")
+    let short = uv.tags.supported_tags_host("3.14")
+    let explicit = uv.tags.supported_tags_linux_x86_64(3u64, 14u64)
+    assert full.len() == explicit.len()
+    assert short.len() == explicit.len()
+    assert full[0u64] == explicit[0u64]
+    assert short[0u64] == explicit[0u64]
+    let other = uv.tags.supported_tags_host("3.12.1")
+    assert other[0u64] == uv.tags.Tag { python: "cp312", abi: "cp312", platform: "manylinux_2_17_x86_64" }
+    let .Some(old) = uv.tags.wheel_rank("pkg-1.0-cp312-abi3-manylinux_2_17_x86_64.whl", other) else {
+        assert false
+        return
+    }
+    assert old > 0u64
+    assert uv.tags.wheel_rank("pkg-1.0-cp314-cp314-manylinux_2_17_x86_64.whl", other) is .None
+    assert uv.tags.supported_tags_host("not-a-version").len() == 0u64
+}

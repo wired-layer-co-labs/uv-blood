@@ -1,0 +1,381 @@
+/// Wheel and sdist filename parsing, CPython platform tags and wheel ranking.
+namespace uv.tags
+
+@derive(std.Eq, std.Show)
+pub struct Tag {
+    pub python: str,
+    pub abi: str,
+    pub platform: str,
+}
+
+pub struct WheelFilename {
+    pub name: str,
+    pub version: str,
+    pub build: Option<str>,
+    pub tags: Vec<Tag>,
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_alpha(b)
+}
+
+// PEP 503 name normalization: lowercase and collapse runs of -_. into a single -.
+priv fn normalize_name(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending_sep: bool = false
+    let started: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 45u8 || b == 46u8 || b == 95u8 {
+            if started {
+                pending_sep = true
+            }
+        } else {
+            if pending_sep {
+                out.push_byte(45u8)
+                pending_sep = false
+            }
+            let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            out.push_byte(lower)
+            started = true
+        }
+        i += 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn valid_name_token(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    if !is_ascii_alnum(s.byte(0u64)) {
+        return false
+    }
+    if !is_ascii_alnum(s.byte(s.len() - 1u64)) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_version_token(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    if !is_ascii_digit(s.byte(0u64)) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 43u8 || b == 33u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// PEP 427 build tag: starts with a digit, then letters, digits or underscores.
+priv fn valid_build_token(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    if !is_ascii_digit(s.byte(0u64)) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = is_ascii_alnum(b) || b == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_tag_component(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = is_ascii_alnum(b) || b == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn expand_tags(python_token: str, abi_token: str, platform_token: str) -> Option<Vec<Tag>> {
+    let pys = python_token.split(".")
+    let abis = abi_token.split(".")
+    let plats = platform_token.split(".")
+    if pys.len() == 0u64 || abis.len() == 0u64 || plats.len() == 0u64 {
+        return .None
+    }
+    for p in pys {
+        if !valid_tag_component(p) {
+            return .None
+        }
+    }
+    for a in abis {
+        if !valid_tag_component(a) {
+            return .None
+        }
+    }
+    for pl in plats {
+        if !valid_tag_component(pl) {
+            return .None
+        }
+    }
+    let tags: Vec<Tag> = []
+    for p in pys {
+        for a in abis {
+            for pl in plats {
+                tags.push(Tag { python: p.clone(), abi: a.clone(), platform: pl.clone() })
+            }
+        }
+    }
+    .Some(tags)
+}
+
+pub fn parse_wheel_filename(filename: str) -> Option<WheelFilename> {
+    if !filename.ends_with(".whl") {
+        return .None
+    }
+    let stem_len: u64 = filename.len() - 4u64
+    if stem_len == 0u64 {
+        return .None
+    }
+    let stem_view: view str = filename[0u64..stem_len]
+    let stem: str = stem_view.to_owned()
+    let parts = stem.split("-")
+    let count = parts.len()
+    if count != 5u64 && count != 6u64 {
+        return .None
+    }
+    let name_token = parts[0u64].clone()
+    let version_token = parts[1u64].clone()
+    let build: Option<str> = .None
+    let tag_index: u64 = if count == 6u64 { 3u64 } else { 2u64 }
+    if count == 6u64 {
+        let build_token = parts[2u64].clone()
+        if !valid_build_token(build_token) {
+            return .None
+        }
+        build = .Some(build_token)
+    }
+    if !valid_name_token(name_token) {
+        return .None
+    }
+    if !valid_version_token(version_token) {
+        return .None
+    }
+    let python_token = parts[tag_index].clone()
+    let abi_token = parts[tag_index + 1u64].clone()
+    let platform_token = parts[tag_index + 2u64].clone()
+    let .Some(tags) = expand_tags(python_token, abi_token, platform_token) else {
+        return .None
+    }
+    .Some(WheelFilename {
+        name: normalize_name(name_token),
+        version: version_token,
+        build: build,
+        tags: tags,
+    })
+}
+
+pub fn parse_sdist_filename(filename: str) -> Option<(str, str)> {
+    let suffix_len: u64 = 0u64
+    if filename.ends_with(".tar.gz") {
+        suffix_len = 7u64
+    } else if filename.ends_with(".tar.bz2") {
+        suffix_len = 8u64
+    } else if filename.ends_with(".zip") {
+        suffix_len = 4u64
+    } else {
+        return .None
+    }
+    if filename.len() <= suffix_len {
+        return .None
+    }
+    let stem_len = filename.len() - suffix_len
+    let stem: view str = filename[0u64..stem_len]
+    let i: u64 = stem.len()
+    while i > 0u64 {
+        i -= 1u64
+        if stem.byte(i) == 45u8 {
+            if i == 0u64 {
+                return .None
+            }
+            let name_part: view str = stem[0u64..i]
+            let version_part: view str = stem[i + 1u64..stem.len()]
+            if !valid_name_token(name_part) {
+                return .None
+            }
+            if !valid_version_token(version_part) {
+                return .None
+            }
+            return .Some((normalize_name(name_part), version_part.to_owned()))
+        }
+    }
+    .None
+}
+
+pub fn is_wheel_filename(filename: str) -> bool {
+    let parsed = parse_wheel_filename(filename)
+    if parsed is .Some(_) { true } else { false }
+}
+
+pub fn is_sdist_filename(filename: str) -> bool {
+    let parsed = parse_sdist_filename(filename)
+    if parsed is .Some(_) { true } else { false }
+}
+
+priv fn make_tag(python: str, abi: str, platform: str) -> Tag {
+    Tag { python: python.clone(), abi: abi.clone(), platform: platform.clone() }
+}
+
+priv fn linux_x86_64_platforms() -> Vec<str> {
+    let platforms: Vec<str> = []
+    platforms.push("manylinux_2_17_x86_64")
+    platforms.push("manylinux2014_x86_64")
+    platforms.push("manylinux_2_16_x86_64")
+    platforms.push("manylinux_2_15_x86_64")
+    platforms.push("manylinux_2_14_x86_64")
+    platforms.push("manylinux_2_13_x86_64")
+    platforms.push("manylinux_2_12_x86_64")
+    platforms.push("manylinux2010_x86_64")
+    platforms.push("manylinux_2_11_x86_64")
+    platforms.push("manylinux_2_10_x86_64")
+    platforms.push("manylinux_2_9_x86_64")
+    platforms.push("manylinux_2_8_x86_64")
+    platforms.push("manylinux_2_7_x86_64")
+    platforms.push("manylinux_2_6_x86_64")
+    platforms.push("manylinux_2_5_x86_64")
+    platforms.push("manylinux1_x86_64")
+    platforms.push("linux_x86_64")
+    platforms
+}
+
+pub fn supported_tags_linux_x86_64(python_major: u64, python_minor: u64) -> Vec<Tag> {
+    let platforms = linux_x86_64_platforms()
+    let cp = "cp${python_major}${python_minor}"
+    let tags: Vec<Tag> = []
+    for platform in platforms {
+        tags.push(make_tag(cp, cp, platform))
+    }
+    let abi3_floor: u64 = if python_major == 3u64 && python_minor >= 7u64 {
+        7u64
+    } else {
+        python_minor
+    }
+    let m: u64 = python_minor
+    loop {
+        let interpreter = "cp${python_major}${m}"
+        for platform in platforms {
+            tags.push(make_tag(interpreter, "abi3", platform))
+        }
+        if m <= abi3_floor {
+            break
+        }
+        m -= 1u64
+    }
+    for platform in platforms {
+        tags.push(make_tag(cp, "none", platform))
+    }
+    tags.push(make_tag(cp, "none", "any"))
+    tags.push(make_tag("py${python_major}${python_minor}", "none", "any"))
+    tags.push(make_tag("py${python_major}", "none", "any"))
+    if python_major == 3u64 {
+        tags.push(make_tag("py2.py3", "none", "any"))
+    }
+    let lower: u64 = python_minor
+    while lower > 0u64 {
+        lower -= 1u64
+        tags.push(make_tag("py${python_major}${lower}", "none", "any"))
+    }
+    tags
+}
+
+priv fn parse_digits(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(value)
+}
+
+pub fn supported_tags_host(python_version: str) -> Vec<Tag> {
+    let parts = python_version.trim().split(".")
+    if parts.len() < 2u64 {
+        return []
+    }
+    let .Some(major) = parse_digits(parts[0u64].clone()) else {
+        return []
+    }
+    let .Some(minor) = parse_digits(parts[1u64].clone()) else {
+        return []
+    }
+    supported_tags_linux_x86_64(major, minor)
+}
+
+pub fn wheel_rank(filename: str, supported: Vec<Tag>) -> Option<u64> {
+    let .Some(wheel) = parse_wheel_filename(filename) else {
+        return .None
+    }
+    let best: Option<u64> = .None
+    for wt in wheel.tags {
+        let idx: u64 = 0u64
+        for st in supported {
+            if wt.python == st.python && wt.abi == st.abi && wt.platform == st.platform {
+                if best is .Some(current) {
+                    if idx < current {
+                        best = .Some(idx)
+                    }
+                } else {
+                    best = .Some(idx)
+                }
+            }
+            idx += 1u64
+        }
+    }
+    best
+}
