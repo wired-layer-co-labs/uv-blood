@@ -1,0 +1,114 @@
+namespace uv.cmd_venv_tests
+
+priv fn run_venv(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    let ctx = uv.cmd.Context.from_parsed(move parsed)
+    uv.cmd_venv.run(ctx)?
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+test "build_venv_args builds expected python -m venv argv" {
+    let plain = uv.cmd_venv.build_venv_args("/tmp/v", false, .None)
+    assert plain == ["-m", "venv", "--without-pip", "/tmp/v"]
+
+    let full = uv.cmd_venv.build_venv_args("/tmp/v", true, .Some("my-env"))
+    assert full == ["-m", "venv", "--without-pip", "--system-site-packages", "--prompt", "my-env", "/tmp/v"]
+}
+
+test "ensure_pyvenv_cfg_key updates existing keys and appends new keys" {
+    let cfg = "home = /usr/bin\ninclude-system-site-packages = false\n"
+    let updated = uv.cmd_venv.ensure_pyvenv_cfg_key(cfg, "include-system-site-packages", "true")
+    assert updated.contains("include-system-site-packages = true\n")
+    assert !updated.contains("include-system-site-packages = false")
+
+    let with_reloc = uv.cmd_venv.ensure_pyvenv_cfg_key(updated, "relocatable", "true")
+    assert with_reloc.contains("relocatable = true\n")
+}
+
+test "relocatable helpers rewrite activate and script shebangs" {
+    let act = "deactivate () {\n    echo ok\n}\nVIRTUAL_ENV='/tmp/demo/.venv'\nexport VIRTUAL_ENV\n"
+    let reloc_act = uv.cmd_venv.make_activate_relocatable(act, "/tmp/demo/.venv")
+    assert !reloc_act.contains("/tmp/demo/.venv")
+    assert reloc_act.contains("BASH_SOURCE")
+
+    let script = "#!/tmp/demo/.venv/bin/python3.14\nimport sys\nprint(sys.executable)\n"
+    let reloc_script = uv.cmd_venv.make_script_shebang_relocatable(script, "/tmp/demo/.venv")
+    assert reloc_script.starts_with("#!/bin/sh\n'''exec'")
+    assert reloc_script.contains("import sys\nprint(sys.executable)\n")
+
+    // Scripts with unrelated shebangs are left unchanged
+    let other = "#!/bin/sh\necho hi\n"
+    assert uv.cmd_venv.make_script_shebang_relocatable(other, "/tmp/demo/.venv") == other
+}
+
+test "venv default, --system-site-packages, --prompt, --relocatable, --no-project, and --seed on real host" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+    } {
+        let td = std.r#test.TempDir.with_prefix("uv-venv-flags-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+
+        // 1. Default venv: include-system-site-packages = false, no pip
+        let v_default = td.join("v-default")?
+        assert run_venv(["venv", v_default.clone()])? == 0
+        let _ = take_err()?
+        let cfg_def = uv.read_text_file(std.path.join(v_default, "pyvenv.cfg"))?
+        assert cfg_def.contains("include-system-site-packages = false")
+        assert uv.file_exists(std.path.join(v_default, ".gitignore"))?
+        assert uv.file_exists(std.path.join(v_default, "CACHEDIR.TAG"))?
+        assert !uv.file_exists(std.path.join(v_default, "bin/pip"))?
+
+        // 2. --system-site-packages + --prompt + --relocatable
+        let v_opts = td.join("v-opts")?
+        assert run_venv([
+            "venv",
+            "--system-site-packages",
+            "--prompt", "custom-prompt",
+            "--relocatable",
+            v_opts.clone(),
+        ])? == 0
+        let _ = take_err()?
+        let cfg_opts = uv.read_text_file(std.path.join(v_opts, "pyvenv.cfg"))?
+        assert cfg_opts.contains("include-system-site-packages = true")
+        assert cfg_opts.contains("prompt =") && cfg_opts.contains("custom-prompt")
+        assert cfg_opts.contains("relocatable = true")
+        let act_opts = uv.read_text_file(std.path.join(v_opts, "bin/activate"))?
+        assert !act_opts.contains(v_opts)
+        assert act_opts.contains("BASH_SOURCE")
+
+        // 3. --no-project creates .venv in cwd instead of parent project root
+        let proj_dir = td.join("proj")?
+        let sub_dir = std.path.join(proj_dir, "sub")
+        uv.make_dir_all(sub_dir)?
+        uv.write_text_file(std.path.join(proj_dir, "pyproject.toml"), "[project]\nname = \"p\"\nversion = \"0.1.0\"\n")?
+        assert run_venv(["--directory", sub_dir.clone(), "venv", "--no-project"])? == 0
+        let _ = take_err()?
+        assert uv.file_exists(std.path.join(sub_dir, ".venv/pyvenv.cfg"))?
+        assert !uv.file_exists(std.path.join(proj_dir, ".venv/pyvenv.cfg"))?
+
+        // 4. --seed installs pip and `bin/pip --version` succeeds
+        let v_seed = td.join("v-seed")?
+        assert run_venv(["venv", "--seed", v_seed.clone()])? == 0
+        let seed_err = take_err()?
+        assert seed_err.contains("Seeded packages into:")
+        let pip_bin = std.path.join(v_seed, "bin/pip")
+        assert uv.file_exists(pip_bin)?
+        let cmd = std.sys.command(pip_bin)
+        std.sys.arg(mut cmd, "--version")
+        let out = std.sys.Process.run_status(cmd)?
+        let ok = match out.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+        assert ok
+        assert out.stdout.contains("pip ")
+    }
+}

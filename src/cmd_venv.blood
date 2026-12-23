@@ -1,23 +1,194 @@
 /// Handler for `uv venv [PATH]`.
+/// Supports `--seed` (`UV_VENV_SEED`), `--system-site-packages`, `--relocatable` (`UV_VENV_RELOCATABLE`),
+/// `--prompt`, `--clear` (`UV_VENV_CLEAR`), `--allow-existing`, `--no-project` (`UV_NO_PROJECT`),
+/// and `-p`/`--python`.
 namespace uv.cmd_venv
 
+priv const CACHEDIR_TAG: str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by uv.\n"
+
+/// Build the argument vector passed to `<python> -m venv ...`.
+pub fn build_venv_args(target: str, system_site_packages: bool, prompt: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["-m", "venv", "--without-pip"]
+    if system_site_packages {
+        args.push("--system-site-packages")
+    }
+    if prompt is .Some(p) {
+        if !p.is_empty() {
+            args.push("--prompt")
+            args.push(p.clone())
+        }
+    }
+    args.push(target.clone())
+    args
+}
+
+/// Set or append `key = value` in a `pyvenv.cfg` file.
+pub fn ensure_pyvenv_cfg_key(cfg: str, key: str, value: str) -> str {
+    let prefix = "$key ="
+    let out = ""
+    let found = false
+    for line in cfg.lines() {
+        let trimmed = std.text.trim(line)
+        if trimmed.starts_with(prefix) {
+            out.push("$key = $value\n")
+            found = true
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    if !found {
+        out.push("$key = $value\n")
+    }
+    out
+}
+
+/// Rewrite hardcoded `VIRTUAL_ENV=...` or `export VIRTUAL_ENV=...` assignments in POSIX `bin/activate` to resolve dynamically.
+pub fn make_activate_relocatable(text: str, venv_root: str) -> str {
+    let dynamic_val = "\"$$(cd \"$$(dirname \"$${BASH_SOURCE[0]:-$$0}\")/..\" && pwd)\""
+    let out = ""
+    for line in text.lines() {
+        let trimmed = std.text.trim(line)
+        if trimmed.starts_with("export VIRTUAL_ENV=") && (trimmed.contains(venv_root) || trimmed.starts_with("export VIRTUAL_ENV='") || trimmed.starts_with("export VIRTUAL_ENV=\"")) {
+            out.push("export VIRTUAL_ENV=")
+            out.push(dynamic_val)
+            out.push("\n")
+        } else if trimmed.starts_with("VIRTUAL_ENV=") && (trimmed.contains(venv_root) || trimmed.starts_with("VIRTUAL_ENV='") || trimmed.starts_with("VIRTUAL_ENV=\"")) {
+            out.push("VIRTUAL_ENV=")
+            out.push(dynamic_val)
+            out.push("\n")
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Rewrite a leading `#!<venv_root>/bin/python*` shebang to a relocatable POSIX shell/Python polyglot header.
+pub fn make_script_shebang_relocatable(text: str, venv_root: str) -> str {
+    let expected_prefix = "#!${std.path.join(venv_root, "bin/python")}"
+    if !text.starts_with(expected_prefix) {
+        return text.clone()
+    }
+    let nl_opt: Option<u64> = try {
+        Option.Some(std.text.find(text, "\n")?)
+    } catch {
+        NotFound => .None,
+    }
+    let rest = match nl_opt {
+        .Some(nl) => text[(nl + 1)..text.len()].clone(),
+        .None => "",
+    }
+    let out = "#!/bin/sh\n'''exec' \"$$(dirname -- \"$$(realpath -- \"$$0\")\")/python\" \"$$0\" \"$$@\"\n' '''\n"
+    out.push(rest)
+    out
+}
+
+priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    match uv.env_var(name) {
+        .Some(v) => uv.settings.parse_bool(v),
+        .None => false,
+    }
+}
+
+priv fn run_python_command(py_path: str, args: Vec<str>, label: str) needs { std.sys.Process } fails { uv.Error } {
+    let cmd: std.sys.Command = std.sys.command(py_path)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            let detail = if path.is_empty() { label } else { path }
+            fail uv.Error { message: "failed to run $label: ${kind.message()} ($detail)" }
+        },
+    }
+    let ok = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok {
+        let detail = out.stderr.trim()
+        if detail.is_empty() {
+            fail uv.Error { message: "$label failed (${out.status})" }
+        } else {
+            fail uv.Error { message: "$label failed (${out.status}): $detail" }
+        }
+    }
+}
+
+priv fn seed_venv(target: str) needs { std.sys.Fs, std.sys.Process } fails { uv.Error } {
+    let venv_py = std.path.join(std.path.join(target, "bin"), "python")
+    if !uv.file_exists(venv_py)? {
+        fail uv.Error { message: "cannot seed virtual environment: missing $venv_py" }
+    }
+    run_python_command(venv_py, ["-m", "ensurepip", "--upgrade", "--default-pip"], "ensurepip")?
+}
+
+priv fn apply_relocatable(target: str) needs { std.sys.Fs } fails { uv.Error } {
+    let cfg_path = std.path.join(target, "pyvenv.cfg")
+    if uv.file_exists(cfg_path)? {
+        let cfg = uv.read_text_file(cfg_path)?
+        uv.write_text_file(cfg_path, ensure_pyvenv_cfg_key(cfg, "relocatable", "true"))?
+    }
+
+    let bin_dir = std.path.join(target, "bin")
+    let activate_path = std.path.join(bin_dir, "activate")
+    if uv.file_exists(activate_path)? {
+        let act = uv.read_text_file(activate_path)?
+        uv.write_text_file(activate_path, make_activate_relocatable(act, target))?
+    }
+
+    let entries = try { uv.list_dir_names(bin_dir)? } catch { _ => [] }
+    for name in entries {
+        if name.starts_with("python") || name.starts_with("activate") || name.ends_with(".bat") || name.ends_with(".ps1") {
+            continue
+        }
+        let full = std.path.join(bin_dir, name)
+        let text_opt: Option<str> = try {
+            Option.Some(uv.read_text_file(full)?)
+        } catch {
+            _ => .None,
+        }
+        if text_opt is .Some(content) {
+            let updated = make_script_shebang_relocatable(content, target)
+            if updated != content {
+                uv.write_text_file(full, updated)?
+            }
+        }
+    }
+}
+
 pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let no_project = ctx.args.has_option("--no-project") || env_flag("UV_NO_PROJECT")
+    let base_dir: str = if !no_project {
+        match uv.project.find_project(ctx.project_start_dir())? {
+            .Some(proj) => proj.root,
+            .None => ctx.cwd.clone(),
+        }
+    } else {
+        ctx.cwd.clone()
+    }
+
     let target = if ctx.args.positionals.is_empty() {
-        uv.venv.default_venv_path(ctx.cwd)
+        uv.venv.default_venv_path(base_dir)
     } else {
         uv.cmd.resolve_path(ctx.cwd, ctx.args.positionals[0])
     }
 
-    let clear = ctx.args.has_option("--clear")
+    let clear = ctx.args.has_option("--clear") || env_flag("UV_VENV_CLEAR")
     let allow_existing = ctx.args.has_option("--allow-existing")
+    let seed = ctx.args.has_option("--seed") || env_flag("UV_VENV_SEED")
+    let system_site_packages = ctx.args.has_option("--system-site-packages")
+    let relocatable = ctx.args.has_option("--relocatable") || env_flag("UV_VENV_RELOCATABLE")
+    let prompt = ctx.args.option_value("--prompt")
 
     if uv.file_exists(target)? {
         if clear {
             uv.remove_tree(target)?
         } else if !allow_existing {
-            // Matching uv behavior when replacing an existing venv directory interactively/non-interactively:
-            // if --clear was not passed, remove existing dir only if it's empty or reuse when --allow-existing.
-            // To match uv's default non-interactive replacement, clear existing directory safely when it is already a venv.
             let cfg = std.path.join(target, "pyvenv.cfg")
             if uv.file_exists(cfg)? {
                 uv.remove_tree(target)?
@@ -27,30 +198,40 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         }
     }
 
-    let py_path = uv.venv.find_python(ctx.cwd, ctx.settings.python)?
+    let py_path = uv.venv.find_python(base_dir, ctx.settings.python)?
     let py_ver = uv.venv.interpreter_version(py_path)?
     ctx.status("Using CPython $py_ver")
     ctx.status("Creating virtual environment at: $target")
 
-    uv.venv.create_venv(target, py_path)?
+    let venv_args = build_venv_args(target, system_site_packages, prompt)
+    run_python_command(py_path, venv_args, py_path)?
 
-    // Match uv: write `.gitignore` inside the venv directory.
     let gitignore_path = std.path.join(target, ".gitignore")
     if !uv.file_exists(gitignore_path)? {
         uv.write_text_file(gitignore_path, "*\n")?
     }
-    if ctx.args.option_value("--prompt") is .Some(prompt) {
+    let cachedir_path = std.path.join(target, "CACHEDIR.TAG")
+    if !uv.file_exists(cachedir_path)? {
+        uv.write_text_file(cachedir_path, CACHEDIR_TAG)?
+    }
+
+    if prompt is .Some(p) {
         let cfg_path = std.path.join(target, "pyvenv.cfg")
         if uv.file_exists(cfg_path)? {
             let cfg = uv.read_text_file(cfg_path)?
             if !cfg.contains("prompt =") {
-                if !cfg.ends_with("\n") {
-                    cfg.push("\n")
-                }
-                cfg.push("prompt = $prompt\n")
-                uv.write_text_file(cfg_path, cfg)?
+                uv.write_text_file(cfg_path, ensure_pyvenv_cfg_key(cfg, "prompt", p))?
             }
         }
+    }
+
+    if seed {
+        seed_venv(target)?
+        ctx.status("Seeded packages into: $target")
+    }
+
+    if relocatable {
+        apply_relocatable(target)?
     }
 
     let activate = std.path.join(std.path.join(target, "bin"), "activate")
