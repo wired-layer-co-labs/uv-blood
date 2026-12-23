@@ -183,15 +183,28 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
     }
 }
 
+/// Return the invoked program name (`argv[0]` via `std.sys.Env.arg0_bytes()`, falling back to
+/// `std.sys.Process.self_path()`). Using `argv[0]` first preserves symlink names like `uvx -> uv`
+/// that Linux `/proc/self/exe` resolves away.
+priv fn invoked_program_name() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.arg0_bytes() is .Some(raw) {
+        let s = std.text.from_utf8_lossy(raw.view_of())
+        if !s.is_empty() {
+            return s
+        }
+    }
+    try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+}
+
 pub fn main() -> u8 {
     provide { http.Client.Host } {
         let raw_args = std.os.args()
-        let self_exe = try {
-            std.sys.Process.self_path()?
-        } catch {
-            std.sys.IoError { .. } => "",
-        }
-        let args = if is_uvx_binary_path(self_exe) {
+        let invoked = invoked_program_name()
+        let args = if is_uvx_binary_path(invoked) {
             rewrite_uvx_argv(raw_args)
         } else {
             raw_args

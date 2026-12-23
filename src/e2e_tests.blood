@@ -210,6 +210,23 @@ test "e2e: bin/uv init -> add -> lock -> sync -> run imports installed wheel -> 
         assert r_exp.1.contains("tiny==1.0.0")
         assert r_exp.1.contains("--hash=sha256:$sha")
 
+        // 4b. BUG-10: export --format pylock.toml and --format cyclonedx1.5 via bin/uv
+        let r_pylock = run_uv(bin, ["--directory", proj_dir.clone(), "export", "--format", "pylock.toml"], tmp.path())?
+        assert r_pylock.0 == 0
+        assert r_pylock.1.contains("lock-version = \"1.0\"")
+        assert r_pylock.1.contains("tiny")
+
+        let bom_path = tmp.join("sbom.cdx.json")?
+        let r_cdx = run_uv(
+            bin,
+            ["--directory", proj_dir.clone(), "export", "--format", "cyclonedx1.5", "-o", bom_path.clone()],
+            tmp.path(),
+        )?
+        assert r_cdx.0 == 0
+        let bom_text = uv.read_text_file(bom_path)?
+        assert bom_text.contains("\"bomFormat\": \"CycloneDX\"")
+        assert bom_text.contains("\"specVersion\": \"1.5\"")
+
         // 5. run python importing the installed wheel!
         let r_imp = run_uv(
             bin,
@@ -297,20 +314,28 @@ test "e2e: bin/uv cache dir/size/prune/clean, tool run/install/list/uninstall, a
         assert rt_run.0 == 0
         assert rt_run.1.trim() == "HI:--flag,world"
 
-        // 2b. uvx binary alias dispatches to `tool run`
-        let uvx_bin = tmp.join("uvx")?
-        let _ = std.sys.Fs.copy_file(bin, uvx_bin)?
-        let fd_uvx = std.sys.Fs.open(uvx_bin, std.sys.OpenHow.Read)?
-        defer std.sys.Fs.close_quiet(move fd_uvx)
-        let _ = try { std.sys.set_file_mode(fd_uvx, 493u32)?; () } catch { _ => () }
+        // 2b. BUG-09: uvx symlink alias dispatches to `tool run` (must inspect argv[0], not /proc/self/exe)
+        let uvx_sym_dir = tmp.join("symbin")?
+        uv.make_dir_all(uvx_sym_dir.clone())?
+        let uvx_sym = std.path.join(uvx_sym_dir, "uvx")
+        let ln_cmd = std.sys.command("ln")
+        std.sys.arg(mut ln_cmd, "-s")
+        std.sys.arg(mut ln_cmd, bin)
+        std.sys.arg(mut ln_cmd, uvx_sym.clone())
+        let ln_out = try {
+            std.sys.Process.run_status(ln_cmd)?
+        } catch {
+            std.sys.IoError { path: p, kind } => fail uv.Error { message: "ln failed ($p): ${kind.message()}" },
+        }
+        assert uv.cmd.exit_code_from_status(ln_out.status) == 0
         let r_uvx = run_uv_with_env(
-            uvx_bin,
-            ["--cache-dir", cache_dir.clone(), "--offline", "--from", "greeter", "greet-cli", "via-uvx"],
+            uvx_sym,
+            ["--cache-dir", cache_dir.clone(), "--offline", "--from", "greeter", "greet-cli", "via-uvx-symlink"],
             tmp.path(),
             env_ov,
         )?
         assert r_uvx.0 == 0
-        assert r_uvx.1.trim() == "HI:via-uvx"
+        assert r_uvx.1.trim() == "HI:via-uvx-symlink"
 
         // 3. uv tool install greeter -> creates shim in tool_bin -> execute shim directly!
         let rt_inst = run_uv_with_env(
