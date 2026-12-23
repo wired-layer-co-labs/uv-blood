@@ -235,6 +235,8 @@ test "python find and list discover real host Python interpreters" {
         assert run_python(["python", "list", "--only-installed"])? == 0
         let list_out = take_out()?
         assert list_out.contains("cpython-3.")
+        // On merged-/usr hosts, `/bin` and `/usr/bin` must not both be emitted.
+        assert !(list_out.contains(" /usr/bin/python3") && list_out.contains(" /bin/python3"))
 
         assert run_python(["python", "list", "--only-installed", "--output-format", "json"])? == 0
         let json_out = take_out()?.trim()

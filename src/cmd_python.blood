@@ -535,6 +535,7 @@ priv struct FoundPython {
     key: str,
     version: str,
     path: str,
+    display_path: str,
     managed: bool,
     dir: str,
 }
@@ -581,7 +582,8 @@ pub fn discover_managed_pythons_in(root_dir: str, filter: Option<str>) -> Vec<Fo
         found.push(FoundPython {
             key: entry.clone(),
             version: ver,
-            path: exe,
+            path: exe.clone(),
+            display_path: exe,
             managed: true,
             dir,
         })
@@ -1131,13 +1133,35 @@ priv fn pad_right(s: str, width: u64) -> str {
     out
 }
 
+priv fn format_symlink_display(path: str) -> str needs { std.sys.Fs } {
+    let target_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_link(path)?)
+    } catch {
+        _ => .None,
+    }
+    match target_opt {
+        .Some(target) => if target.is_empty() { path.clone() } else { "$path -> $target" },
+        .None => path.clone(),
+    }
+}
+
 priv fn discover_system_pythons(ctx: uv.cmd.Context, filter: Option<str>, mut seen_paths: Set<str>) -> Vec<FoundPython> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let found: Vec<FoundPython> = []
+    let seen_dirs: Set<str> = Set.new<str>()
 
     let path_env = uv.env_var("PATH") ?? ""
     let dirs = std.text.split(path_env, ":")
     for dir in dirs {
         if dir.is_empty() {
+            continue
+        }
+        // Deduplicate merged-/usr symlinked PATH dirs (e.g. `/bin` -> `/usr/bin`).
+        let canon_dir = try {
+            std.sys.Fs.resolve(dir)?
+        } catch {
+            _ => std.path.normalize(dir),
+        }
+        if !seen_dirs.insert(canon_dir) {
             continue
         }
         let entries = try { uv.list_dir_names(dir)? } catch { _ => [] }
@@ -1160,10 +1184,12 @@ priv fn discover_system_pythons(ctx: uv.cmd.Context, filter: Option<str>, mut se
             }
             if ver_opt is .Some(ver) {
                 if version_matches_filter(ver, filter) {
+                    let disp = format_symlink_display(full)
                     found.push(FoundPython {
                         key: managed_dir_name(ver),
                         version: ver,
                         path: full,
+                        display_path: disp,
                         managed: false,
                         dir: "",
                     })
@@ -1176,10 +1202,12 @@ priv fn discover_system_pythons(ctx: uv.cmd.Context, filter: Option<str>, mut se
     if maybe_venv is .Some(v) {
         if seen_paths.insert(v.python.clone()) {
             if version_matches_filter(v.python_version, filter) {
+                let disp = format_symlink_display(v.python)
                 found.push(FoundPython {
                     key: managed_dir_name(v.python_version),
                     version: v.python_version,
                     path: v.python,
+                    display_path: disp,
                     managed: false,
                     dir: "",
                 })
@@ -1257,7 +1285,7 @@ priv fn cmd_list(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
     let out = ""
     for p in pythons {
         out.push(pad_right(p.key, key_w + 4u64))
-        out.push(p.path)
+        out.push(p.display_path)
         out.push("\n")
     }
     uv.cmd.write_stdout(out)?
