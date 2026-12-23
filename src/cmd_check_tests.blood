@@ -1,0 +1,173 @@
+namespace uv.cmd_check_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn write_executable(path: str, body: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, body)?
+    let cmd: std.sys.Command = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    assert out.status == std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn ctx_for(argv: Vec<str>) -> uv.cmd.Context needs { std.sys.Env, std.sys.Fs } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    uv.cmd.Context.from_parsed(move parsed)
+}
+
+test "ty_candidates prefers the project venv and lists non-empty PATH entries" {
+    let cands: Vec<str> = uv.cmd_check.ty_candidates("/proj", Option.Some("/usr/bin::/opt/bin/"))
+    assert cands.len() == 3u64
+    assert cands[0] == "/proj/.venv/bin/ty"
+    assert cands[1] == "/usr/bin/ty"
+    assert cands[2] == "/opt/bin/ty"
+
+    let no_path: Vec<str> = uv.cmd_check.ty_candidates("/proj", Option.None)
+    assert no_path.len() == 1u64
+    assert no_path[0] == "/proj/.venv/bin/ty"
+
+    let no_project: Vec<str> = uv.cmd_check.ty_candidates("", Option.Some("/bin"))
+    assert no_project == ["/bin/ty"]
+}
+
+test "build_ty_argv adds check, --fix, and forwarded arguments" {
+    assert uv.cmd_check.build_ty_argv(uv.cmd_check.CheckOptions.default()) == ["check"]
+    let fix_only = uv.cmd_check.CheckOptions { fix: true, extra_args: [] }
+    assert uv.cmd_check.build_ty_argv(fix_only) == ["check", "--fix"]
+    let extra = uv.cmd_check.CheckOptions {
+        fix: true,
+        extra_args: ["--output-format", "json", "src"],
+    }
+    assert uv.cmd_check.build_ty_argv(extra) == ["check", "--fix", "--output-format", "json", "src"]
+}
+
+test "run executes fake project venv ty, forwards --fix, and returns its exit code" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv_check_project")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let bin: str = std.path.join(root, ".venv/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        uv.write_text_file(
+            std.path.join(root, "pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )?
+        let ty_script: str = "#!/bin/sh\necho \"fake-ty:$@\"\necho \"fake-ty-stderr\" >&2\nexit 7\n"
+        write_executable(std.path.join(bin, "ty"), ty_script)?
+
+        let empty_path: str = std.path.join(root, "empty-path")
+        std.sys.Fs.make_dir_all(empty_path)?
+        std.sys.Env.Test.set("PATH", empty_path)
+
+        let ctx = ctx_for(["--directory", root.clone(), "check", "--fix", "--", "--output-format", "json"])?
+        let rc: u8 = uv.cmd_check.run(ctx)?
+        assert rc == 7u8
+        let out = take_out()?
+        assert out == "fake-ty:check --fix --output-format json\n"
+        let err = take_err()?
+        assert err.contains("fake-ty-stderr")
+    }
+}
+
+test "run discovers ty on PATH when the project has no venv" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv_check_path")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let project_root: str = std.path.join(root, "project")
+        let bin: str = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(project_root)?
+        std.sys.Fs.make_dir_all(bin)?
+        uv.write_text_file(
+            std.path.join(project_root, "pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )?
+        write_executable(
+            std.path.join(bin, "ty"),
+            "#!/bin/sh\necho \"path-ty:$@\"\nexit 0\n",
+        )?
+        std.sys.Env.Test.set("PATH", bin)
+
+        let ctx = ctx_for(["--directory", project_root, "check"])?
+        assert uv.cmd_check.run(ctx)? == 0u8
+        let out = take_out()?
+        assert out == "path-ty:check\n"
+        let _ = take_err()?
+    }
+}
+
+test "run reports missing ty clearly and returns 1" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv_check_missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let project_root: str = std.path.join(root, "project")
+        let empty_path: str = std.path.join(root, "empty")
+        std.sys.Fs.make_dir_all(project_root)?
+        std.sys.Fs.make_dir_all(empty_path)?
+        uv.write_text_file(
+            std.path.join(project_root, "pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )?
+        std.sys.Env.Test.set("PATH", empty_path)
+
+        let ctx = ctx_for(["--directory", project_root, "check"])?
+        assert uv.cmd_check.run(ctx)? == 1u8
+        assert take_out()?.is_empty()
+        let err = take_err()?
+        assert err.contains("`ty` is not installed")
+        assert err.contains("uv tool install ty")
+    }
+}
+
+test "run without a project falls back to cwd and --no-project skips discovery" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv_check_noproj")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let bin: str = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        write_executable(std.path.join(bin, "ty"), "#!/bin/sh\necho \"noproj:$@\"\n")?
+        std.sys.Env.Test.set("PATH", bin)
+
+        let ctx = ctx_for(["--directory", root.clone(), "check", "--no-project"])?
+        assert uv.cmd_check.run(ctx)? == 0u8
+        assert take_out()? == "noproj:check\n"
+        let _ = take_err()?
+    }
+}

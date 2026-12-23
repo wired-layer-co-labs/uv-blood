@@ -1,0 +1,125 @@
+/// `uv check` — run the `ty` type checker for the project environment.
+///
+/// Behavior is intentionally predictable:
+/// - The project is discovered from `--project`/`cwd` (unless `--no-project`).
+/// - `ty` is discovered at `<project>/.venv/bin/ty` first, then on `PATH`.
+/// - No tool is downloaded or installed implicitly; when `ty` is missing we print a
+///   clear hint (`uv tool install ty` / add a dev dependency) and return exit code 1.
+/// - The project virtual environment is not synced here (`--no-sync` is accepted as a
+///   no-op); an existing `.venv` is used for `VIRTUAL_ENV`/`PATH` when running `ty`.
+/// - `ty check` is invoked from the project root with `--fix` when requested plus any
+///   arguments passed after `--`.
+namespace uv.cmd_check
+
+pub struct CheckOptions {
+    pub fix: bool,
+    pub extra_args: Vec<str>,
+}
+
+/// Default check options (no `--fix`, no extra arguments).
+pub fn CheckOptions.default() -> CheckOptions {
+    CheckOptions { fix: false, extra_args: [] }
+}
+
+/// Candidate `ty` executable paths in discovery order: project `.venv/bin/ty` first,
+/// then each non-empty `PATH` directory.
+pub fn ty_candidates(project_root: str, path_env: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if project_root.len() > 0 {
+        let venv = uv.venv.default_venv_path(project_root)
+        out.push(std.path.join(std.path.join(venv, "bin"), "ty"))
+    }
+    if path_env is .Some(path_text) {
+        for dir in path_text.split(":") {
+            if !dir.is_empty() {
+                out.push(std.path.join(dir, "ty"))
+            }
+        }
+    }
+    out
+}
+
+/// Find `ty` for `project_root`, preferring the project virtual environment then `PATH`.
+pub fn find_ty(project_root: str, path_env: Option<str>) -> Option<str> needs { std.sys.Fs } fails { uv.Error } {
+    for candidate in ty_candidates(project_root, path_env) {
+        if uv.file_exists(candidate.clone())? {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+/// Build the argument vector passed to `ty` (`check`, optional `--fix`, then extra args).
+pub fn build_ty_argv(options: CheckOptions) -> Vec<str> {
+    let argv: Vec<str> = []
+    argv.push("check".clone())
+    if options.fix {
+        argv.push("--fix".clone())
+    }
+    for arg in options.extra_args {
+        argv.push(arg.clone())
+    }
+    argv
+}
+
+/// Extract check options from the parsed command context.
+pub fn check_options_from_ctx(ctx: uv.cmd.Context) -> CheckOptions {
+    let extra_args: Vec<str> = []
+    for positional in ctx.args.positionals {
+        extra_args.push(positional.clone())
+    }
+    CheckOptions {
+        fix: ctx.args.has_option("--fix"),
+        extra_args,
+    }
+}
+
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let project_root: str = if ctx.args.has_option("--no-project") {
+        ctx.cwd.clone()
+    } else {
+        match uv.project.find_project(ctx.project_start_dir())? {
+            .Some(project) => project.root.clone(),
+            .None => ctx.cwd.clone(),
+        }
+    }
+
+    let path_env = uv.env_var("PATH")
+    let ty_path: str = match find_ty(project_root, path_env)? {
+        .Some(path) => path,
+        .None => {
+            uv.cmd.eprintln_err("error: `ty` is not installed in the project environment or on PATH")
+            uv.cmd.eprintln_err("hint: Install it with `uv tool install ty` or add `ty` as a development dependency")
+            return 1
+        },
+    }
+
+    let argv = build_ty_argv(check_options_from_ctx(ctx))
+    let cmd = std.sys.command(ty_path)
+    for arg in argv {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.in_dir(mut cmd, project_root.clone())
+
+    if uv.venv.detect_venv(project_root) is .Some(venv) {
+        cmd.env = .Some(uv.cmd.build_venv_env(venv))
+    }
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "failed to run `$p`: ${kind.message()}" },
+    }
+
+    if !out.stdout.is_empty() {
+        uv.cmd.write_stdout(out.stdout)?
+    }
+    if !out.stderr.is_empty() {
+        try {
+            std.sys.Stdio.write_err_bytes(out.stderr)?
+        } catch {
+            std.sys.IoError { .. } => {},
+        }
+    }
+    uv.cmd.exit_code_from_status(out.status)
+}
