@@ -1,0 +1,97 @@
+/// uv cache layout and size/clean/prune operations.
+namespace uv.cache;
+
+/// Handle to a uv cache root directory.
+@derive(std.Eq, std.Show)
+pub struct Cache {
+    pub root: str,
+}
+
+/// Default cache directory: `UV_CACHE_DIR`, else `$XDG_CACHE_HOME/uv`, else `$HOME/.cache/uv`.
+pub fn default_cache_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("UV_CACHE_DIR") {
+        .Some(v) => if v.len() > 0 { v } else { cache_dir_after_uv_env() },
+        .None => cache_dir_after_uv_env(),
+    }
+}
+
+priv fn cache_dir_after_uv_env() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(x) => if x.len() > 0 { std.path.join(x, "uv") } else { cache_dir_after_xdg() },
+        .None => cache_dir_after_xdg(),
+    }
+}
+
+priv fn cache_dir_after_xdg() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.len() > 0 { std.path.join(h, ".cache/uv") } else { ".cache/uv".clone() },
+        .None => ".cache/uv".clone(),
+    }
+}
+
+/// Opens a cache rooted at `root` without creating any directory.
+pub fn Cache.open(root: str) -> Cache {
+    Cache { root: root.clone() }
+}
+
+/// Opens the default cache directory from the environment.
+pub fn Cache.default() -> Cache needs { std.sys.Env } {
+    Cache.open(default_cache_dir())
+}
+
+/// Joins `rel` under the cache root without creating directories.
+pub fn Cache.path(c: Cache, rel: str) -> str {
+    std.path.join(c.root, rel)
+}
+
+/// Removes every cached entry, leaving an empty cache root directory.
+pub fn Cache.clean(c: Cache) needs { std.sys.Fs } fails { uv.Error } {
+    uv.remove_tree(c.root)?
+    if c.root.len() > 0 {
+        uv.make_dir_all(c.root)?
+    }
+}
+
+/// Removes downloaded distributions (the `wheels`/`sdists` trees) while keeping index metadata.
+pub fn Cache.prune(c: Cache) needs { std.sys.Fs } fails { uv.Error } {
+    uv.remove_tree(std.path.join(c.root, "wheels"))?
+    uv.remove_tree(std.path.join(c.root, "sdists"))?
+}
+
+/// Recursive size in bytes of the cache contents; a missing cache root is `0`.
+pub fn Cache.size(c: Cache) -> u64 needs { std.sys.Fs } fails { uv.Error } {
+    cache_path_size(c.root)?
+}
+
+priv fn cache_path_size(path: str) -> u64 needs { std.sys.Fs } fails { uv.Error } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot stat $p: ${kind.message()}" },
+    }
+    if !exists {
+        return 0
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot stat $p: ${kind.message()}" },
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(path)?
+        } catch {
+            std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot list $p: ${kind.message()}" },
+        }
+        let total: u64 = 0
+        for e in entries {
+            let child: str = std.path.join(path, e.name)
+            total += cache_path_size(child)?
+        }
+        total
+    } else if st.kind is std.sys.FileKind.File {
+        st.len
+    } else {
+        0
+    }
+}
