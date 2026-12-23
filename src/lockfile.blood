@@ -1,0 +1,308 @@
+/// uv.lock model, parser, and canonical renderer.
+namespace uv.lockfile
+
+@derive(std.Eq, std.Show)
+pub struct LockedFile {
+    pub url: str,
+    pub hash: Option<str>,
+    pub size: Option<u64>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockedPackage {
+    pub name: str,
+    pub version: str,
+    pub source: str,
+    pub dependencies: Vec<str>,
+    pub sdist: Option<LockedFile>,
+    pub wheels: Vec<LockedFile>,
+    pub requires_python: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Lockfile {
+    pub version: u64,
+    pub revision: u64,
+    pub requires_python: Option<str>,
+    pub packages: Vec<LockedPackage>,
+}
+
+priv fn normalize_name(name: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = name
+    let lower: str = "abcdefghijklmnopqrstuvwxyz"
+    let pending_sep: bool = false
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c == '-' || c == '_' || c == '.' {
+            if out.len() > 0u64 { pending_sep = true }
+        } else {
+            if pending_sep {
+                out.push("-")
+                pending_sep = false
+            }
+            if c >= 'A' && c <= 'Z' {
+                let idx: u64 = (c - 'A').to_u64()
+                out.push(lower[idx..idx + 1u64])
+            } else {
+                out.push(name[i..i + 1u64])
+            }
+        }
+    }
+    out
+}
+
+priv fn value_as_str(v: toml.Value, what: str) -> str fails { uv.Error } {
+    if v is toml.Value.Str { v: s } {
+        s.clone()
+    } else {
+        fail uv.Error { message: "${what} must be a string" }
+    }
+}
+
+priv fn value_as_u64(v: toml.Value, what: str) -> u64 fails { uv.Error } {
+    if v is toml.Value.Int { v: n } {
+        if n < 0i64 {
+            fail uv.Error { message: "${what} must not be negative" }
+        }
+        n.to_u64()
+    } else {
+        fail uv.Error { message: "${what} must be an integer" }
+    }
+}
+
+priv fn as_table(v: toml.Value, what: str) -> toml.Value fails { uv.Error } {
+    if v is toml.Value.Table { .. } {
+        v.clone()
+    } else {
+        fail uv.Error { message: "${what} must be a table" }
+    }
+}
+
+priv fn as_array(v: toml.Value, what: str) -> Vec<toml.Value> fails { uv.Error } {
+    if v is toml.Value.Array { items } {
+        items.clone()
+    } else {
+        fail uv.Error { message: "${what} must be an array" }
+    }
+}
+
+priv fn optional_str_field(tbl: toml.Value, field: str, what: str) -> Option<str> fails { uv.Error } {
+    match tbl.get(field) {
+        .Some(v) => .Some(value_as_str(v, "${what}.${field}")?),
+        .None => .None,
+    }
+}
+
+priv fn required_str_field(tbl: toml.Value, field: str, what: str) -> str fails { uv.Error } {
+    match tbl.get(field) {
+        .Some(v) => value_as_str(v, "${what}.${field}")?,
+        .None => fail uv.Error { message: "${what}.${field} is required" },
+    }
+}
+
+priv fn optional_u64_field(tbl: toml.Value, field: str, what: str) -> Option<u64> fails { uv.Error } {
+    match tbl.get(field) {
+        .Some(v) => .Some(value_as_u64(v, "${what}.${field}")?),
+        .None => .None,
+    }
+}
+
+priv fn parse_locked_file(v: toml.Value, what: str) -> LockedFile fails { uv.Error } {
+    let tbl = as_table(v, what)?
+    let url_opt = optional_str_field(tbl, "url", what)?
+    let url: str = url_opt ?? ""
+    let hash: Option<str> = optional_str_field(tbl, "hash", what)?
+    let size: Option<u64> = optional_u64_field(tbl, "size", what)?
+    LockedFile { url, hash, size }
+}
+
+priv fn parse_package(v: toml.Value, idx: u64) -> LockedPackage fails { uv.Error } {
+    let what: str = "package[${idx}]"
+    let tbl = as_table(v, what)?
+    let raw_name = required_str_field(tbl, "name", what)?
+    let name = normalize_name(raw_name)
+    let version = required_str_field(tbl, "version", what)?
+
+    let source: str = ""
+    match tbl.get("source") {
+        .Some(sv) => {
+            let stbl = as_table(sv, "${what}.source")?
+            match stbl.get("registry") {
+                .Some(rv) => source = value_as_str(rv, "${what}.source.registry")?,
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    let requires_python: Option<str> = optional_str_field(tbl, "requires-python", what)?
+
+    let dependencies: Vec<str> = []
+    match tbl.get("dependencies") {
+        .Some(dv) => {
+            let items = as_array(dv, "${what}.dependencies")?
+            let di: u64 = 0u64
+            for item in items {
+                let dwhat: str = "${what}.dependencies[${di}]"
+                let dtbl = as_table(item, dwhat)?
+                let dname = required_str_field(dtbl, "name", dwhat)?
+                dependencies.push(normalize_name(dname))
+                di += 1u64
+            }
+        },
+        .None => {},
+    }
+
+    let sdist: Option<LockedFile> = .None
+    match tbl.get("sdist") {
+        .Some(sv) => sdist = .Some(parse_locked_file(sv, "${what}.sdist")?),
+        .None => {},
+    }
+
+    let wheels: Vec<LockedFile> = []
+    match tbl.get("wheels") {
+        .Some(wv) => {
+            let items = as_array(wv, "${what}.wheels")?
+            let wi: u64 = 0u64
+            for item in items {
+                wheels.push(parse_locked_file(item, "${what}.wheels[${wi}]")?)
+                wi += 1u64
+            }
+        },
+        .None => {},
+    }
+
+    LockedPackage { name, version, source, dependencies, sdist, wheels, requires_python }
+}
+
+pub fn parse_lockfile(text: str) -> Lockfile fails { uv.Error } {
+    let root_val: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg } => fail uv.Error {
+            message: "invalid TOML in uv.lock at line ${line}, column ${col}: ${msg}",
+        },
+    }
+    let root = as_table(root_val, "lockfile")?
+
+    let version_opt = optional_u64_field(root, "version", "lockfile")?
+    let version: u64 = version_opt ?? 1u64
+    let revision_opt = optional_u64_field(root, "revision", "lockfile")?
+    let revision: u64 = revision_opt ?? 3u64
+    let requires_python: Option<str> = optional_str_field(root, "requires-python", "lockfile")?
+
+    let packages: Vec<LockedPackage> = []
+    match root.get("package") {
+        .Some(pv) => {
+            let items = as_array(pv, "lockfile.package")?
+            let pi: u64 = 0u64
+            for item in items {
+                packages.push(parse_package(item, pi)?)
+                pi += 1u64
+            }
+        },
+        .None => {},
+    }
+
+    Lockfile { version, revision, requires_python, packages }
+}
+
+priv fn render_locked_file_entry(mut out: str, f: LockedFile) {
+    out.push("{ url = ")
+    out.push(toml.format_toml_string(f.url))
+    if f.hash is .Some(h) {
+        out.push(", hash = ")
+        out.push(toml.format_toml_string(h))
+    }
+    if f.size is .Some(n) {
+        out.push(", size = ")
+        out.push_u64(n)
+    }
+    out.push(" }")
+}
+
+priv fn render_package(mut out: str, p: LockedPackage) {
+    out.push("[[package]]\nname = ")
+    out.push(toml.format_toml_string(p.name))
+    out.push("\nversion = ")
+    out.push(toml.format_toml_string(p.version))
+    out.push("\nsource = { ")
+    if p.source.len() == 0u64 {
+        out.push("virtual = \".\"")
+    } else {
+        out.push("registry = ")
+        out.push(toml.format_toml_string(p.source))
+    }
+    out.push(" }\n")
+
+    if p.requires_python is .Some(rp) {
+        out.push("requires-python = ")
+        out.push(toml.format_toml_string(rp))
+        out.push("\n")
+    }
+
+    if p.dependencies.len() > 0u64 {
+        out.push("dependencies = [\n")
+        for i in 0..p.dependencies.len() {
+            out.push("    { name = ")
+            out.push(toml.format_toml_string(p.dependencies[i]))
+            out.push(" },\n")
+        }
+        out.push("]\n")
+    }
+
+    if p.sdist is .Some(sf) {
+        out.push("sdist = ")
+        render_locked_file_entry(mut out, sf)
+        out.push("\n")
+    }
+
+    if p.wheels.len() > 0u64 {
+        out.push("wheels = [\n")
+        for i in 0..p.wheels.len() {
+            out.push("    ")
+            render_locked_file_entry(mut out, p.wheels[i])
+            out.push(",\n")
+        }
+        out.push("]\n")
+    }
+}
+
+pub fn render_lockfile(l: Lockfile) -> str {
+    let out: str = ""
+    out.push("version = ")
+    out.push_u64(l.version)
+    out.push("\nrevision = ")
+    out.push_u64(l.revision)
+    out.push("\n")
+    if l.requires_python is .Some(rp) {
+        out.push("requires-python = ")
+        out.push(toml.format_toml_string(rp))
+        out.push("\n")
+    }
+    for i in 0..l.packages.len() {
+        out.push("\n")
+        render_package(mut out, l.packages[i])
+    }
+    out
+}
+
+pub fn Lockfile.find(l: Lockfile, name: str) -> Option<u64> {
+    let target = normalize_name(name)
+    for i in 0..l.packages.len() {
+        if normalize_name(l.packages[i].name) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Lockfile.root_package(l: Lockfile) -> Option<u64> {
+    for i in 0..l.packages.len() {
+        if l.packages[i].source.len() == 0u64 {
+            return .Some(i)
+        }
+    }
+    .None
+}

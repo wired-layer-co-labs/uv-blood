@@ -1,0 +1,284 @@
+/// Tests for the uv.lock model, parser, renderer, and lookup helpers.
+namespace uv.lockfile_tests
+
+priv fn parse_fails(text: str) -> bool {
+    try {
+        let _ = uv.lockfile.parse_lockfile(text)?
+        false
+    } catch {
+        uv.Error { .. } => true,
+    }
+}
+
+test "parse realistic uv.lock with root, requests, urllib3, and certifi" {
+    let text: str = r#"version = 1
+revision = 3
+requires-python = ">=3.11"
+
+[[package]]
+name = "my_project"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "Requests" },
+    { name = "urllib3", marker = "python_version >= '3.10'" },
+    { name = "certifi", extra = "secure" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "Requests", specifier = ">=2.31" }]
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+requires-python = ">=3.8"
+dependencies = [
+    { name = "certifi" },
+    { name = "urllib3" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/requests-2.31.0.tar.gz", hash = "sha256:abc123", size = 56789 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/requests-2.31.0-py3-none-any.whl", hash = "sha256:def456", size = 62345, upload-time = "2024-01-01T00:00:00Z" },
+]
+
+[[package]]
+name = "urllib3"
+version = "2.3.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/urllib3-2.3.0.tar.gz", size = 307268 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/urllib3-2.3.0-py3-none-any.whl", hash = "sha256:111aaa", size = 128369 },
+    { url = "https://files.pythonhosted.org/packages/urllib3-2.3.0.tar.gz" },
+]
+
+[[package]]
+name = "Certifi"
+version = "2024.12.14"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/certifi-2024.12.14-py3-none-any.whl", hash = "sha256:222bbb", size = 164927 },
+]
+"#
+    let lock = uv.lockfile.parse_lockfile(text)?
+    assert lock.version == 1u64
+    assert lock.revision == 3u64
+    assert lock.requires_python is .Some(rp) && rp == ">=3.11"
+    assert lock.packages.len() == 4u64
+
+    let root = lock.packages[0]
+    assert root.name == "my-project"
+    assert root.version == "0.1.0"
+    assert root.source == ""
+    assert root.dependencies == ["requests", "urllib3", "certifi"]
+    assert root.sdist is .None
+    assert root.wheels.len() == 0u64
+    assert root.requires_python is .None
+
+    let requests = lock.packages[1]
+    assert requests.name == "requests"
+    assert requests.version == "2.31.0"
+    assert requests.source == "https://pypi.org/simple"
+    assert requests.requires_python is .Some(rp2) && rp2 == ">=3.8"
+    assert requests.dependencies == ["certifi", "urllib3"]
+    assert requests.sdist is .Some(rs) && rs.url == "https://files.pythonhosted.org/packages/requests-2.31.0.tar.gz" && rs.hash is .Some(rh) && rh == "sha256:abc123" && rs.size is .Some(rsize) && rsize == 56789u64
+    assert requests.wheels.len() == 1u64
+    let rw = requests.wheels[0]
+    assert rw.url == "https://files.pythonhosted.org/packages/requests-2.31.0-py3-none-any.whl"
+    assert rw.hash is .Some(rwh) && rwh == "sha256:def456"
+    assert rw.size is .Some(rwsize) && rwsize == 62345u64
+
+    let urllib3 = lock.packages[2]
+    assert urllib3.name == "urllib3"
+    assert urllib3.source == "https://pypi.org/simple"
+    assert urllib3.dependencies.len() == 0u64
+    assert urllib3.sdist is .Some(us) && us.url == "https://files.pythonhosted.org/packages/urllib3-2.3.0.tar.gz" && us.hash is .None && us.size is .Some(ussize) && ussize == 307268u64
+    assert urllib3.wheels.len() == 2u64
+    let uw0 = urllib3.wheels[0]
+    assert uw0.hash is .Some(h0) && h0 == "sha256:111aaa"
+    assert uw0.size is .Some(s0) && s0 == 128369u64
+    let uw1 = urllib3.wheels[1]
+    assert uw1.hash is .None
+    assert uw1.size is .None
+
+    let certifi = lock.packages[3]
+    assert certifi.name == "certifi"
+    assert certifi.sdist is .None
+    assert certifi.wheels.len() == 1u64
+    let cw = certifi.wheels[0]
+    assert cw.hash is .Some(ch) && ch == "sha256:222bbb"
+    assert cw.size is .Some(csize) && csize == 164927u64
+
+    let rendered = uv.lockfile.render_lockfile(lock)
+    let reparsed = uv.lockfile.parse_lockfile(rendered)?
+    assert reparsed == lock
+    assert uv.lockfile.render_lockfile(reparsed) == rendered
+    assert rendered.starts_with(r#"version = 1
+revision = 3
+requires-python = ">=3.11"
+
+[[package]]
+name = "my-project""#)
+}
+
+test "parse tolerates missing optional fields and partial wheel entries" {
+    let text: str = r#"version = 1
+
+[[package]]
+name = "Demo_Pkg"
+version = "1.0"
+wheels = [
+    { url = "https://example.com/a.whl" },
+    { hash = "sha256:abc" },
+    {},
+]
+"#
+    let lock = uv.lockfile.parse_lockfile(text)?
+    assert lock.version == 1u64
+    assert lock.revision == 3u64
+    assert lock.requires_python is .None
+    assert lock.packages.len() == 1u64
+    let p = lock.packages[0]
+    assert p.name == "demo-pkg"
+    assert p.version == "1.0"
+    assert p.source == ""
+    assert p.dependencies.len() == 0u64
+    assert p.sdist is .None
+    assert p.requires_python is .None
+    assert p.wheels.len() == 3u64
+    assert p.wheels[0].url == "https://example.com/a.whl"
+    assert p.wheels[0].hash is .None
+    assert p.wheels[0].size is .None
+    assert p.wheels[1].url == ""
+    assert p.wheels[1].hash is .Some(h) && h == "sha256:abc"
+    assert p.wheels[1].size is .None
+    assert p.wheels[2].url == ""
+    assert p.wheels[2].hash is .None
+    assert p.wheels[2].size is .None
+}
+
+test "render produces canonical TOML and round-trips all data including URL escapes" {
+    let tricky_url: str = "https://example.com/a\"b\\c.whl?x=1&y=2"
+    let lock = uv.lockfile.Lockfile {
+        version: 1u64,
+        revision: 3u64,
+        requires_python: .Some(">=3.10"),
+        packages: [
+            uv.lockfile.LockedPackage {
+                name: "demo",
+                version: "0.1.0",
+                source: "",
+                dependencies: ["requests"],
+                sdist: .None,
+                wheels: [],
+                requires_python: .None,
+            },
+            uv.lockfile.LockedPackage {
+                name: "requests",
+                version: "2.31.0",
+                source: "https://pypi.org/simple",
+                dependencies: ["certifi", "urllib3"],
+                sdist: .Some(uv.lockfile.LockedFile {
+                    url: "https://example.com/requests.tar.gz",
+                    hash: .Some("sha256:aaa"),
+                    size: .Some(100u64),
+                }),
+                wheels: [
+                    uv.lockfile.LockedFile {
+                        url: tricky_url,
+                        hash: .Some("sha256:bbb"),
+                        size: .None,
+                    },
+                    uv.lockfile.LockedFile {
+                        url: "https://example.com/plain.whl",
+                        hash: .None,
+                        size: .Some(200u64),
+                    },
+                ],
+                requires_python: .Some(">=3.8"),
+            },
+        ],
+    }
+    let rendered = uv.lockfile.render_lockfile(lock)
+    let expected: str = r#"version = 1
+revision = 3
+requires-python = ">=3.10"
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "requests" },
+]
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+requires-python = ">=3.8"
+dependencies = [
+    { name = "certifi" },
+    { name = "urllib3" },
+]
+sdist = { url = "https://example.com/requests.tar.gz", hash = "sha256:aaa", size = 100 }
+wheels = [
+    { url = "https://example.com/a\"b\\c.whl?x=1&y=2", hash = "sha256:bbb" },
+    { url = "https://example.com/plain.whl", size = 200 },
+]
+"#
+    assert rendered == expected
+    assert rendered.ends_with("]\n")
+    assert uv.lockfile.parse_lockfile(rendered)? == lock
+}
+
+test "find normalizes names and root_package finds the first empty source" {
+    let text: str = r#"version = 1
+revision = 3
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "my_project"
+version = "0.1.0"
+source = { editable = "." }
+
+[[package]]
+name = "other.virtual"
+version = "0.2.0"
+source = { virtual = "." }
+"#
+    let lock = uv.lockfile.parse_lockfile(text)?
+    assert lock.find("requests") is .Some(i0) && i0 == 0u64
+    assert lock.find("Requests") is .Some(i1) && i1 == 0u64
+    assert lock.find("my-project") is .Some(i2) && i2 == 1u64
+    assert lock.find("MY_PROJECT") is .Some(i3) && i3 == 1u64
+    assert lock.find("other-v1") is .None
+    assert lock.find("missing") is .None
+    assert lock.root_package() is .Some(r) && r == 1u64
+
+    let registry_only: str = r#"version = 1
+revision = 3
+
+[[package]]
+name = "certifi"
+version = "2024.12.14"
+source = { registry = "https://pypi.org/simple" }
+"#
+    let only = uv.lockfile.parse_lockfile(registry_only)?
+    assert only.root_package() is .None
+}
+
+test "malformed TOML and invalid lockfile shapes fail uv.Error" {
+    assert parse_fails("version = [")
+    assert parse_fails("[[package]]\nname = \"x\"\nversion =")
+    assert parse_fails("version = \"one\"")
+    assert parse_fails("version = -1")
+    assert parse_fails("[[package]]\nname = 5\nversion = \"1\"")
+    assert parse_fails("[[package]]\nname = \"x\"\nversion = \"1\"\nsource = \"nope\"")
+    assert parse_fails("package = \"nope\"")
+    assert parse_fails("[[package]]\nname = \"x\"")
+}
