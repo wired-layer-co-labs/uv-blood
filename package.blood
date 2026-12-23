@@ -1,6 +1,7 @@
 /// uv-blood: a rewrite of uv (the Python package and project manager) in Blood.
 Package {
     name: "uv"
+    version: "0.13.6"
     src: "src"
     entry: "uv.main"
     deps: [
