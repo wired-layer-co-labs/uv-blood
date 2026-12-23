@@ -1,0 +1,860 @@
+/// PEP 518/517 source builds: parse build-system, extract sdists safely, create isolated
+/// build environments, and run build backends to produce wheels.
+namespace uv.source_build
+
+@derive(std.Eq, std.Show)
+pub struct BuildSystem {
+    pub r#requires: Vec<str>,
+    pub backend: str,
+    pub backend_path: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BuiltWheel {
+    pub wheel_path: str,
+    pub metadata: uv.metadata.DistMetadata,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BuiltSdist {
+    pub sdist_path: str,
+    pub metadata: uv.metadata.DistMetadata,
+}
+
+priv const DEFAULT_BACKEND: str = "setuptools.build_meta:__legacy__"
+priv const DEFAULT_REQUIRES: str = "setuptools>=40.8.0"
+priv const HOOK_TIMEOUT_NS: u64 = 600u64 * 1000000000u64
+priv const BUILD_ENV_SCHEMA: str = "uv-build-env-v1"
+
+priv struct SdistEntry {
+    rel: str,
+    data: Vec<u8>,
+    kind: tar.Kind,
+}
+
+priv fn parse_toml(text: str, context: str) -> toml.Value fails { uv.Error } {
+    try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail uv.Error {
+            message: "invalid TOML in $context at line $line, column $col: $msg",
+        },
+    }
+}
+
+/// Parses `[build-system]` from a `pyproject.toml`, applying PEP 518 defaults when the table is absent.
+pub fn parse_build_system(pyproject_text: str) -> BuildSystem fails { uv.Error } {
+    let doc = parse_toml(pyproject_text, "pyproject.toml")?
+    let reqs: Vec<str> = []
+    let backend: str = DEFAULT_BACKEND.clone()
+    let backend_path: Option<str> = .None
+
+    match doc.get_table("build-system") {
+        .None => {
+            reqs.push(DEFAULT_REQUIRES.clone())
+        },
+        .Some(bs) => {
+            match bs.get_array("requires") {
+                .None => {},
+                .Some(items) => {
+                    for item in move items {
+                        match move item {
+                            .Str { v } => reqs.push(v),
+                            _ => fail uv.Error { message: "[build-system].requires entries must be strings" },
+                        }
+                    }
+                },
+            }
+            match bs.get_str("build-backend") {
+                .Some(name) => {
+                    if !name.is_empty() {
+                        backend = name.clone()
+                    }
+                },
+                .None => {},
+            }
+            match bs.get_array("backend-path") {
+                .None => {},
+                .Some(items) => {
+                    let paths: Vec<str> = []
+                    for item in move items {
+                        match move item {
+                            .Str { v } => {
+                                if !v.is_empty() {
+                                    paths.push(v)
+                                }
+                            },
+                            _ => fail uv.Error { message: "[build-system].backend-path entries must be strings" },
+                        }
+                    }
+                    if !paths.is_empty() {
+                        backend_path = .Some(std.text.join(paths, ":"))
+                    }
+                },
+            }
+        },
+    }
+
+    BuildSystem {
+        r#requires: reqs,
+        backend,
+        backend_path,
+    }
+}
+
+priv fn bytes_to_text(data: [u8], context: str) -> str fails { uv.Error } {
+    try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { at } => fail uv.Error { message: "$context is not valid UTF-8 at byte $at" },
+    }
+}
+
+priv fn make_parent_dir(path: str) needs { std.sys.Fs } fails { uv.Error } {
+    match try { Option.Some(std.path.parent(path)?) } catch { NotFound => .None } {
+        .Some(parent) => {
+            if !parent.is_empty() {
+                uv.make_dir_all(parent)?
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Validates and normalizes an archive entry path to a clean relative POSIX path.
+pub fn validate_sdist_path(raw: str) -> str fails { uv.Error } {
+    let b: [u8] = raw
+    let len: u64 = b.len()
+    if len == 0u64 {
+        fail uv.Error { message: "invalid sdist entry path: empty path" }
+    }
+    if b[0u64] == 47u8 {
+        fail uv.Error { message: "invalid sdist entry path '$raw': absolute path is not allowed" }
+    }
+    if len >= 2u64 && is_ascii_alpha(b[0u64]) && b[1u64] == 58u8 {
+        fail uv.Error { message: "invalid sdist entry path '$raw': drive prefix is not allowed" }
+    }
+    for i in 0u64..len {
+        let ch: u8 = b[i]
+        if ch == 0u8 {
+            fail uv.Error { message: "invalid sdist entry path: contains NUL byte" }
+        }
+        if ch == 92u8 {
+            fail uv.Error { message: "invalid sdist entry path '$raw': backslash is not allowed" }
+        }
+    }
+    let parts: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i == len || b[i] == 47u8 {
+            let seg: view str = raw[start..i]
+            if seg == ".." {
+                fail uv.Error { message: "invalid sdist entry path '$raw': parent traversal is not allowed" }
+            }
+            if !seg.is_empty() && seg != "." {
+                parts.push(seg.to_owned())
+            }
+            start = i + 1u64
+        }
+        if i == len {
+            break ()
+        }
+        continue(i + 1u64)
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn is_ascii_alpha(ch: u8) -> bool {
+    (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+}
+
+priv fn read_sdist_tar(sdist_path: str) -> Vec<SdistEntry> needs { std.sys.Fs } fails { uv.Error } {
+    let raw = uv.read_bytes_file(sdist_path)?
+    let tar_bytes = try {
+        std.compress.gzip.decompress(raw.view_of(), std.u64.MAX)?
+    } catch {
+        e => fail uv.Error { message: "cannot decompress sdist `$sdist_path`: $e" },
+    }
+    let r = tar.Reader.new()
+    r.push(tar_bytes.view_of())
+    r.finish()
+    let entries: Vec<SdistEntry> = []
+    let cur_path = ""
+    let cur_kind: tar.Kind = tar.Kind.Regular
+    let cur_data: Vec<u8> = []
+    let done = false
+    while !done {
+        let step = try {
+            r.next()?
+        } catch {
+            e => fail uv.Error { message: "cannot read sdist tar `$sdist_path`: $e" },
+        }
+        match step {
+            .Entry { header } => {
+                let clean = validate_sdist_path(header.path)?
+                cur_path = clean
+                cur_kind = header.kind
+                cur_data.clear()
+            },
+            .Data { at, len } => {
+                let view: [u8] = r.buffer()
+                cur_data.push_bytes(view[at..at + len])
+            },
+            .EntryEnd => {
+                if !cur_path.is_empty() {
+                    entries.push(SdistEntry {
+                        rel: cur_path.clone(),
+                        data: cur_data.clone(),
+                        kind: cur_kind,
+                    })
+                }
+            },
+            .End => done = true,
+            .NeedMore => {
+                fail uv.Error { message: "truncated sdist tar `$sdist_path`" }
+            },
+        }
+    }
+    entries
+}
+
+priv fn root_prefix(entries: Vec<SdistEntry>) -> str {
+    let candidate = ""
+    let have_candidate = false
+    for e in entries {
+        if e.rel.is_empty() {
+            continue
+        }
+        let parts = e.rel.split("/")
+        candidate = parts[0].clone()
+        have_candidate = true
+        break
+    }
+    if !have_candidate || candidate.is_empty() {
+        return ""
+    }
+    for e in entries {
+        if e.rel.is_empty() || e.rel == candidate || e.rel.starts_with("${candidate}/") {
+            continue
+        }
+        return ""
+    }
+    candidate
+}
+
+priv fn strip_prefix(rel: str, prefix: str) -> str {
+    if prefix.is_empty() {
+        return rel.clone()
+    }
+    if rel == prefix {
+        return ""
+    }
+    if rel.starts_with("${prefix}/") {
+        return rel[prefix.len() + 1u64..rel.len()].clone()
+    }
+    rel.clone()
+}
+
+/// Safely extracts an sdist `.tar.gz` into `dest_dir`, stripping the single top-level directory.
+/// Rejects absolute paths, `..`, backslashes, NUL bytes, and symbolic/hard links.
+pub fn extract_sdist(sdist_path: str, dest_dir: str) -> () needs { std.sys.Fs } fails { uv.Error } {
+    let entries = read_sdist_tar(sdist_path)?
+    let prefix = root_prefix(entries)
+    if uv.file_exists(dest_dir)? {
+        uv.remove_tree(dest_dir)?
+    }
+    uv.make_dir_all(dest_dir)?
+    let norm_base: str = std.path.normalize(dest_dir)
+    for e in entries {
+        let rel = strip_prefix(e.rel, prefix)
+        if rel.is_empty() {
+            continue
+        }
+        let dest: str = std.path.join(dest_dir, rel)
+        let norm_dest: str = std.path.normalize(dest)
+        if norm_dest != norm_base && !std.path.is_under_in(std.path.PathFlavor.Posix, norm_dest, norm_base) {
+            fail uv.Error { message: "refusing to extract outside target directory: $rel" }
+        }
+        match e.kind {
+            .Directory => {
+                uv.make_dir_all(dest)?
+            },
+            .Regular => {
+                make_parent_dir(dest)?
+                uv.write_bytes_file(dest, e.data)?
+            },
+            _ => {
+                fail uv.Error { message: "sdist `$sdist_path` contains unsupported link entry `$rel`" }
+            },
+        }
+    }
+}
+
+priv fn str_array(project: toml.Value, key: str, label: str) -> Vec<str> fails { uv.Error } {
+    match project.get_array(key) {
+        .None => [],
+        .Some(items) => {
+            let out: Vec<str> = []
+            for item in move items {
+                match move item {
+                    .Str { v } => out.push(v),
+                    _ => fail uv.Error { message: "$label entries must be strings" },
+                }
+            }
+            out
+        },
+    }
+}
+
+priv fn semicolon_index(text: str) -> Option<u64> {
+    for i in 0u64..text.len() {
+        if text.byte(i) == 59u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn metadata_from_pyproject_text(text: str, context: str) -> uv.metadata.DistMetadata fails { uv.Error } {
+    let doc = parse_toml(text, context)?
+    let project = match doc.get_table("project") {
+        .Some(p) => p,
+        .None => fail uv.Error { message: "missing [project] table in $context" },
+    }
+    let raw_name = match project.get_str("name") {
+        .Some(n) if !n.is_empty() => n.clone(),
+        _ => fail uv.Error { message: "missing [project].name in $context" },
+    }
+    let version = match project.get_str("version") {
+        .Some(v) if !v.is_empty() => v.clone(),
+        _ => fail uv.Error { message: "missing [project].version in $context (PKG-INFO required for dynamic metadata)" },
+    }
+    let requires_python = project.get_str("requires-python")
+    let requires_dist: Vec<str> = []
+    for dep in str_array(project, "dependencies", "[project].dependencies")? {
+        requires_dist.push(dep.clone())
+    }
+    let provides_extras: Vec<str> = []
+    match project.get_table("optional-dependencies") {
+        .None => {},
+        .Some(table) => match table {
+            .Table { entries } => {
+                for e in entries {
+                    let key = e.key.clone()
+                    let val = e.value.clone()
+                    let extra = uv.pep508.normalize_name(key)
+                    if !provides_extras.contains(extra.clone()) {
+                        provides_extras.push(extra.clone())
+                    }
+                    match move val {
+                        .Array { items } => {
+                            for item in move items {
+                                match move item {
+                                    .Str { v } => {
+                                        let dep = v.clone()
+                                        match semicolon_index(dep.clone()) {
+                                            .Some(at) => {
+                                                let req = dep[0u64..at].trim()
+                                                let marker = dep[at + 1u64..dep.len()].trim()
+                                                requires_dist.push("$req ; ($marker) and extra == '$extra'")
+                                            },
+                                            .None => requires_dist.push("$dep ; extra == '$extra'"),
+                                        }
+                                    },
+                                    _ => fail uv.Error { message: "[project].optional-dependencies.$extra entries must be strings" },
+                                }
+                            }
+                        },
+                        _ => fail uv.Error { message: "[project].optional-dependencies.$extra must be an array of strings" },
+                    }
+                }
+            },
+            _ => fail uv.Error { message: "[project].optional-dependencies must be a table" },
+        },
+    }
+    uv.metadata.DistMetadata {
+        name: uv.pep508.normalize_name(raw_name),
+        version,
+        requires_python,
+        requires_dist,
+        provides_extras,
+    }
+}
+
+/// Reads distribution metadata from an sdist's `PKG-INFO`, falling back to `pyproject.toml`.
+pub fn read_sdist_metadata(sdist_path: str) -> uv.metadata.DistMetadata needs { std.sys.Fs } fails { uv.Error } {
+    let entries = read_sdist_tar(sdist_path)?
+    let prefix = root_prefix(entries)
+    let pkg_info: Option<Vec<u8>> = .None
+    let pyproject: Option<Vec<u8>> = .None
+    for e in entries {
+        if e.kind is tar.Kind.Regular {
+            let rel = strip_prefix(e.rel, prefix)
+            if rel == "PKG-INFO" && pkg_info is .None {
+                pkg_info = .Some(e.data.clone())
+            } else if rel == "pyproject.toml" && pyproject is .None {
+                pyproject = .Some(e.data.clone())
+            }
+        }
+    }
+    match pkg_info {
+        .Some(data) => {
+            let text = bytes_to_text(data.view_of(), "sdist `$sdist_path` PKG-INFO")?
+            uv.metadata.parse_metadata(text)?
+        },
+        .None => match pyproject {
+            .Some(data) => {
+                let text = bytes_to_text(data.view_of(), "sdist `$sdist_path` pyproject.toml")?
+                metadata_from_pyproject_text(text, "${sdist_path}:pyproject.toml")?
+            },
+            .None => fail uv.Error { message: "sdist `$sdist_path` has no PKG-INFO or pyproject.toml metadata" },
+        },
+    }
+}
+
+priv fn default_build_index_url() -> str needs { std.sys.Env } {
+    match uv.env_var("UV_INDEX_URL") {
+        .Some(u) => if !u.is_empty() { u } else { uv.index.default_index_url() },
+        .None => uv.index.default_index_url(),
+    }
+}
+
+priv fn hash_prefix(hex: str, max_len: u64) -> str {
+    if hex.len() > max_len {
+        hex[0u64..max_len].clone()
+    } else {
+        hex
+    }
+}
+
+priv fn build_env_hash(python_version: str, reqs: Vec<str>) -> str {
+    let material: str = "$BUILD_ENV_SCHEMA\npython=$python_version\n"
+    for r in reqs {
+        material.push("req=$r\n")
+    }
+    let hex = uv.index.sha256_hex(std.bytes.of_str(material))
+    hash_prefix(hex, 24u64)
+}
+
+priv fn build_venv_env(venv: uv.venv.Venv) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = []
+    let saw_path = false
+    for pair in vars {
+        let k = pair.0
+        let v = pair.1
+        if k == "VIRTUAL_ENV" || k == "PYTHONHOME" {
+            continue
+        }
+        if k == "PATH" {
+            saw_path = true
+            let entry = "PATH="
+            entry.push(venv.bin_dir)
+            if !v.is_empty() {
+                entry.push(":")
+                entry.push(v)
+            }
+            out.push(move entry)
+        } else {
+            let entry = k.clone()
+            entry.push("=")
+            entry.push(v)
+            out.push(move entry)
+        }
+    }
+    if !saw_path {
+        let entry = "PATH="
+        entry.push(venv.bin_dir)
+        out.push(move entry)
+    }
+    let venv_entry = "VIRTUAL_ENV="
+    venv_entry.push(venv.root)
+    out.push(move venv_entry)
+    out.push("PYTHONNOUSERSITE=1")
+    out
+}
+
+priv fn best_wheel_idx(files: Vec<uv.index.FileEntry>, supported: Vec<uv.tags.Tag>) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_rank: u64 = 0
+    let best_yanked_idx: Option<u64> = .None
+    let best_yanked_rank: u64 = 0
+    for fi in 0u64..files.len() {
+        let f = files[fi].clone()
+        if !uv.tags.is_wheel_filename(f.filename) {
+            continue
+        }
+        if uv.tags.wheel_rank(f.filename, supported) is .Some(rank) {
+            if !f.yanked {
+                if best_idx.is_none() || rank < best_rank {
+                    best_idx = .Some(fi)
+                    best_rank = rank
+                }
+            } else if best_yanked_idx.is_none() || rank < best_yanked_rank {
+                best_yanked_idx = .Some(fi)
+                best_yanked_rank = rank
+            }
+        }
+    }
+    if best_idx is .Some(_) {
+        best_idx
+    } else {
+        best_yanked_idx
+    }
+}
+
+priv fn install_requirements_into(
+    venv: uv.venv.Venv,
+    req_texts: Vec<str>,
+    cache_root: str,
+    offline: bool,
+    index_url: str,
+) needs { http.Client, std.sys.Fs } fails { uv.Error } {
+    if req_texts.is_empty() {
+        return ()
+    }
+    let reqs: Vec<uv.pep508.Requirement> = []
+    for raw in req_texts {
+        reqs.push(uv.pep508.Requirement.parse(raw.clone())?)
+    }
+    let opts = uv.resolver.ResolveOptions {
+        index_url: index_url.clone(),
+        cache_root: cache_root.clone(),
+        offline,
+        python_full_version: venv.python_version.clone(),
+        allow_prereleases: false,
+        root_extras: [],
+    }
+    let res = uv.resolver.resolve(reqs, opts)?
+    let supported = uv.tags.supported_tags_host(venv.python_version)
+    for rp in res.packages {
+        let .Some(idx) = best_wheel_idx(rp.files, supported) else {
+            fail uv.Error { message: "no compatible wheel found for build requirement ${rp.name}==${rp.version}" }
+        }
+        let entry = rp.files[idx].clone()
+        let wheel_path = uv.index.download_file(entry, cache_root.clone(), offline)?
+        uv.install.install_wheel(venv, wheel_path, false)?
+    }
+}
+
+priv fn ensure_build_env(
+    build_system: BuildSystem,
+    cache_root: str,
+    offline: bool,
+    index_url: str,
+    python_path: Option<str>,
+) -> uv.venv.Venv needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process } fails { uv.Error } {
+    let python: str = match python_path {
+        .Some(p) => p.clone(),
+        .None => uv.venv.find_python(".", .None)?,
+    }
+    let python_version = uv.venv.interpreter_version(python.clone())?
+    let key = build_env_hash(python_version.clone(), build_system.r#requires.clone())
+    let env_root: str = std.path.join(cache_root, "build-envs/$key")
+    let ready: str = std.path.join(env_root, ".uv-build-env-ready")
+    if uv.file_exists(ready)? {
+        let cached: Option<uv.venv.Venv> = try {
+            .Some(uv.venv.open_venv(env_root.clone())?)
+        } catch {
+            uv.Error { .. } => .None,
+        }
+        if cached is .Some(v) {
+            return v
+        }
+    }
+    if uv.file_exists(env_root)? {
+        uv.remove_tree(env_root.clone())?
+    }
+    uv.make_dir_all(std.path.join(cache_root, "build-envs"))?
+    uv.venv.create_venv(env_root.clone(), python)?
+    let venv = uv.venv.open_venv(env_root)?
+    install_requirements_into(venv, build_system.r#requires.clone(), cache_root.clone(), offline, index_url.clone())?
+    uv.write_text_file(ready, "ok\n")?
+    venv
+}
+
+priv fn hook_runner_source() -> str {
+    """
+import importlib
+import os
+import sys
+
+
+def load_backend(src, spec, backend_path):
+    sys.path.insert(0, os.path.abspath(src))
+    if backend_path:
+        for entry in backend_path.split(":"):
+            if entry:
+                sys.path.insert(0, os.path.abspath(os.path.join(src, entry)))
+    if ":" in spec:
+        mod_name, attr_path = spec.split(":", 1)
+    else:
+        mod_name, attr_path = spec, ""
+    obj = importlib.import_module(mod_name)
+    if attr_path:
+        for part in attr_path.split("."):
+            obj = getattr(obj, part)
+    return obj
+
+
+def main():
+    src, out_dir, backend_spec, backend_path, mode = sys.argv[1:6]
+    backend = load_backend(src, backend_spec, backend_path)
+    if mode == "get-requires-wheel":
+        fn = getattr(backend, "get_requires_for_build_wheel", None)
+        extra = fn(None) if fn is not None else []
+        for item in extra or []:
+            sys.stdout.write("UV_REQUIRE=" + str(item) + "\\n")
+        return
+    if mode == "wheel":
+        name = backend.build_wheel(out_dir)
+        sys.stdout.write("UV_BUILT_WHEEL=" + str(name) + "\\n")
+        return
+    if mode == "sdist":
+        name = backend.build_sdist(out_dir)
+        sys.stdout.write("UV_BUILT_SDIST=" + str(name) + "\\n")
+        return
+    raise SystemExit("unknown PEP 517 hook mode: " + mode)
+
+
+if __name__ == "__main__":
+    main()
+"""
+}
+
+priv fn run_hook(
+    venv: uv.venv.Venv,
+    runner_path: str,
+    src_dir: str,
+    out_dir: str,
+    build_system: BuildSystem,
+    mode: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { uv.Error } {
+    let backend_path: str = build_system.backend_path ?? ""
+    let cmd: std.sys.Command = std.sys.command(venv.python.clone())
+    std.sys.arg(mut cmd, runner_path.clone())
+    std.sys.arg(mut cmd, src_dir.clone())
+    std.sys.arg(mut cmd, out_dir.clone())
+    std.sys.arg(mut cmd, build_system.backend.clone())
+    std.sys.arg(mut cmd, backend_path)
+    std.sys.arg(mut cmd, mode.clone())
+    std.sys.in_dir(mut cmd, src_dir)
+    std.sys.timeout(mut cmd, HOOK_TIMEOUT_NS)
+    cmd.env = .Some(build_venv_env(venv))
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path, kind } => fail uv.Error {
+            message: "failed to run PEP 517 hook `$mode`: ${kind.message()} ($path)",
+        },
+    }
+    let ok: bool = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok {
+        let detail: str = if !out.stderr.trim().is_empty() {
+            out.stderr.trim().clone()
+        } else {
+            out.stdout.trim().clone()
+        }
+        fail uv.Error { message: "PEP 517 hook `$mode` failed (${out.status}): $detail" }
+    }
+    out.stdout
+}
+
+priv fn marker_value(stdout: str, prefix: str) -> Option<str> {
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..trimmed.len()].trim()
+            return .Some(rest.clone())
+        }
+    }
+    .None
+}
+
+priv fn marker_values(stdout: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..trimmed.len()].trim()
+            if !rest.is_empty() {
+                out.push(rest.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn validate_artifact_name(name: str, kind: str) -> () fails { uv.Error } {
+    if name.is_empty() || name == "." || name == ".." {
+        fail uv.Error { message: "build backend returned invalid $kind filename: `$name`" }
+    }
+    let b: [u8] = name
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 47u8 || c == 92u8 || c == 0u8 {
+            fail uv.Error { message: "build backend returned unsafe $kind filename: `$name`" }
+        }
+    }
+}
+
+priv fn built_wheel_marker_path(cache_root: str, sdist_hash: str) -> str {
+    std.path.join(cache_root, "built-wheels/.meta/$sdist_hash.txt")
+}
+
+priv fn load_cached_built_wheel_inner(cache_root: str, sdist_hash: str) -> BuiltWheel needs { std.sys.Fs } fails { uv.Error } {
+    let marker: str = built_wheel_marker_path(cache_root.clone(), sdist_hash)
+    if !uv.file_exists(marker.clone())? {
+        fail uv.Error { message: "cache miss" }
+    }
+    let name = uv.read_text_file(marker)?.trim().clone()
+    if name.is_empty() {
+        fail uv.Error { message: "cache miss" }
+    }
+    validate_artifact_name(name.clone(), "cached wheel")?
+    let path = std.path.join(cache_root, "built-wheels/$name")
+    if !uv.file_exists(path.clone())? {
+        fail uv.Error { message: "cache miss" }
+    }
+    let wheel_bytes = uv.read_bytes_file(path.clone())?
+    let metadata = uv.metadata.extract_wheel_metadata(wheel_bytes.view_of())?
+    BuiltWheel { wheel_path: path, metadata }
+}
+
+priv fn load_cached_built_wheel(cache_root: str, sdist_hash: str) -> Option<BuiltWheel> needs { std.sys.Fs } {
+    try {
+        .Some(load_cached_built_wheel_inner(cache_root, sdist_hash)?)
+    } catch {
+        uv.Error { .. } => .None,
+    }
+}
+
+pub fn build_wheel_from_sdist(sdist_path: str, cache_root: str, offline: bool) -> BuiltWheel needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let index_url = default_build_index_url()
+    build_wheel_from_sdist_with(sdist_path, cache_root, offline, index_url, .None)?
+}
+
+/// Builds a wheel from an sdist with an explicit index URL and optional Python interpreter.
+pub fn build_wheel_from_sdist_with(
+    sdist_path: str,
+    cache_root: str,
+    offline: bool,
+    index_url: str,
+    python_path: Option<str>,
+) -> BuiltWheel needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let raw = uv.read_bytes_file(sdist_path.clone())?
+    let sdist_hash = uv.index.sha256_hex(raw.view_of())
+    let cache_key = hash_prefix(sdist_hash, 32u64)
+
+    let cached: Option<BuiltWheel> = load_cached_built_wheel(cache_root.clone(), cache_key.clone())
+    if cached is .Some(built) {
+        return built
+    }
+
+    let workspace: str = std.path.join(cache_root, "sdist-builds/$cache_key")
+    if uv.file_exists(workspace.clone())? {
+        uv.remove_tree(workspace.clone())?
+    }
+    uv.make_dir_all(workspace.clone())?
+    let src_dir: str = std.path.join(workspace, "src")
+    let out_dir: str = std.path.join(workspace, "wheel")
+    extract_sdist(sdist_path.clone(), src_dir.clone())?
+    uv.make_dir_all(out_dir.clone())?
+
+    let pyproject_path: str = std.path.join(src_dir, "pyproject.toml")
+    let build_system: BuildSystem = if uv.file_exists(pyproject_path.clone())? {
+        let py_text = uv.read_text_file(pyproject_path)?
+        parse_build_system(py_text)?
+    } else {
+        parse_build_system("")?
+    }
+
+    let venv = ensure_build_env(build_system.clone(), cache_root.clone(), offline, index_url.clone(), python_path)?
+    let runner_path: str = std.path.join(workspace, "uv_pep517_runner.py")
+    uv.write_text_file(runner_path.clone(), hook_runner_source())?
+
+    // Query optional extra build requirements before building.
+    let req_out = run_hook(venv, runner_path.clone(), src_dir.clone(), out_dir.clone(), build_system.clone(), "get-requires-wheel")?
+    let extra_reqs = marker_values(req_out, "UV_REQUIRE=")
+    if !extra_reqs.is_empty() {
+        install_requirements_into(venv, extra_reqs, cache_root.clone(), offline, index_url.clone())?
+    }
+
+    let wheel_out = run_hook(venv, runner_path, src_dir, out_dir.clone(), build_system, "wheel")?
+    let .Some(wheel_name) = marker_value(wheel_out, "UV_BUILT_WHEEL=") else {
+        fail uv.Error { message: "build backend did not report a wheel filename" }
+    }
+    validate_artifact_name(wheel_name.clone(), "wheel")?
+    let produced: str = std.path.join(out_dir, wheel_name.clone())
+    if !uv.file_exists(produced.clone())? {
+        fail uv.Error { message: "build backend reported wheel `$wheel_name` but did not create it" }
+    }
+    let wheel_bytes = uv.read_bytes_file(produced)?
+    let metadata = try {
+        uv.metadata.extract_wheel_metadata(wheel_bytes.view_of())?
+    } catch {
+        uv.Error { .. } => fail uv.Error { message: "build backend produced invalid wheel `$wheel_name`" },
+    }
+    let built_dir: str = std.path.join(cache_root, "built-wheels")
+    uv.make_dir_all(built_dir.clone())?
+    let final_path: str = std.path.join(built_dir, wheel_name.clone())
+    uv.write_bytes_file(final_path.clone(), wheel_bytes)?
+    let marker: str = built_wheel_marker_path(cache_root, cache_key)
+    make_parent_dir(marker.clone())?
+    uv.write_text_file(marker, "$wheel_name\n")?
+    BuiltWheel {
+        wheel_path: final_path,
+        metadata,
+    }
+}
+
+/// Builds an sdist from a source directory using the project's PEP 517 backend.
+pub fn build_sdist_from_dir(root: str, cache_root: str, offline: bool) -> BuiltSdist needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    let index_url = default_build_index_url()
+    let pyproject_path: str = std.path.join(root.clone(), "pyproject.toml")
+    let build_system: BuildSystem = if uv.file_exists(pyproject_path.clone())? {
+        let py_text = uv.read_text_file(pyproject_path)?
+        parse_build_system(py_text)?
+    } else {
+        parse_build_system("")?
+    }
+    let venv = ensure_build_env(build_system.clone(), cache_root.clone(), offline, index_url.clone(), .None)?
+    let root_hash = uv.index.sha256_hex(std.bytes.of_str(root.clone()))
+    let root_key = hash_prefix(root_hash, 16u64)
+    let workspace: str = std.path.join(cache_root, "dir-builds/$root_key")
+    if uv.file_exists(workspace.clone())? {
+        uv.remove_tree(workspace.clone())?
+    }
+    uv.make_dir_all(workspace.clone())?
+    let out_dir: str = std.path.join(workspace, "out")
+    uv.make_dir_all(out_dir.clone())?
+    let runner_path: str = std.path.join(workspace, "uv_pep517_runner.py")
+    uv.write_text_file(runner_path.clone(), hook_runner_source())?
+    let req_out = run_hook(venv, runner_path.clone(), root.clone(), out_dir.clone(), build_system.clone(), "get-requires-wheel")?
+    let extra_reqs = marker_values(req_out, "UV_REQUIRE=")
+    if !extra_reqs.is_empty() {
+        install_requirements_into(venv, extra_reqs, cache_root.clone(), offline, index_url.clone())?
+    }
+    let sdist_out = run_hook(venv, runner_path, root, out_dir.clone(), build_system, "sdist")?
+    let .Some(sdist_name) = marker_value(sdist_out, "UV_BUILT_SDIST=") else {
+        fail uv.Error { message: "build backend did not report an sdist filename" }
+    }
+    validate_artifact_name(sdist_name.clone(), "sdist")?
+    let produced: str = std.path.join(out_dir, sdist_name.clone())
+    if !uv.file_exists(produced.clone())? {
+        fail uv.Error { message: "build backend reported sdist `$sdist_name` but did not create it" }
+    }
+    let data = uv.read_bytes_file(produced)?
+    let out_base: str = std.path.join(cache_root, "built-sdists")
+    uv.make_dir_all(out_base.clone())?
+    let final_path: str = std.path.join(out_base, sdist_name.clone())
+    uv.write_bytes_file(final_path.clone(), data)?
+    let metadata = read_sdist_metadata(final_path.clone())?
+    BuiltSdist {
+        sdist_path: final_path,
+        metadata,
+    }
+}
