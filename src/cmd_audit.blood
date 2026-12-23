@@ -1,0 +1,889 @@
+/// `uv audit` — dependency vulnerability audit via the OSV API.
+///
+/// Reads the project and `uv.lock`, skips the virtual root project, queries OSV
+/// (`/v1/querybatch`, falling back to per-package `/v1/query` when the batch shape is
+/// unexpected), optionally enriches minimal batch entries through `/v1/vulns/{id}`,
+/// and renders `text`, `json`, or SARIF 2.1.0. Exit code is 0 with no findings and 1
+/// when any vulnerability remains after `--ignore` filtering.
+namespace uv.cmd_audit
+
+pub const DEFAULT_SERVICE_URL: str = "https://api.osv.dev"
+pub const MAX_RESPONSE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(std.Eq, std.Show)
+pub struct QueryPackage {
+    pub name: str,
+    pub version: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Vulnerability {
+    pub id: str,
+    pub summary: str,
+    pub aliases: Vec<str>,
+    pub fixed_versions: Vec<str>,
+    pub link: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Finding {
+    pub package: str,
+    pub version: str,
+    pub vulnerability: Vulnerability,
+}
+
+/// Human-readable summary for a vulnerability (`No summary provided` when absent).
+pub fn Vulnerability.display_summary(v: Vulnerability) -> str {
+    if v.summary.is_empty() {
+        "No summary provided".clone()
+    } else {
+        v.summary.clone()
+    }
+}
+
+// ── Service URL helpers ────────────────────────────────────────────────────────────────────
+
+priv fn trim_trailing_slashes(url: str) -> str {
+    let end: u64 = url.len()
+    while end > 0 && url.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    url[0..end].clone()
+}
+
+/// Normalize a service URL or full endpoint URL to the base service URL.
+pub fn service_base(service_url: str) -> str {
+    let url = trim_trailing_slashes(service_url)
+    if url.is_empty() {
+        return DEFAULT_SERVICE_URL.clone()
+    }
+    if url.ends_with("/v1/querybatch") {
+        return url[0..url.len() - 14u64].clone()
+    }
+    if url.ends_with("/v1/query") {
+        return url[0..url.len() - 9u64].clone()
+    }
+    if url.ends_with("/v1") {
+        return url[0..url.len() - 3u64].clone()
+    }
+    url
+}
+
+/// `POST` endpoint for the OSV query batch.
+pub fn querybatch_url(service_url: str) -> str {
+    let base = service_base(service_url)
+    "$base/v1/querybatch"
+}
+
+/// `POST` endpoint for a single OSV query.
+pub fn query_url(service_url: str) -> str {
+    let base = service_base(service_url)
+    "$base/v1/query"
+}
+
+/// `GET` endpoint for a full OSV vulnerability record.
+pub fn vuln_url(service_url: str, id: str) -> str {
+    let base = service_base(service_url)
+    "$base/v1/vulns/$id"
+}
+
+// ── Request JSON builders ──────────────────────────────────────────────────────────────────
+
+/// Build the JSON body for `/v1/querybatch`: one PyPI query per package.
+pub fn build_querybatch_body(packages: Vec<QueryPackage>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("queries")
+    w.begin_array()
+    for package in packages {
+        w.begin_object()
+        w.key("package")
+        w.begin_object()
+        w.field_str("ecosystem", "PyPI")
+        w.field_str("name", package.name)
+        w.end_object()
+        w.field_str("version", package.version)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Build the JSON body for a single `/v1/query` request.
+pub fn build_query_body(package: QueryPackage) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("package")
+    w.begin_object()
+    w.field_str("ecosystem", "PyPI")
+    w.field_str("name", package.name)
+    w.end_object()
+    w.field_str("version", package.version)
+    w.end_object()
+    w.finish()
+}
+
+// ── OSV response parsing ───────────────────────────────────────────────────────────────────
+
+priv fn invalid_json() -> uv.Error {
+    uv.Error { message: "invalid OSV response JSON" }
+}
+
+priv fn cursor_get_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { uv.Error } {
+    try {
+        c.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail invalid_json(),
+    }
+}
+
+priv fn json_kind(c: std.json.Cursor) -> std.json.Kind fails { uv.Error } {
+    try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail invalid_json(),
+    }
+}
+
+priv fn json_as_str(c: std.json.Cursor) -> str fails { uv.Error } {
+    try {
+        c.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail invalid_json(),
+    }
+}
+
+priv fn opt_json_str(c: std.json.Cursor, key: str) -> Option<str> fails { uv.Error } {
+    match cursor_get_field(c, key)? {
+        .None => .None,
+        .Some(v) => match json_kind(v)? {
+            .Null => .None,
+            .Str => .Some(json_as_str(v)?),
+            _ => .None,
+        },
+    }
+}
+
+priv fn parse_string_array(c: std.json.Cursor, key: str) -> Vec<str> fails { uv.Error } {
+    let out: Vec<str> = []
+    let arr: std.json.Cursor = match cursor_get_field(c, key)? {
+        .Some(a) => a,
+        .None => return out,
+    }
+    match json_kind(arr)? {
+        .Array => {},
+        _ => return out,
+    }
+    let it: std.json.Cursor = arr
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail invalid_json(),
+        }
+        match elem_opt {
+            .None => break,
+            .Some(elem) => {
+                if json_kind(elem)? is .Str {
+                    out.push(json_as_str(elem)?)
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn push_unique(mut out: Vec<str>, value: str) {
+    if !value.is_empty() && !out.contains(value) {
+        out.push(value.clone())
+    }
+}
+
+priv fn collect_fixed_versions(c: std.json.Cursor) -> Vec<str> fails { uv.Error } {
+    let out: Vec<str> = []
+    let affected: std.json.Cursor = match cursor_get_field(c, "affected")? {
+        .Some(a) => a,
+        .None => return out,
+    }
+    if !(json_kind(affected)? is .Array) {
+        return out
+    }
+    let affected_it: std.json.Cursor = affected
+    loop {
+        let affected_opt: Option<std.json.Cursor> = try {
+            affected_it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail invalid_json(),
+        }
+        let .Some(entry) = affected_opt else { break }
+        if !(json_kind(entry)? is .Object) {
+            continue
+        }
+        let ranges: std.json.Cursor = match cursor_get_field(entry, "ranges")? {
+            .Some(r) => r,
+            .None => continue,
+        }
+        if !(json_kind(ranges)? is .Array) {
+            continue
+        }
+        let ranges_it: std.json.Cursor = ranges
+        loop {
+            let range_opt: Option<std.json.Cursor> = try {
+                ranges_it.next_elem()?
+            } catch {
+                std.json.Bad { .. } => fail invalid_json(),
+            }
+            let .Some(range) = range_opt else { break }
+            if !(json_kind(range)? is .Object) {
+                continue
+            }
+            let events: std.json.Cursor = match cursor_get_field(range, "events")? {
+                .Some(e) => e,
+                .None => continue,
+            }
+            if !(json_kind(events)? is .Array) {
+                continue
+            }
+            let events_it: std.json.Cursor = events
+            loop {
+                let event_opt: Option<std.json.Cursor> = try {
+                    events_it.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => fail invalid_json(),
+                }
+                let .Some(event) = event_opt else { break }
+                if !(json_kind(event)? is .Object) {
+                    continue
+                }
+                match opt_json_str(event, "fixed")? {
+                    .Some(fixed) => push_unique(mut out, fixed),
+                    .None => {},
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_advisory_link(c: std.json.Cursor) -> str fails { uv.Error } {
+    let references: std.json.Cursor = match cursor_get_field(c, "references")? {
+        .Some(r) => r,
+        .None => return "".clone(),
+    }
+    if !(json_kind(references)? is .Array) {
+        return "".clone()
+    }
+    let fallback: str = ""
+    let advisory: str = ""
+    let it: std.json.Cursor = references
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail invalid_json(),
+        }
+        let .Some(elem) = elem_opt else { break }
+        if !(json_kind(elem)? is .Object) {
+            continue
+        }
+        let url = opt_json_str(elem, "url")? ?? ""
+        if url.is_empty() {
+            continue
+        }
+        if fallback.is_empty() {
+            fallback = url.clone()
+        }
+        let ref_type = opt_json_str(elem, "type")? ?? ""
+        if ref_type == "ADVISORY" && advisory.is_empty() {
+            advisory = url.clone()
+        }
+    }
+    if !advisory.is_empty() {
+        advisory
+    } else {
+        fallback
+    }
+}
+
+/// Parse one OSV vulnerability object.
+pub fn parse_vulnerability(vuln_c: std.json.Cursor) -> Vulnerability fails { uv.Error } {
+    let id: str = match cursor_get_field(vuln_c, "id")? {
+        .Some(v) => json_as_str(v)?,
+        .None => fail uv.Error { message: "OSV vulnerability is missing an id" },
+    }
+    if id.is_empty() {
+        fail uv.Error { message: "OSV vulnerability has an empty id" }
+    }
+    let summary: str = opt_json_str(vuln_c, "summary")? ?? ""
+    let aliases: Vec<str> = parse_string_array(vuln_c, "aliases")?
+    let fixed_versions: Vec<str> = collect_fixed_versions(vuln_c)?
+    let link: str = collect_advisory_link(vuln_c)?
+    Vulnerability { id, summary, aliases, fixed_versions, link }
+}
+
+/// Parse a single-vulnerability OSV response (`/v1/vulns/{id}`).
+pub fn parse_vuln_detail(text: str) -> Vulnerability fails { uv.Error } {
+    let src: [u8] = text
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    if !(json_kind(root)? is .Object) {
+        fail invalid_json()
+    }
+    parse_vulnerability(root)?
+}
+
+/// Parse a `/v1/query` response for one package.
+pub fn parse_per_query_response(text: str, package: QueryPackage) -> Vec<Finding> fails { uv.Error } {
+    let src: [u8] = text
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    if !(json_kind(root)? is .Object) {
+        fail invalid_json()
+    }
+    let findings: Vec<Finding> = []
+    let vulns: std.json.Cursor = match cursor_get_field(root, "vulns")? {
+        .Some(v) => v,
+        .None => return findings,
+    }
+    if !(json_kind(vulns)? is .Array) {
+        return findings
+    }
+    let it: std.json.Cursor = vulns
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail invalid_json(),
+        }
+        let .Some(elem) = elem_opt else { break }
+        if json_kind(elem)? is .Object {
+            let vuln = parse_vulnerability(elem)?
+            findings.push(Finding {
+                package: package.name.clone(),
+                version: package.version.clone(),
+                vulnerability: vuln,
+            })
+        }
+    }
+    findings
+}
+
+/// Parse a `/v1/querybatch` response. Returns `.None` when the response shape does not
+/// match the requested queries (missing/mismatched `results`), signalling the caller to
+/// fall back to per-package `/v1/query`.
+pub fn parse_querybatch_response(text: str, packages: Vec<QueryPackage>) -> Option<Vec<Finding>> fails { uv.Error } {
+    let src: [u8] = text
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    if !(json_kind(root)? is .Object) {
+        return .None
+    }
+    let results: std.json.Cursor = match cursor_get_field(root, "results")? {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if !(json_kind(results)? is .Array) {
+        return .None
+    }
+    let findings: Vec<Finding> = []
+    let it: std.json.Cursor = results
+    let idx: u64 = 0u64
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail invalid_json(),
+        }
+        let .Some(result) = elem_opt else { break }
+        if idx >= packages.len() {
+            return .None
+        }
+        if !(json_kind(result)? is .Object) {
+            return .None
+        }
+        let package = packages[idx]
+        match cursor_get_field(result, "vulns")? {
+            .None => {},
+            .Some(vulns) => {
+                match json_kind(vulns)? {
+                    .Array => {
+                        let vit: std.json.Cursor = vulns
+                        loop {
+                            let vuln_opt: Option<std.json.Cursor> = try {
+                                vit.next_elem()?
+                            } catch {
+                                std.json.Bad { .. } => fail invalid_json(),
+                            }
+                            let .Some(vuln_c) = vuln_opt else { break }
+                            if json_kind(vuln_c)? is .Object {
+                                let vuln = parse_vulnerability(vuln_c)?
+                                findings.push(Finding {
+                                    package: package.name.clone(),
+                                    version: package.version.clone(),
+                                    vulnerability: vuln,
+                                })
+                            }
+                        }
+                    },
+                    .Null => {},
+                    _ => return .None,
+                }
+            },
+        }
+        idx += 1u64
+    }
+    if idx != packages.len() {
+        return .None
+    }
+    .Some(findings)
+}
+
+// ── Rendering ─────────────────────────────────────────────────────────────────────────────
+
+/// Render findings as one line per vulnerability: `pkg version id: summary`.
+pub fn render_text(findings: Vec<Finding>) -> str {
+    let out: str = ""
+    for finding in findings {
+        out.push(finding.package)
+        out.push(" ")
+        out.push(finding.version)
+        out.push(" ")
+        out.push(finding.vulnerability.id)
+        out.push(": ")
+        out.push(uv.cmd_audit.Vulnerability.display_summary(finding.vulnerability))
+        out.push("\n")
+    }
+    out
+}
+
+/// Render findings as a structured JSON document.
+pub fn render_json(findings: Vec<Finding>, audited_packages: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("audited_packages", audited_packages)
+    w.key("vulnerabilities")
+    w.begin_array()
+    for finding in findings {
+        w.begin_object()
+        w.field_str("package", finding.package)
+        w.field_str("version", finding.version)
+        w.field_str("id", finding.vulnerability.id)
+        w.field_str("summary", uv.cmd_audit.Vulnerability.display_summary(finding.vulnerability))
+        w.key("aliases")
+        w.begin_array()
+        for alias in finding.vulnerability.aliases {
+            w.str(alias)
+        }
+        w.end_array()
+        w.key("fixed_versions")
+        w.begin_array()
+        for fixed in finding.vulnerability.fixed_versions {
+            w.str(fixed)
+        }
+        w.end_array()
+        if !finding.vulnerability.link.is_empty() {
+            w.field_str("link", finding.vulnerability.link)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let out = w.finish()
+    out.push("\n")
+    out
+}
+
+/// Render findings as a minimal valid SARIF 2.1.0 log.
+pub fn render_sarif(findings: Vec<Finding>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("$$schema", "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json")
+    w.field_str("version", "2.1.0")
+    w.key("runs")
+    w.begin_array()
+    w.begin_object()
+    w.key("tool")
+    w.begin_object()
+    w.key("driver")
+    w.begin_object()
+    w.field_str("name", "uv")
+    w.field_str("version", uv.cmd.UV_VERSION)
+    w.field_str("informationUri", "https://pypi.org/project/uv/")
+    w.end_object()
+    w.end_object()
+    w.key("invocations")
+    w.begin_array()
+    w.begin_object()
+    w.field_bool("executionSuccessful", true)
+    w.end_object()
+    w.end_array()
+    w.key("results")
+    w.begin_array()
+    for finding in findings {
+        let summary = uv.cmd_audit.Vulnerability.display_summary(finding.vulnerability)
+        let message: str = "${finding.package} ${finding.version} is vulnerable to ${finding.vulnerability.id}: $summary"
+        let fqn: str = "${finding.package}@${finding.version}"
+        let fingerprint: str = "${finding.vulnerability.id}:${finding.package}:${finding.version}"
+        w.begin_object()
+        w.field_str("ruleId", finding.vulnerability.id)
+        w.field_str("level", "error")
+        w.field_str("kind", "fail")
+        w.key("message")
+        w.begin_object()
+        w.field_str("text", message)
+        w.end_object()
+        w.key("locations")
+        w.begin_array()
+        w.begin_object()
+        w.key("logicalLocations")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("name", finding.package)
+        w.field_str("fullyQualifiedName", fqn)
+        w.field_str("kind", "package")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.key("partialFingerprints")
+        w.begin_object()
+        w.field_str("uv/vulnerability", fingerprint)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    let out = w.finish()
+    out.push("\n")
+    out
+}
+
+// ── Lockfile package selection and ignore filtering ───────────────────────────────────────
+
+/// Collect packages to audit from the lockfile, skipping the virtual root project and
+/// applying basic `--no-dev` / `--only-dev` root selection.
+pub fn collect_audit_packages(
+    proj: uv.project.Project,
+    lock: uv.lockfile.Lockfile,
+    no_dev: bool,
+    only_dev: bool,
+) -> Vec<QueryPackage> fails { uv.Error } {
+    let root_name = uv.pep508.normalize_name(proj.name)
+    let out: Vec<QueryPackage> = []
+    if !no_dev && !only_dev {
+        for pkg in lock.packages {
+            if pkg.source.is_empty() {
+                continue
+            }
+            let normalized = uv.pep508.normalize_name(pkg.name)
+            if normalized == root_name {
+                continue
+            }
+            out.push(QueryPackage { name: normalized, version: pkg.version.clone() })
+        }
+        return out
+    }
+
+    let runtime: Vec<str> = []
+    for raw in proj.dependencies {
+        let req = uv.pep508.Requirement.parse(raw)?
+        runtime.push(req.name.clone())
+    }
+    let dev: Vec<str> = []
+    for raw in proj.dev_dependencies {
+        let req = uv.pep508.Requirement.parse(raw)?
+        dev.push(req.name.clone())
+    }
+    let roots: Vec<str> = if only_dev { dev } else { runtime }
+
+    let visited: Vec<str> = []
+    let queue: Vec<str> = []
+    for root in roots {
+        if !queue.contains(root) {
+            queue.push(root.clone())
+        }
+    }
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let name = queue[qi].clone()
+        qi += 1u64
+        if !visited.contains(name) {
+            visited.push(name.clone())
+            match uv.lockfile.Lockfile.find(lock, name) {
+                .Some(idx) => {
+                    for dep in lock.packages[idx].dependencies {
+                        if !queue.contains(dep) {
+                            queue.push(dep.clone())
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    for pkg in lock.packages {
+        if pkg.source.is_empty() {
+            continue
+        }
+        let normalized = uv.pep508.normalize_name(pkg.name)
+        if normalized == root_name {
+            continue
+        }
+        if visited.contains(normalized) {
+            out.push(QueryPackage { name: normalized, version: pkg.version.clone() })
+        }
+    }
+    out
+}
+
+/// Remove findings matching ignored IDs or aliases (case-insensitive).
+pub fn filter_ignored(findings: Vec<Finding>, ignores: Vec<str>) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if ignores.is_empty() {
+        for finding in findings {
+            out.push(finding.clone())
+        }
+        return out
+    }
+    let lowered: Vec<str> = []
+    for id in ignores {
+        lowered.push(std.text.ascii_lower_str(std.text.trim(id)))
+    }
+    for finding in findings {
+        let ignored = lowered.contains(std.text.ascii_lower_str(finding.vulnerability.id))
+        let alias_ignored = false
+        if !ignored {
+            for alias in finding.vulnerability.aliases {
+                if lowered.contains(std.text.ascii_lower_str(alias)) {
+                    alias_ignored = true
+                    break
+                }
+            }
+        }
+        if !ignored && !alias_ignored {
+            out.push(finding.clone())
+        }
+    }
+    out
+}
+
+priv fn merge_lists(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in a {
+        push_unique(mut out, item)
+    }
+    for item in b {
+        push_unique(mut out, item)
+    }
+    out
+}
+
+/// Combine a minimal batch record with a full detail record.
+pub fn merge_vulnerability(base: Vulnerability, detail: Vulnerability) -> Vulnerability {
+    let id = if detail.id.is_empty() { base.id.clone() } else { detail.id.clone() }
+    let summary = if detail.summary.is_empty() { base.summary.clone() } else { detail.summary.clone() }
+    let aliases = merge_lists(base.aliases, detail.aliases)
+    let fixed_versions = merge_lists(base.fixed_versions, detail.fixed_versions)
+    let link = if detail.link.is_empty() { base.link.clone() } else { detail.link.clone() }
+    Vulnerability { id, summary, aliases, fixed_versions, link }
+}
+
+// ── HTTP/OSV client ───────────────────────────────────────────────────────────────────────
+
+priv fn http_error(err: http.ClientError) -> uv.Error {
+    uv.Error { message: http.ClientError.describe(err) }
+}
+
+priv fn response_text(resp: http.ClientResponse) -> str fails { uv.Error } {
+    try {
+        resp.text()?
+    } catch {
+        err => fail http_error(err),
+    }
+}
+
+priv fn http_post_json(url: str, body: str) -> http.ClientResponse needs { http.Client } fails { uv.Error } {
+    let req0: http.ClientRequest = http.ClientRequest.post(url)
+    let req1: http.ClientRequest = try {
+        req0.with_header("Content-Type", "application/json")?
+    } catch {
+        _ => fail uv.Error { message: "invalid HTTP request header" },
+    }
+    let req2: http.ClientRequest = req1.with_text_body(body)
+    let req3: http.ClientRequest = req2.with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req3)?
+    } catch {
+        err => fail http_error(err),
+    }
+    try {
+        let ok: http.ClientResponse = resp.filter_status_ok()?
+        ok
+    } catch {
+        err => fail http_error(err),
+    }
+}
+
+priv fn http_get(url: str) -> http.ClientResponse needs { http.Client } fails { uv.Error } {
+    let req: http.ClientRequest = http.ClientRequest.get(url).with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail http_error(err),
+    }
+    try {
+        let ok: http.ClientResponse = resp.filter_status_ok()?
+        ok
+    } catch {
+        err => fail http_error(err),
+    }
+}
+
+priv fn fetch_vulnerability_detail(service_url: str, id: str) -> Option<Vulnerability> needs { http.Client } {
+    try {
+        let resp: http.ClientResponse = http_get(vuln_url(service_url, id))?
+        let body: str = response_text(resp)?
+        .Some(parse_vuln_detail(body)?)
+    } catch {
+        uv.Error { .. } => .None,
+    }
+}
+
+priv fn enrich_findings(findings: Vec<Finding>, service_url: str) -> Vec<Finding> needs { http.Client } {
+    let out: Vec<Finding> = []
+    for finding in findings {
+        if finding.vulnerability.summary.is_empty() {
+            let id = finding.vulnerability.id.clone()
+            match fetch_vulnerability_detail(service_url, id) {
+                .Some(detail) => {
+                    let merged = merge_vulnerability(finding.vulnerability, detail)
+                    out.push(Finding {
+                        package: finding.package.clone(),
+                        version: finding.version.clone(),
+                        vulnerability: merged,
+                    })
+                },
+                .None => out.push(finding.clone()),
+            }
+        } else {
+            out.push(finding.clone())
+        }
+    }
+    out
+}
+
+priv fn query_osv_individual(packages: Vec<QueryPackage>, service_url: str) -> Vec<Finding> needs { http.Client } fails { uv.Error } {
+    let out: Vec<Finding> = []
+    for package in packages {
+        let body: str = build_query_body(package.clone())
+        let resp: http.ClientResponse = http_post_json(query_url(service_url), body)?
+        let text: str = response_text(resp)?
+        let found = parse_per_query_response(text, package.clone())?
+        for finding in found {
+            out.push(finding.clone())
+        }
+    }
+    out
+}
+
+/// Query OSV for `packages`, returning per-package vulnerability findings.
+pub fn query_osv(packages: Vec<QueryPackage>, service_url: str) -> Vec<Finding> needs { http.Client } fails { uv.Error } {
+    if packages.is_empty() {
+        return []
+    }
+    let body: str = build_querybatch_body(packages)
+    let resp: http.ClientResponse = http_post_json(querybatch_url(service_url), body)?
+    let text: str = response_text(resp)?
+    let batch = parse_querybatch_response(text, packages)?
+    let findings = match batch {
+        .Some(parsed) => parsed,
+        .None => query_osv_individual(packages, service_url)?,
+    }
+    enrich_findings(findings, service_url)
+}
+
+// ── Command entry point ───────────────────────────────────────────────────────────────────
+
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let maybe_project = uv.project.find_project(ctx.project_start_dir())?
+    let .Some(proj) = maybe_project else {
+        return uv.cmd.fail_missing_project(.None)
+    }
+
+    let format_raw: str = match ctx.args.option_value("--output-format") {
+        .Some(v) => v,
+        .None => match ctx.args.option_value("--format") {
+            .Some(v) => v,
+            .None => "text".clone(),
+        },
+    }
+    let format = std.text.ascii_lower_str(std.text.trim(format_raw))
+    if format != "text" && format != "json" && format != "sarif" {
+        return uv.cmd.fail_usage("invalid value '$format_raw' for '--output-format <OUTPUT_FORMAT>': possible values: text, json, sarif")
+    }
+    let service_format = ctx.args.option_value("--service-format") ?? "osv"
+    if service_format != "osv" {
+        return uv.cmd.fail_usage("unsupported service format '$service_format' (expected `osv`)")
+    }
+    if ctx.settings.offline || ctx.args.has_option("--offline") {
+        fail uv.Error { message: "Auditing requires network access and cannot be performed in offline mode" }
+    }
+
+    let lock_path: str = std.path.join(proj.root, "uv.lock")
+    let frozen = ctx.settings.frozen || ctx.args.has_option("--frozen") || ctx.args.has_option("--locked")
+    if !uv.file_exists(lock_path.clone())? {
+        if frozen {
+            fail uv.Error { message: "unable to find lockfile at `$lock_path` under --frozen/--locked" }
+        } else {
+            fail uv.Error { message: "unable to find lockfile at `$lock_path`; run `uv lock` first" }
+        }
+    }
+    let lock_text: str = uv.read_text_file(lock_path)?
+    let lock: uv.lockfile.Lockfile = uv.lockfile.parse_lockfile(lock_text)?
+    let packages = collect_audit_packages(proj, lock, ctx.args.has_option("--no-dev"), ctx.args.has_option("--only-dev"))?
+    let service_url: str = match ctx.args.option_value("--service-url") {
+        .Some(v) if !v.is_empty() => v,
+        _ => DEFAULT_SERVICE_URL.clone(),
+    }
+
+    let all_findings: Vec<Finding> = if packages.is_empty() {
+        []
+    } else {
+        query_osv(packages, service_url)?
+    }
+    let ignores: Vec<str> = ctx.args.option_values("--ignore")
+    let findings: Vec<Finding> = filter_ignored(all_findings, ignores)
+    let audited: u64 = packages.len()
+
+    let rendered: str = if format == "json" {
+        render_json(findings, audited)
+    } else if format == "sarif" {
+        render_sarif(findings)
+    } else {
+        render_text(findings)
+    }
+
+    let output_file: Option<str> = match ctx.args.option_value("--output-file") {
+        .Some(v) => .Some(v),
+        .None => ctx.args.option_value("-o"),
+    }
+    match output_file {
+        .Some(path) => {
+            let resolved = uv.cmd.resolve_path(ctx.cwd, path)
+            uv.write_text_file(resolved, rendered)?
+        },
+        .None => {
+            if !rendered.is_empty() {
+                uv.cmd.write_stdout(rendered)?
+            }
+        },
+    }
+
+    let count: u64 = findings.len()
+    if count == 0 {
+        ctx.status("Found no known vulnerabilities in $audited package(s)")
+    } else {
+        ctx.status("Found $count known vulnerabilities in $audited package(s)")
+    }
+    if count > 0 { 1u8 } else { 0u8 }
+}

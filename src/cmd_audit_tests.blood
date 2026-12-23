@@ -1,0 +1,524 @@
+namespace uv.cmd_audit_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn ctx_for(argv: Vec<str>) -> uv.cmd.Context needs { std.sys.Env, std.sys.Fs } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    uv.cmd.Context.from_parsed(move parsed)
+}
+
+priv fn sample_finding() -> uv.cmd_audit.Finding {
+    let aliases: Vec<str> = ["CVE-2018-18074", "GHSA-x84v-xcm2-53pg"]
+    let fixed: Vec<str> = ["2.20.0"]
+    uv.cmd_audit.Finding {
+        package: "requests".clone(),
+        version: "2.19.0".clone(),
+        vulnerability: uv.cmd_audit.Vulnerability {
+            id: "PYSEC-2018-28".clone(),
+            summary: "Insufficiently Protected Credentials in Requests".clone(),
+            aliases,
+            fixed_versions: fixed,
+            link: "https://nvd.nist.gov/vuln/detail/CVE-2018-18074".clone(),
+        },
+    }
+}
+
+priv fn write_project(root: str, lock_text: str) needs { std.sys.Fs } fails { uv.Error } {
+    uv.make_dir_all(root)?
+    uv.write_text_file(
+        std.path.join(root, "pyproject.toml"),
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\ndependencies = [\"requests==2.19.0\"]\n",
+    )?
+    uv.write_text_file(std.path.join(root, "uv.lock"), lock_text)?
+}
+
+priv fn two_package_lock() -> str {
+    r#"version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [{ name = "requests" }]
+
+[[package]]
+name = "requests"
+version = "2.19.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "idna" }]
+
+[[package]]
+name = "idna"
+version = "2.7"
+source = { registry = "https://pypi.org/simple" }
+"#.clone()
+}
+
+priv fn rich_batch_payload() -> str {
+    r#"{"results":[{"vulns":[{"id":"PYSEC-2018-28","summary":"Insufficiently Protected Credentials in Requests","aliases":["CVE-2018-18074"],"affected":[{"ranges":[{"events":[{"fixed":"2.20.0"}]}]}]}]},{"vulns":[{"id":"PYSEC-2024-60","summary":"idna denial of service","aliases":["CVE-2024-3651"],"affected":[{"ranges":[{"events":[{"fixed":"3.7"}]}]}]}]}]}"#.clone()
+}
+
+test "service URL helpers normalize bases and endpoint URLs" {
+    assert uv.cmd_audit.service_base("https://api.osv.dev") == "https://api.osv.dev"
+    assert uv.cmd_audit.service_base("https://api.osv.dev/") == "https://api.osv.dev"
+    assert uv.cmd_audit.service_base("https://api.osv.dev/v1/querybatch") == "https://api.osv.dev"
+    assert uv.cmd_audit.service_base("https://api.osv.dev/v1/query") == "https://api.osv.dev"
+    assert uv.cmd_audit.service_base("https://api.osv.dev/v1/") == "https://api.osv.dev"
+    assert uv.cmd_audit.service_base("") == uv.cmd_audit.DEFAULT_SERVICE_URL
+    assert uv.cmd_audit.querybatch_url("https://api.osv.dev") == "https://api.osv.dev/v1/querybatch"
+    assert uv.cmd_audit.querybatch_url("https://api.osv.dev/v1/querybatch") == "https://api.osv.dev/v1/querybatch"
+    assert uv.cmd_audit.query_url("https://osv.test/") == "https://osv.test/v1/query"
+    assert uv.cmd_audit.vuln_url("https://osv.test", "PYSEC-2018-28") == "https://osv.test/v1/vulns/PYSEC-2018-28"
+}
+
+test "request builders emit OSV query and querybatch JSON" {
+    let packages: Vec<uv.cmd_audit.QueryPackage> = [
+        uv.cmd_audit.QueryPackage { name: "requests".clone(), version: "2.19.0".clone() },
+        uv.cmd_audit.QueryPackage { name: "idna".clone(), version: "2.7".clone() },
+    ]
+    let body = uv.cmd_audit.build_querybatch_body(packages)
+    let want = r#"{"queries":[{"package":{"ecosystem":"PyPI","name":"requests"},"version":"2.19.0"},{"package":{"ecosystem":"PyPI","name":"idna"},"version":"2.7"}]}"#
+    assert body == want
+
+    let one = uv.cmd_audit.QueryPackage { name: "requests".clone(), version: "2.19.0".clone() }
+    let single = uv.cmd_audit.build_query_body(one)
+    assert single == r#"{"package":{"ecosystem":"PyPI","name":"requests"},"version":"2.19.0"}"#
+}
+
+test "parse_querybatch_response maps results to packages and extracts metadata" {
+    let packages: Vec<uv.cmd_audit.QueryPackage> = [
+        uv.cmd_audit.QueryPackage { name: "requests".clone(), version: "2.19.0".clone() },
+        uv.cmd_audit.QueryPackage { name: "idna".clone(), version: "2.7".clone() },
+        uv.cmd_audit.QueryPackage { name: "certifi".clone(), version: "2020.1.0".clone() },
+    ]
+    let payload = r#"{
+      "results": [
+        {"vulns": [{
+          "id": "PYSEC-2018-28",
+          "summary": "Insufficiently Protected Credentials in Requests",
+          "aliases": ["CVE-2018-18074", "GHSA-x84v-xcm2-53pg"],
+          "affected": [{"package": {"ecosystem": "PyPI", "name": "requests"},
+                        "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.20.0"}]}]}],
+          "references": [{"type": "WEB", "url": "https://example.test/web"},
+                         {"type": "ADVISORY", "url": "https://nvd.nist.gov/vuln/detail/CVE-2018-18074"}]
+        }]},
+        {"vulns": [{
+          "id": "PYSEC-2021-1",
+          "summary": "idna denial of service",
+          "aliases": [],
+          "affected": [{"ranges": [{"events": [{"fixed": "3.7"}, {"fixed": "3.15"}]}]}]
+        }]},
+        {}
+      ]
+    }"#
+    let parsed_opt = uv.cmd_audit.parse_querybatch_response(payload, packages)?
+    let .Some(findings) = parsed_opt else {
+        assert false
+        return
+    }
+    assert findings.len() == 2u64
+    assert findings[0].package == "requests"
+    assert findings[0].version == "2.19.0"
+    assert findings[0].vulnerability.id == "PYSEC-2018-28"
+    assert findings[0].vulnerability.summary == "Insufficiently Protected Credentials in Requests"
+    assert findings[0].vulnerability.aliases == ["CVE-2018-18074", "GHSA-x84v-xcm2-53pg"]
+    assert findings[0].vulnerability.fixed_versions == ["2.20.0"]
+    assert findings[0].vulnerability.link == "https://nvd.nist.gov/vuln/detail/CVE-2018-18074"
+    assert findings[1].package == "idna"
+    assert findings[1].version == "2.7"
+    assert findings[1].vulnerability.fixed_versions == ["3.7", "3.15"]
+    assert findings[1].vulnerability.link.is_empty()
+
+    let packages2: Vec<uv.cmd_audit.QueryPackage> = [
+        uv.cmd_audit.QueryPackage { name: "requests".clone(), version: "2.19.0".clone() },
+    ]
+    assert uv.cmd_audit.parse_querybatch_response(r#"{"unexpected":true}"#, packages2)? is Option.None
+    assert uv.cmd_audit.parse_querybatch_response(r#"{"results":[]}"#, packages2)? is Option.None
+}
+
+test "parse_per_query_response and detail parser read OSV shapes" {
+    let package = uv.cmd_audit.QueryPackage { name: "requests".clone(), version: "2.19.0".clone() }
+    let payload = r#"{"vulns":[{"id":"PYSEC-1","summary":"single query vuln"}]}"#
+    let findings = uv.cmd_audit.parse_per_query_response(payload, package)?
+    assert findings.len() == 1u64
+    assert findings[0].package == "requests"
+    assert findings[0].vulnerability.id == "PYSEC-1"
+    let empty = uv.cmd_audit.parse_per_query_response("{}", package)?
+    assert empty.len() == 0u64
+
+    let detail = uv.cmd_audit.parse_vuln_detail(
+        r#"{"id":"PYSEC-1","summary":"Full summary","aliases":["CVE-2024-1"],"affected":[{"ranges":[{"events":[{"fixed":"1.2.3"}]}]}]}"#,
+    )?
+    assert detail.id == "PYSEC-1"
+    assert detail.summary == "Full summary"
+    assert detail.aliases == ["CVE-2024-1"]
+    assert detail.fixed_versions == ["1.2.3"]
+}
+
+test "renderers emit text lines, structured JSON, and SARIF 2.1.0" {
+    let finding = sample_finding()
+    let findings: Vec<uv.cmd_audit.Finding> = [finding]
+    let text = uv.cmd_audit.render_text(findings)
+    assert text == "requests 2.19.0 PYSEC-2018-28: Insufficiently Protected Credentials in Requests\n"
+
+    let empty: Vec<uv.cmd_audit.Finding> = []
+    assert uv.cmd_audit.render_text(empty).is_empty()
+
+    let json = uv.cmd_audit.render_json(findings, 2u64)
+    assert json.contains("\"audited_packages\":2")
+    assert json.contains("\"package\":\"requests\"")
+    assert json.contains("\"version\":\"2.19.0\"")
+    assert json.contains("\"id\":\"PYSEC-2018-28\"")
+    assert json.contains("\"aliases\":[\"CVE-2018-18074\",\"GHSA-x84v-xcm2-53pg\"]")
+    assert json.contains("\"fixed_versions\":[\"2.20.0\"]")
+    assert json.ends_with("\n")
+
+    let sarif = uv.cmd_audit.render_sarif(findings)
+    assert sarif.contains(r#""$schema":"https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json""#)
+    assert sarif.contains("\"version\":\"2.1.0\"")
+    assert sarif.contains("\"ruleId\":\"PYSEC-2018-28\"")
+    assert sarif.contains("\"fullyQualifiedName\":\"requests@2.19.0\"")
+    assert sarif.contains("\"logicalLocations\"")
+    assert sarif.ends_with("\n")
+
+    let empty_json = uv.cmd_audit.render_json(empty, 0u64)
+    assert empty_json.contains("\"vulnerabilities\":[]")
+    let empty_sarif = uv.cmd_audit.render_sarif(empty)
+    assert empty_sarif.contains("\"version\":\"2.1.0\"")
+    assert empty_sarif.contains("\"results\":[]")
+}
+
+test "filter_ignored matches IDs and aliases case-insensitively" {
+    let first = sample_finding()
+    let second = uv.cmd_audit.Finding {
+        package: "idna".clone(),
+        version: "2.7".clone(),
+        vulnerability: uv.cmd_audit.Vulnerability {
+            id: "PYSEC-2021-1".clone(),
+            summary: "idna denial of service".clone(),
+            aliases: ["CVE-2024-3651".clone()].to_vec(),
+            fixed_versions: ["3.7".clone()].to_vec(),
+            link: "".clone(),
+        },
+    }
+    let findings: Vec<uv.cmd_audit.Finding> = [first, second]
+
+    let no_ignores: Vec<str> = []
+    assert uv.cmd_audit.filter_ignored(findings, no_ignores).len() == 2u64
+
+    let alias_ignore: Vec<str> = ["cve-2018-18074".clone()]
+    let after_alias = uv.cmd_audit.filter_ignored(findings, alias_ignore)
+    assert after_alias.len() == 1u64
+    assert after_alias[0].vulnerability.id == "PYSEC-2021-1"
+
+    let id_ignore: Vec<str> = ["pysec-2021-1".clone()]
+    let after_id = uv.cmd_audit.filter_ignored(findings, id_ignore)
+    assert after_id.len() == 1u64
+    assert after_id[0].vulnerability.id == "PYSEC-2018-28"
+
+    let all_ignore: Vec<str> = ["CVE-2018-18074".clone(), "PYSEC-2021-1".clone()]
+    assert uv.cmd_audit.filter_ignored(findings, all_ignore).len() == 0u64
+}
+
+test "collect_audit_packages skips root and supports --no-dev and --only-dev" {
+    let deps: Vec<str> = ["requests>=2".clone()]
+    let dev_deps: Vec<str> = ["pytest>=8".clone()]
+    let proj = uv.project.Project {
+        root: "/work/app".clone(),
+        pyproject_path: "/work/app/pyproject.toml".clone(),
+        name: "demo".clone(),
+        version: "0.1.0".clone(),
+        description: "".clone(),
+        requires_python: Option.Some(">=3.12".clone()),
+        dependencies: deps,
+        dev_dependencies: dev_deps,
+    }
+    let lock = uv.lockfile.parse_lockfile(r#"version = 1
+revision = 3
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [{ name = "requests" }, { name = "pytest" }]
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "idna" }]
+
+[[package]]
+name = "idna"
+version = "3.4"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pytest"
+version = "8.0.0"
+source = { registry = "https://pypi.org/simple" }
+"#)?
+
+    let all = uv.cmd_audit.collect_audit_packages(proj, lock, false, false)?
+    assert all.len() == 3u64
+    assert all[0].name == "requests"
+    assert all[1].name == "idna"
+    assert all[2].name == "pytest"
+
+    let runtime_only = uv.cmd_audit.collect_audit_packages(proj, lock, true, false)?
+    assert runtime_only.len() == 2u64
+    assert runtime_only[0].name == "requests"
+    assert runtime_only[1].name == "idna"
+
+    let dev_only = uv.cmd_audit.collect_audit_packages(proj, lock, false, true)?
+    assert dev_only.len() == 1u64
+    assert dev_only[0].name == "pytest"
+}
+
+test "audit queries OSV querybatch via POST and exits 1 on findings" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        write_project("/work/app", two_package_lock())?
+        http.ClientStubCtrl.on_post("/v1/querybatch", 200u16, rich_batch_payload())
+
+        let ctx = ctx_for(["--directory", "/work/app", "audit"])?
+        let rc: u8 = uv.cmd_audit.run(ctx)?
+        assert rc == 1u8
+        let out = take_out()?
+        assert out == "requests 2.19.0 PYSEC-2018-28: Insufficiently Protected Credentials in Requests\nidna 2.7 PYSEC-2024-60: idna denial of service\n"
+        let err = take_err()?
+        assert err.contains("Found 2 known vulnerabilities in 2 package(s)")
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "https://api.osv.dev/v1/querybatch"
+        assert reqs[0].method == http.Method.Post
+        assert reqs[0].headers.get("Content-Type") == Option.Some("application/json")
+        let body = reqs[0].body.clone()
+        match body {
+            http.ClientBody.Text { data } => {
+                assert data == r#"{"queries":[{"package":{"ecosystem":"PyPI","name":"requests"},"version":"2.19.0"},{"package":{"ecosystem":"PyPI","name":"idna"},"version":"2.7"}]}"#
+            },
+            http.ClientBody.Json { data } => {
+                assert data == r#"{"queries":[{"package":{"ecosystem":"PyPI","name":"requests"},"version":"2.19.0"},{"package":{"ecosystem":"PyPI","name":"idna"},"version":"2.7"}]}"#
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "audit supports --ignore, --output-format json/sarif, and --output-file" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        write_project("/work/app", two_package_lock())?
+        let single_payload = r#"{"results":[{"vulns":[{"id":"PYSEC-2018-28","summary":"Insufficiently Protected Credentials in Requests"}]},{}]}"#
+        http.ClientStubCtrl.on_post("/v1/querybatch", 200u16, single_payload)
+
+        let ignore_ctx = ctx_for(["--directory", "/work/app", "audit", "--ignore", "PYSEC-2018-28"])?
+        assert uv.cmd_audit.run(ignore_ctx)? == 0u8
+        assert take_out()?.is_empty()
+        assert take_err()?.contains("Found no known vulnerabilities in 2 package(s)")
+
+        let json_ctx = ctx_for(["--directory", "/work/app", "audit", "--output-format", "json"])?
+        assert uv.cmd_audit.run(json_ctx)? == 1u8
+        let json_out = take_out()?
+        assert json_out.contains("\"audited_packages\":2")
+        assert json_out.contains("\"id\":\"PYSEC-2018-28\"")
+        assert json_out.contains("\"fixed_versions\":[]")
+        let _ = take_err()?
+
+        let sarif_ctx = ctx_for(["--directory", "/work/app", "audit", "--output-format", "sarif", "--output-file", "/work/app/report.sarif"])?
+        assert uv.cmd_audit.run(sarif_ctx)? == 1u8
+        assert take_out()?.is_empty()
+        let _ = take_err()?
+        let sarif_file = uv.read_text_file("/work/app/report.sarif")?
+        assert sarif_file.contains("\"version\":\"2.1.0\"")
+        assert sarif_file.contains("\"ruleId\":\"PYSEC-2018-28\"")
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "audit falls back to per-query when querybatch shape differs" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let lock_text = r#"version = 1
+revision = 3
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [{ name = "requests" }]
+
+[[package]]
+name = "requests"
+version = "2.19.0"
+source = { registry = "https://pypi.org/simple" }
+"#
+        write_project("/work/app", lock_text)?
+        http.ClientStubCtrl.on_post("/v1/querybatch", 200u16, r#"{"unexpected":true}"#)
+        http.ClientStubCtrl.on_post("/v1/query", 200u16, r#"{"vulns":[{"id":"PYSEC-1","summary":"single query vuln"}]}"#)
+
+        let ctx = ctx_for(["--directory", "/work/app", "audit"])?
+        assert uv.cmd_audit.run(ctx)? == 1u8
+        let out = take_out()?
+        assert out == "requests 2.19.0 PYSEC-1: single query vuln\n"
+        let _ = take_err()?
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].url == "https://api.osv.dev/v1/querybatch"
+        assert reqs[1].url == "https://api.osv.dev/v1/query"
+        let body = reqs[1].body.clone()
+        match body {
+            http.ClientBody.Text { data } => {
+                assert data == r#"{"package":{"ecosystem":"PyPI","name":"requests"},"version":"2.19.0"}"#
+            },
+            http.ClientBody.Json { data } => {
+                assert data == r#"{"package":{"ecosystem":"PyPI","name":"requests"},"version":"2.19.0"}"#
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "audit enriches minimal querybatch vulns via /v1/vulns/{id}" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let lock_text = r#"version = 1
+revision = 3
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [{ name = "requests" }]
+
+[[package]]
+name = "requests"
+version = "2.19.0"
+source = { registry = "https://pypi.org/simple" }
+"#
+        write_project("/work/app", lock_text)?
+        http.ClientStubCtrl.on_post("/v1/querybatch", 200u16, r#"{"results":[{"vulns":[{"id":"PYSEC-1","modified":"2024-01-01T00:00:00Z"}]}]}"#)
+        http.ClientStubCtrl.on_get(
+            "/v1/vulns/PYSEC-1",
+            200u16,
+            r#"{"id":"PYSEC-1","summary":"Enriched summary","aliases":["CVE-2024-0001"],"affected":[{"ranges":[{"events":[{"fixed":"2.0"}]}]}]}"#,
+        )
+
+        let ctx = ctx_for(["--directory", "/work/app", "audit"])?
+        assert uv.cmd_audit.run(ctx)? == 1u8
+        let out = take_out()?
+        assert out == "requests 2.19.0 PYSEC-1: Enriched summary\n"
+        let _ = take_err()?
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1].method == http.Method.Get
+        assert reqs[1].url == "https://api.osv.dev/v1/vulns/PYSEC-1"
+    }
+}
+
+test "audit error paths: missing project/lock, offline, invalid format, no packages" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let missing_ctx = ctx_for(["--directory", "/empty", "audit"])?
+        assert uv.cmd_audit.run(missing_ctx)? == 2u8
+        assert take_err()?.contains("pyproject.toml")
+
+        uv.make_dir_all("/work/nolock")?
+        uv.write_text_file(
+            "/work/nolock/pyproject.toml",
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )?
+        let no_lock_ctx = ctx_for(["--directory", "/work/nolock", "audit"])?
+        let no_lock_err: str = try {
+            let _ = uv.cmd_audit.run(no_lock_ctx)?
+            ""
+        } catch {
+            uv.Error { message } => message,
+        }
+        assert no_lock_err.contains("uv.lock")
+        assert no_lock_err.contains("uv lock")
+
+        let frozen_ctx = ctx_for(["--directory", "/work/nolock", "audit", "--frozen"])?
+        let frozen_err: str = try {
+            let _ = uv.cmd_audit.run(frozen_ctx)?
+            ""
+        } catch {
+            uv.Error { message } => message,
+        }
+        assert frozen_err.contains("--frozen/--locked")
+
+        write_project("/work/app", two_package_lock())?
+        let offline_ctx = ctx_for(["--directory", "/work/app", "--offline", "audit"])?
+        let offline_err: str = try {
+            let _ = uv.cmd_audit.run(offline_ctx)?
+            ""
+        } catch {
+            uv.Error { message } => message,
+        }
+        assert offline_err.contains("offline mode")
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let bad_format_ctx = ctx_for(["--directory", "/work/app", "audit", "--output-format", "xml"])?
+        assert uv.cmd_audit.run(bad_format_ctx)? == 2u8
+        let bad_format_err = take_err()?
+        assert bad_format_err.contains("possible values: text, json, sarif")
+
+        let lock_only = r#"version = 1
+revision = 3
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+"#
+        uv.make_dir_all("/work/empty")?
+        uv.write_text_file(
+            "/work/empty/pyproject.toml",
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = []\n",
+        )?
+        uv.write_text_file("/work/empty/uv.lock", lock_only)?
+        let empty_ctx = ctx_for(["--directory", "/work/empty", "audit", "--output-format", "json"])?
+        assert uv.cmd_audit.run(empty_ctx)? == 0u8
+        let empty_out = take_out()?
+        assert empty_out.contains("\"audited_packages\":0")
+        assert empty_out.contains("\"vulnerabilities\":[]")
+        assert take_err()?.contains("Found no known vulnerabilities in 0 package(s)")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
