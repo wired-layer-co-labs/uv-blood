@@ -1,0 +1,518 @@
+/// Handler for `uv publish`.
+namespace uv.cmd_publish
+
+pub const DEFAULT_PUBLISH_URL: str = "https://upload.pypi.org/legacy/"
+
+@derive(std.Eq, std.Show)
+pub struct UploadFile {
+    pub path: str,
+    pub filename: str,
+    pub name: str,
+    pub version: str,
+    pub filetype: str,
+    pub pyversion: str,
+    pub sha256: str,
+    pub md5: str,
+    pub size: u64,
+}
+
+pub struct FileCollection {
+    pub files: Vec<str>,
+    pub missing: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Credentials {
+    pub username: str,
+    pub password: str,
+}
+
+/// Simple wildcard matcher supporting `*` and `?` over a single path component.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while t < text.len() {
+        if p < pattern.len() && (pattern.byte(p) == text.byte(t) || pattern.byte(p) == 63u8) {
+            p += 1
+            t += 1
+        } else if p < pattern.len() && pattern.byte(p) == 42u8 {
+            star = .Some(p)
+            p += 1
+            mark = t
+        } else if star is .Some(s) {
+            p = s + 1
+            mark += 1
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == 42u8 {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+pub fn is_glob_pattern(pattern: str) -> bool {
+    for i in 0..pattern.len() {
+        let b = pattern.byte(i)
+        if b == 42u8 || b == 63u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn basename(path: str) -> str {
+    let i: u64 = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47u8 {
+            return path[i + 1..path.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+pub fn is_supported_distribution(filename: str) -> bool {
+    filename.ends_with(".whl") || filename.ends_with(".tar.gz")
+}
+
+/// Python tag component from a wheel filename (`py3` in `pkg-1.0-py3-none-any.whl`).
+pub fn wheel_pyversion(filename: str) -> str {
+    let stem: str = if filename.ends_with(".whl") {
+        filename[0..filename.len() - 4].clone()
+    } else {
+        filename.clone()
+    }
+    let parts = std.text.split(stem, "-")
+    if parts.len() >= 3 {
+        parts[parts.len() - 3].clone()
+    } else {
+        "any".clone()
+    }
+}
+
+/// Build Twine-compatible upload metadata from a distribution filename and its bytes.
+pub fn describe_upload(path: str, filename: str, data: [u8]) -> UploadFile fails { uv.Error } {
+    let name: str = ""
+    let version: str = ""
+    let filetype: str = ""
+    let pyversion: str = ""
+    if filename.ends_with(".whl") {
+        match uv.tags.parse_wheel_filename(filename) {
+            .Some(wheel) => {
+                name = wheel.name.clone()
+                version = wheel.version.clone()
+                filetype = "bdist_wheel".clone()
+                pyversion = wheel_pyversion(filename)
+            },
+            .None => fail uv.Error { message: "Failed to parse wheel filename: $filename" },
+        }
+    } else if filename.ends_with(".tar.gz") {
+        match uv.tags.parse_sdist_filename(filename) {
+            .Some(pair) => {
+                name = pair.0.clone()
+                version = pair.1.clone()
+                filetype = "sdist".clone()
+                pyversion = "source".clone()
+            },
+            .None => fail uv.Error { message: "Failed to parse sdist filename: $filename" },
+        }
+    } else {
+        fail uv.Error { message: "Unsupported file format: $filename" }
+    }
+    UploadFile {
+        path: path.clone(),
+        filename: filename.clone(),
+        name,
+        version,
+        filetype,
+        pyversion,
+        sha256: uv.index.sha256_hex(data),
+        md5: std.enc.hex_str(std.crypto.md5(data)),
+        size: data.len,
+    }
+}
+
+/// Base64 Basic authorization header value for `username:password`.
+pub fn basic_auth_header(username: str, password: str) -> str {
+    let raw = username.clone()
+    raw.push(":")
+    raw.push(password)
+    let raw_bytes: [u8] = raw
+    let encoded = std.enc.base64_str(raw_bytes, std.enc.Base64.Standard)
+    let out = "Basic "
+    out.push(encoded)
+    out
+}
+
+pub fn resolve_credentials(token: Option<str>, username: Option<str>, password: Option<str>) -> Option<Credentials> {
+    if token is .Some(t) {
+        if !t.is_empty() {
+            return .Some(Credentials { username: "__token__".clone(), password: t.clone() })
+        }
+    }
+    if username is .Some(u) && password is .Some(p) {
+        if !u.is_empty() {
+            return .Some(Credentials { username: u.clone(), password: p.clone() })
+        }
+    }
+    .None
+}
+
+pub fn make_boundary(sha256: str) -> str {
+    let take: u64 = if sha256.len() >= 24 { 24 } else { sha256.len() }
+    let out = "----uv-blood-"
+    out.push(sha256[0..take].clone())
+    out
+}
+
+pub fn multipart_content_type(boundary: str) -> str {
+    let out = "multipart/form-data; boundary="
+    out.push(boundary)
+    out
+}
+
+pub fn boundary_from_content_type(value: str) -> Option<str> {
+    let at: Option<u64> = try {
+        Option.Some(std.text.find(value, "boundary=")?)
+    } catch {
+        NotFound => .None,
+    }
+    if at is .Some(pos) {
+        return .Some(value[pos + 9..value.len()].clone())
+    }
+    .None
+}
+
+priv fn push_form_field(mut out: std.bytes.Bytes, boundary: str, name: str, value: str) {
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("\r\n")
+    out.push_str("Content-Disposition: form-data; name=\"")
+    out.push_str(name)
+    out.push_str("\"\r\n\r\n")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+/// Build a Twine-compatible multipart/form-data upload body.
+pub fn build_upload_body(meta: UploadFile, data: [u8], boundary: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len + 2048u64)
+    push_form_field(mut out, boundary, ":action", "file_upload")
+    push_form_field(mut out, boundary, "protocol_version", "1")
+    push_form_field(mut out, boundary, "metadata_version", "2.1")
+    push_form_field(mut out, boundary, "name", meta.name)
+    push_form_field(mut out, boundary, "version", meta.version)
+    push_form_field(mut out, boundary, "filetype", meta.filetype)
+    push_form_field(mut out, boundary, "pyversion", meta.pyversion)
+    push_form_field(mut out, boundary, "sha256_digest", meta.sha256)
+    push_form_field(mut out, boundary, "md5_digest", meta.md5)
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("\r\n")
+    out.push_str("Content-Disposition: form-data; name=\"file\"; filename=\"")
+    out.push_str(meta.filename)
+    out.push_str("\"\r\n")
+    out.push_str("Content-Type: application/octet-stream\r\n\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Whether a simple-index response mentions `filename`.
+pub fn index_mentions_file(body: str, filename: str) -> bool {
+    body.contains(filename)
+}
+
+priv fn split_pattern(pattern: str) -> (str, str) {
+    let i: u64 = pattern.len()
+    while i > 0 {
+        i -= 1
+        if pattern.byte(i) == 47u8 {
+            if i == 0 {
+                return ("/".clone(), pattern[1..pattern.len()].clone())
+            }
+            return (pattern[0..i].clone(), pattern[i + 1..pattern.len()].clone())
+        }
+    }
+    ("".clone(), pattern.clone())
+}
+
+priv fn list_names_or_empty(path: str) -> Vec<str> needs { std.sys.Fs } fails { uv.Error } {
+    let names: Vec<str> = []
+    try {
+        let entries = std.sys.Fs.list(path)?
+        for e in entries {
+            names.push(e.name.clone())
+        }
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+    names.sort()
+    names
+}
+
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } fails { uv.Error } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Expand patterns relative to `cwd` into supported distribution files.
+pub fn collect_files(patterns: Vec<str>, cwd: str) -> FileCollection needs { std.sys.Fs } fails { uv.Error } {
+    let files: Vec<str> = []
+    let missing: Option<str> = .None
+    for pattern in patterns {
+        if is_glob_pattern(pattern) {
+            let parts = split_pattern(pattern)
+            let dir_rel = parts.0
+            let leaf_pattern = parts.1
+            let dir_fs: str = if dir_rel.is_empty() {
+                cwd.clone()
+            } else {
+                uv.cmd.resolve_path(cwd, dir_rel)
+            }
+            let names = list_names_or_empty(dir_fs)?
+            for name in names {
+                if glob_match(leaf_pattern, name) {
+                    let display: str = if dir_rel.is_empty() {
+                        name.clone()
+                    } else {
+                        std.path.join(dir_rel, name.clone())
+                    }
+                    let fs_path = uv.cmd.resolve_path(cwd, display)
+                    if path_is_file(fs_path)? {
+                        if is_supported_distribution(name.clone()) && !files.contains(display.clone()) {
+                            files.push(display)
+                        }
+                    }
+                }
+            }
+        } else {
+            let fs_path = uv.cmd.resolve_path(cwd, pattern)
+            if path_is_file(fs_path)? {
+                if is_supported_distribution(basename(pattern)) && !files.contains(pattern.clone()) {
+                    files.push(pattern.clone())
+                }
+            } else if missing.is_none() {
+                missing = .Some(pattern.clone())
+            }
+        }
+    }
+    FileCollection { files, missing }
+}
+
+priv fn find_option(ctx: uv.cmd.Context, long: str, short: str) -> Option<str> {
+    let result: Option<str> = .None
+    for o in ctx.args.options {
+        let name = o.name.clone()
+        let is_match: bool = name == long || (!short.is_empty() && name == short) || uv.cli.canonical_flag_name(ctx.args.command, ctx.args.subcommand, name) == long
+        if is_match {
+            if o.value is .Some(v) {
+                result = .Some(v.clone())
+            }
+        }
+    }
+    result
+}
+
+priv fn option_or_env(ctx: uv.cmd.Context, long: str, short: str, env_name: str) -> Option<str> needs { std.sys.Env } {
+    match find_option(ctx, long, short) {
+        .Some(v) => .Some(v),
+        .None => match uv.env_var(env_name) {
+            .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+            .None => .None,
+        },
+    }
+}
+
+priv fn read_stdin_trimmed() -> str needs { std.sys.Stdio } fails { uv.Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot read $p: ${kind.message()}" },
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let text: str = try {
+        std.bytes.Bytes.into_str(move buf)?
+    } catch {
+        std.Malformed { at } => fail uv.Error { message: "stdin is not valid UTF-8 at byte $at" },
+    }
+    std.text.trim(text)
+}
+
+priv fn rstrip_slashes(text: str) -> str {
+    let end: u64 = text.len()
+    while end > 0 && text.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+priv fn check_index_has_file(base_url: str, package_name: str, filename: str) -> bool needs { http.Client } fails { uv.Error } {
+    let base = rstrip_slashes(base_url)
+    let url = "${base}/${uv.pep508.normalize_name(package_name)}/"
+    let req0: http.ClientRequest = http.ClientRequest.get(url)
+    let req1: http.ClientRequest = try {
+        req0.with_header("Accept", "application/vnd.pypi.simple.v1+json")?
+    } catch {
+        _ => fail uv.Error { message: "invalid HTTP request header" },
+    }
+    let req2: http.ClientRequest = req1.with_max_response_bytes(8u64 * 1024u64 * 1024u64)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req2)?
+    } catch {
+        err => fail uv.Error { message: http.ClientError.describe(err) },
+    }
+    if resp.status == 404u16 {
+        return false
+    }
+    if resp.status != 200u16 {
+        fail uv.Error { message: "check-url returned HTTP ${resp.status} for $url" }
+    }
+    let body: str = try {
+        resp.text()?
+    } catch {
+        err => fail uv.Error { message: http.ClientError.describe(err) },
+    }
+    index_mentions_file(body, filename)
+}
+
+/// Handle `uv publish [OPTIONS] [FILES]...`.
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let patterns: Vec<str> = if ctx.args.positionals.is_empty() {
+        let default: Vec<str> = []
+        default.push("dist/*".clone())
+        default
+    } else {
+        ctx.args.positionals.clone()
+    }
+    let collection = collect_files(patterns, ctx.cwd)?
+    if collection.missing is .Some(missing) {
+        uv.cmd.eprintln_err("error: File not found: $missing")
+        return 2
+    }
+    let files = collection.files
+    if files.is_empty() {
+        uv.cmd.eprintln_err("error: No files found to publish")
+        return 2
+    }
+
+    let publish_url: str = option_or_env(ctx, "--publish-url", "", "UV_PUBLISH_URL") ?? DEFAULT_PUBLISH_URL.clone()
+    let token = option_or_env(ctx, "--token", "-t", "UV_PUBLISH_TOKEN")
+    let username = option_or_env(ctx, "--username", "-u", "UV_PUBLISH_USERNAME")
+    let password0 = option_or_env(ctx, "--password", "-p", "UV_PUBLISH_PASSWORD")
+    let password: Option<str> = match password0 {
+        .Some(p) => if p == "-" { .Some(read_stdin_trimmed()?) } else { .Some(p) },
+        .None => .None,
+    }
+    let dry_run: bool = ctx.args.has_option("--dry-run")
+    let creds_opt = resolve_credentials(token, username, password)
+    if !dry_run && creds_opt is .None {
+        uv.cmd.eprintln_err("error: No token or username/password provided for publishing")
+        uv.cmd.eprintln_err("")
+        uv.cmd.eprintln_err("hint: Provide `--token`, or `--username` and `--password`")
+        return 2
+    }
+    let auth_header: str = match creds_opt {
+        .Some(c) => basic_auth_header(c.username, c.password),
+        .None => "".clone(),
+    }
+    let check_url: Option<str> = option_or_env(ctx, "--check-url", "", "UV_PUBLISH_CHECK_URL")
+    let total = files.len()
+    let noun = if total == 1 { "file" } else { "files" }
+    if dry_run {
+        ctx.status("Checking $total $noun against $publish_url")
+    } else {
+        ctx.status("Publishing $total $noun to $publish_url")
+    }
+    let failures: u64 = 0
+    for path in files {
+        let data: Vec<u8> = uv.read_bytes_file(uv.cmd.resolve_path(ctx.cwd, path.clone()))?
+        let filename = basename(path)
+        let meta = describe_upload(path.clone(), filename.clone(), data.view_of())?
+        let size_text = uv.cmd.format_bytes(meta.size)
+        if dry_run {
+            ctx.status("Would upload ${meta.path} ($size_text)")
+            continue
+        }
+        if check_url is .Some(base) {
+            if !base.is_empty() {
+                let exists: bool = try {
+                    check_index_has_file(base, meta.name.clone(), meta.filename.clone())?
+                } catch {
+                    uv.Error { message } => {
+                        uv.cmd.eprintln_err("error: Failed to check index for ${meta.filename}: $message")
+                        failures += 1
+                        continue
+                    },
+                }
+                if exists {
+                    ctx.status("Skipping ${meta.filename} (already exists)")
+                    continue
+                }
+            }
+        }
+        let boundary = make_boundary(meta.sha256)
+        let body = build_upload_body(meta.clone(), data.view_of(), boundary)
+        let req0: http.ClientRequest = http.ClientRequest.post(publish_url)
+        let req1: http.ClientRequest = try {
+            req0.with_header("Authorization", auth_header.clone())?
+        } catch {
+            _ => fail uv.Error { message: "invalid Authorization header" },
+        }
+        let req2: http.ClientRequest = try {
+            req1.with_header("Content-Type", multipart_content_type(boundary))?
+        } catch {
+            _ => fail uv.Error { message: "invalid Content-Type header" },
+        }
+        let req3: http.ClientRequest = req2.with_bytes_body(move body)
+        let resp: http.ClientResponse = try {
+            http.Client.execute(req3)?
+        } catch {
+            err => {
+                uv.cmd.eprintln_err("error: Failed to publish: ${meta.path}")
+                uv.cmd.eprintln_err("  cause: ${http.ClientError.describe(err)}")
+                failures += 1
+                continue
+            },
+        }
+        if resp.status == 200u16 || resp.status == 201u16 {
+            ctx.status("Published ${meta.filename} ($size_text)")
+        } else {
+            let response_text: str = try {
+                resp.text()?
+            } catch {
+                _ => "".clone(),
+            }
+            uv.cmd.eprintln_err("error: Failed to publish: ${meta.path}")
+            uv.cmd.eprintln_err("  status: ${resp.status}")
+            let trimmed = std.text.trim(response_text)
+            if !trimmed.is_empty() {
+                uv.cmd.eprintln_err("  response: $trimmed")
+            }
+            failures += 1
+        }
+    }
+    if failures > 0 {
+        let bad_noun = if failures == 1 { "file" } else { "files" }
+        uv.cmd.eprintln_err("Found issues with $failures $bad_noun")
+        return 1
+    }
+    0
+}

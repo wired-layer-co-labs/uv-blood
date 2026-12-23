@@ -1,0 +1,273 @@
+namespace uv.cmd_publish_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn make_ctx(argv: Vec<str>) -> uv.cmd.Context needs { std.sys.Env, std.sys.Fs } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    uv.cmd.Context.from_parsed(move parsed)
+}
+
+priv fn response_body_text(req: http.ClientRequest) -> str {
+    let body: Vec<u8> = match req.body.clone() {
+        http.ClientBody.Bytes { data } => data,
+        _ => [],
+    }
+    try {
+        std.text.from_utf8_slice(body.view_of())?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+test "publish pure helpers: globbing, auth header, metadata and multipart body" {
+    assert uv.cmd_publish.glob_match("*.whl", "demo-1.0.0-py3-none-any.whl")
+    assert !uv.cmd_publish.glob_match("*.whl", "demo-1.0.tar.gz")
+    assert uv.cmd_publish.glob_match("demo-?.whl", "demo-1.whl")
+    assert !uv.cmd_publish.glob_match("demo-?.whl", "demo-12.whl")
+    assert uv.cmd_publish.is_glob_pattern("dist/*.whl")
+    assert !uv.cmd_publish.is_glob_pattern("dist/demo.whl")
+    assert uv.cmd_publish.basename("dist/demo.whl") == "demo.whl"
+    assert uv.cmd_publish.basename("demo.whl") == "demo.whl"
+
+    assert uv.cmd_publish.basic_auth_header("__token__", "secret-tok") == "Basic X190b2tlbl9fOnNlY3JldC10b2s="
+    assert uv.cmd_publish.basic_auth_header("user", "pass") == "Basic dXNlcjpwYXNz"
+    assert uv.cmd_publish.resolve_credentials(Option.Some("tok"), Option.None, Option.None) == Option.Some(
+        uv.cmd_publish.Credentials { username: "__token__", password: "tok" },
+    )
+    assert uv.cmd_publish.resolve_credentials(Option.None, Option.Some("u"), Option.Some("p")) == Option.Some(
+        uv.cmd_publish.Credentials { username: "u", password: "p" },
+    )
+    assert uv.cmd_publish.resolve_credentials(Option.None, Option.Some("u"), Option.None) is Option.None
+
+    let payload: Vec<u8> = std.bytes.of_str("hello")
+    let wheel = uv.cmd_publish.describe_upload("dist/demo_pkg-1.0.0-py3-none-any.whl", "demo_pkg-1.0.0-py3-none-any.whl", payload.view_of())?
+    assert wheel.name == "demo-pkg"
+    assert wheel.version == "1.0.0"
+    assert wheel.filetype == "bdist_wheel"
+    assert wheel.pyversion == "py3"
+    assert wheel.size == 5u64
+    assert wheel.sha256 == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert wheel.md5 == "5d41402abc4b2a76b9719d911017c592"
+
+    let sdist = uv.cmd_publish.describe_upload("dist/demo_pkg-2.3.4.tar.gz", "demo_pkg-2.3.4.tar.gz", payload.view_of())?
+    assert sdist.name == "demo-pkg"
+    assert sdist.version == "2.3.4"
+    assert sdist.filetype == "sdist"
+    assert sdist.pyversion == "source"
+
+    let boundary = uv.cmd_publish.make_boundary(wheel.sha256)
+    assert boundary.starts_with("----uv-blood-")
+    assert uv.cmd_publish.boundary_from_content_type("multipart/form-data; boundary=$boundary") == Option.Some(boundary.clone())
+
+    let body = uv.cmd_publish.build_upload_body(wheel, payload.view_of(), boundary.clone())
+    let text = std.text.from_utf8_slice(body.view_of())?
+    assert text.starts_with("--$boundary\r\n")
+    assert text.ends_with("\r\n--$boundary--\r\n")
+    assert text.contains("Content-Disposition: form-data; name=\":action\"\r\n\r\nfile_upload")
+    assert text.contains("Content-Disposition: form-data; name=\"protocol_version\"\r\n\r\n1")
+    assert text.contains("Content-Disposition: form-data; name=\"metadata_version\"\r\n\r\n2.1")
+    assert text.contains("Content-Disposition: form-data; name=\"name\"\r\n\r\ndemo-pkg")
+    assert text.contains("Content-Disposition: form-data; name=\"version\"\r\n\r\n1.0.0")
+    assert text.contains("Content-Disposition: form-data; name=\"filetype\"\r\n\r\nbdist_wheel")
+    assert text.contains("Content-Disposition: form-data; name=\"pyversion\"\r\n\r\npy3")
+    assert text.contains("Content-Disposition: form-data; name=\"sha256_digest\"\r\n\r\n${wheel.sha256}")
+    assert text.contains("Content-Disposition: form-data; name=\"md5_digest\"\r\n\r\n${wheel.md5}")
+    assert text.contains("Content-Disposition: form-data; name=\"file\"; filename=\"demo_pkg-1.0.0-py3-none-any.whl\"")
+    assert text.contains("Content-Type: application/octet-stream\r\n\r\nhello\r\n")
+    assert uv.cmd_publish.index_mentions_file("{\"files\":[{\"filename\":\"demo_pkg-1.0.0-py3-none-any.whl\"}]}", "demo_pkg-1.0.0-py3-none-any.whl")
+    assert !uv.cmd_publish.index_mentions_file("<html>demo_pkg-1.0.0-py3-none-any.whl</html>", "other.whl")
+}
+
+test "publish dry-run expands globs, reports missing files, and ignores unsupported files without HTTP" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        uv.make_dir_all("/work/dist")?
+        uv.write_text_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", "hello")?
+        uv.write_text_file("/work/dist/demo_pkg-2.0.0.tar.gz", "source")?
+        uv.write_text_file("/work/dist/README.txt", "ignore")?
+
+        let ctx = make_ctx(["--directory", "/work", "publish", "--dry-run"])?
+        assert uv.cmd_publish.run(ctx)? == 0
+        let err = take_err()?
+        assert err.contains("Checking 2 files against https://upload.pypi.org/legacy/")
+        assert err.contains("Would upload dist/demo_pkg-1.0.0-py3-none-any.whl (5B)")
+        assert err.contains("Would upload dist/demo_pkg-2.0.0.tar.gz (6B)")
+        assert !err.contains("README")
+        assert take_out()? == ""
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let ctx2 = make_ctx(["--directory", "/work", "publish", "--dry-run", "dist/*.whl"])?
+        assert uv.cmd_publish.run(ctx2)? == 0
+        let err2 = take_err()?
+        assert err2.contains("Checking 1 file")
+        assert err2.contains("demo_pkg-1.0.0-py3-none-any.whl")
+        assert !err2.contains("demo_pkg-2.0.0.tar.gz")
+
+        let ctx3 = make_ctx(["--directory", "/work", "publish", "--dry-run", "missing.whl"])?
+        assert uv.cmd_publish.run(ctx3)? == 2
+        assert take_err()?.contains("File not found: missing.whl")
+
+        let ctx4 = make_ctx(["--directory", "/work", "publish", "--dry-run", "dist/*.nope"])?
+        assert uv.cmd_publish.run(ctx4)? == 2
+        assert take_err()?.contains("No files found to publish")
+
+        let ctx5 = make_ctx(["--directory", "/work", "publish", "dist/README.txt"])?
+        assert uv.cmd_publish.run(ctx5)? == 2
+        assert take_err()?.contains("No files found to publish")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "publish uploads multipart body with basic auth and handles success responses" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        uv.make_dir_all("/work/dist")?
+        uv.write_text_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", "hello")?
+        http.ClientStubCtrl.on_post("/legacy/", 200u16, "OK")
+
+        let ctx = make_ctx([
+            "--directory",
+            "/work",
+            "publish",
+            "--token",
+            "secret-tok",
+            "--publish-url",
+            "https://upload.pypi.org/legacy/",
+        ])?
+        assert uv.cmd_publish.run(ctx)? == 0
+        let err = take_err()?
+        assert err.contains("Publishing 1 file to https://upload.pypi.org/legacy/")
+        assert err.contains("Published demo_pkg-1.0.0-py3-none-any.whl (5B)")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        let req = reqs[0]
+        assert req.method == http.Method.Post
+        assert req.url == "https://upload.pypi.org/legacy/"
+        assert req.headers.get("Authorization") == Option.Some("Basic X190b2tlbl9fOnNlY3JldC10b2s=")
+        let content_type = req.headers.get("Content-Type") ?? ""
+        assert content_type.starts_with("multipart/form-data; boundary=")
+        let boundary = uv.cmd_publish.boundary_from_content_type(content_type) ?? ""
+        let body = response_body_text(req)
+        assert body.contains("name=\":action\"\r\n\r\nfile_upload")
+        assert body.contains("name=\"name\"\r\n\r\ndemo-pkg")
+        assert body.contains("name=\"version\"\r\n\r\n1.0.0")
+        assert body.contains("name=\"file\"; filename=\"demo_pkg-1.0.0-py3-none-any.whl\"")
+        assert body.contains("Content-Type: application/octet-stream\r\n\r\nhello\r\n")
+        assert body.ends_with("--$boundary--\r\n")
+
+        // 201 is also a successful upload status, using username/password auth.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        uv.write_text_file("/work/dist/demo_pkg-1.0.0.tar.gz", "source")?
+        http.ClientStubCtrl.on_post("/legacy/", 201u16, "created")
+        let ctx2 = make_ctx([
+            "--directory",
+            "/work",
+            "publish",
+            "--username",
+            "alice",
+            "--password",
+            "pw",
+            "--publish-url",
+            "https://upload.pypi.org/legacy/",
+            "dist/demo_pkg-1.0.0.tar.gz",
+        ])?
+        assert uv.cmd_publish.run(ctx2)? == 0
+        let err2 = take_err()?
+        assert err2.contains("Published demo_pkg-1.0.0.tar.gz")
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 1u64
+        assert reqs2[0].headers.get("Authorization") == Option.Some("Basic YWxpY2U6cHc=")
+        let body2 = response_body_text(reqs2[0])
+        assert body2.contains("name=\"filetype\"\r\n\r\nsdist")
+        assert body2.contains("name=\"pyversion\"\r\n\r\nsource")
+    }
+}
+
+test "publish reports upload errors with response body and exit 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        uv.make_dir_all("/work/dist")?
+        uv.write_text_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", "hello")?
+        http.ClientStubCtrl.on_post("/legacy/", 403u16, "invalid token")
+        let ctx = make_ctx([
+            "--directory",
+            "/work",
+            "publish",
+            "--token",
+            "bad",
+            "--publish-url",
+            "https://upload.pypi.org/legacy/",
+        ])?
+        assert uv.cmd_publish.run(ctx)? == 1
+        let err = take_err()?
+        assert err.contains("Failed to publish: dist/demo_pkg-1.0.0-py3-none-any.whl")
+        assert err.contains("status: 403")
+        assert err.contains("invalid token")
+        assert err.contains("Found issues with 1 file")
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        let ctx2 = make_ctx(["--directory", "/work", "publish", "--publish-url", "https://upload.pypi.org/legacy/"])?
+        assert uv.cmd_publish.run(ctx2)? == 2
+        assert take_err()?.contains("No token or username/password provided")
+    }
+}
+
+test "publish --check-url skips files that already exist in the simple index" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        uv.make_dir_all("/work/dist")?
+        uv.write_text_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", "hello")?
+        let index = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"demo-pkg\",\"files\":[{\"filename\":\"demo_pkg-1.0.0-py3-none-any.whl\"}]}"
+        http.ClientStubCtrl.on_get("/simple/demo-pkg/", 200u16, index)
+        let ctx = make_ctx([
+            "--directory",
+            "/work",
+            "publish",
+            "--token",
+            "tok",
+            "--publish-url",
+            "http://index.test/legacy/",
+            "--check-url",
+            "http://index.test/simple",
+        ])?
+        assert uv.cmd_publish.run(ctx)? == 0
+        let err = take_err()?
+        assert err.contains("Skipping demo_pkg-1.0.0-py3-none-any.whl (already exists)")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].method == http.Method.Get
+        assert reqs[0].url == "http://index.test/simple/demo-pkg/"
+        assert reqs[0].headers.get("Accept") == Option.Some("application/vnd.pypi.simple.v1+json")
+    }
+}
