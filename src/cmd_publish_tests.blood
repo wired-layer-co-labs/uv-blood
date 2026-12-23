@@ -22,10 +22,62 @@ priv fn response_body_text(req: http.ClientRequest) -> str {
         http.ClientBody.Bytes { data } => data,
         _ => [],
     }
+    std.text.from_utf8_lossy(body.view_of())
+}
+
+priv fn make_tar_gz(files: Vec<(str, str)>) -> Vec<u8> fails { uv.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    for f in files {
+        let data = std.bytes.of_str(f.1.clone())
+        let header = tar.Header.file(f.0.clone(), data.len())
+        try {
+            w.write_entry(header, data.view_of(), mut out)?
+        } catch {
+            e => fail uv.Error { message: "tar write failed: $e" },
+        }
+    }
     try {
-        std.text.from_utf8_slice(body.view_of())?
+        w.finish(mut out)?
     } catch {
-        std.Malformed { .. } => "",
+        e => fail uv.Error { message: "tar finish failed: $e" },
+    }
+    std.compress.gzip.compress(out.view_of())
+}
+
+priv fn make_wheel_bytes(meta_name: str, meta_version: str) -> Vec<u8> fails { uv.Error } {
+    let meta = "Metadata-Version: 2.1\nName: $meta_name\nVersion: $meta_version\nRequires-Dist: dep>=1.0\n"
+    let init_py = "VALUE = 1\n"
+    let wheel_meta = "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    let meta_bytes = std.bytes.of_str(meta)
+    let init_bytes = std.bytes.of_str(init_py)
+    let wheel_bytes_text = std.bytes.of_str(wheel_meta)
+    let arch = zip.Archive.new()
+    try {
+        zip.Archive.put(mut arch, "demo_pkg/__init__.py", init_bytes.view_of(), .Deflated)?
+        zip.Archive.put(mut arch, "demo_pkg-1.0.0.dist-info/METADATA", meta_bytes.view_of(), .Deflated)?
+        zip.Archive.put(mut arch, "demo_pkg-1.0.0.dist-info/WHEEL", wheel_bytes_text.view_of(), .Deflated)?
+    } catch {
+        e => fail uv.Error { message: "zip write failed: $e" },
+    }
+    zip.Archive.to_bytes(arch)
+}
+
+priv fn make_sdist_bytes(meta_name: str, meta_version: str) -> Vec<u8> fails { uv.Error } {
+    let pkg_info = "Metadata-Version: 2.1\nName: $meta_name\nVersion: $meta_version\nRequires-Dist: dep>=1.0\n"
+    let files: Vec<(str, str)> = [
+        ("demo_pkg-1.0.0/PKG-INFO", pkg_info),
+        ("demo_pkg-1.0.0/demo_pkg/__init__.py", "VALUE = 1\n"),
+    ]
+    make_tar_gz(files)?
+}
+
+priv fn upload_error(path: str, filename: str, data: [u8]) -> str {
+    try {
+        let _ = uv.cmd_publish.describe_upload(path, filename, data)?
+        ""
+    } catch {
+        uv.Error { message } => message,
     }
 }
 
@@ -49,28 +101,30 @@ test "publish pure helpers: globbing, auth header, metadata and multipart body" 
     )
     assert uv.cmd_publish.resolve_credentials(Option.None, Option.Some("u"), Option.None) is Option.None
 
-    let payload: Vec<u8> = std.bytes.of_str("hello")
-    let wheel = uv.cmd_publish.describe_upload("dist/demo_pkg-1.0.0-py3-none-any.whl", "demo_pkg-1.0.0-py3-none-any.whl", payload.view_of())?
+    let wheel_bytes = make_wheel_bytes("Demo-Pkg", "1.0.0")?
+    let wheel = uv.cmd_publish.describe_upload("dist/demo_pkg-1.0.0-py3-none-any.whl", "demo_pkg-1.0.0-py3-none-any.whl", wheel_bytes.view_of())?
     assert wheel.name == "demo-pkg"
     assert wheel.version == "1.0.0"
     assert wheel.filetype == "bdist_wheel"
     assert wheel.pyversion == "py3"
-    assert wheel.size == 5u64
-    assert wheel.sha256 == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-    assert wheel.md5 == "5d41402abc4b2a76b9719d911017c592"
+    assert wheel.size == wheel_bytes.len()
+    assert wheel.sha256 == uv.index.sha256_hex(wheel_bytes.view_of())
+    assert wheel.md5 == std.enc.hex_str(std.crypto.md5(wheel_bytes.view_of()))
 
-    let sdist = uv.cmd_publish.describe_upload("dist/demo_pkg-2.3.4.tar.gz", "demo_pkg-2.3.4.tar.gz", payload.view_of())?
+    let sdist_bytes = make_sdist_bytes("demo-pkg", "2.3.4")?
+    let sdist = uv.cmd_publish.describe_upload("dist/demo_pkg-2.3.4.tar.gz", "demo_pkg-2.3.4.tar.gz", sdist_bytes.view_of())?
     assert sdist.name == "demo-pkg"
     assert sdist.version == "2.3.4"
     assert sdist.filetype == "sdist"
     assert sdist.pyversion == "source"
+    assert sdist.size == sdist_bytes.len()
 
     let boundary = uv.cmd_publish.make_boundary(wheel.sha256)
     assert boundary.starts_with("----uv-blood-")
     assert uv.cmd_publish.boundary_from_content_type("multipart/form-data; boundary=$boundary") == Option.Some(boundary.clone())
 
-    let body = uv.cmd_publish.build_upload_body(wheel, payload.view_of(), boundary.clone())
-    let text = std.text.from_utf8_slice(body.view_of())?
+    let body = uv.cmd_publish.build_upload_body(wheel, wheel_bytes.view_of(), boundary.clone())
+    let text = std.text.from_utf8_lossy(body.view_of())
     assert text.starts_with("--$boundary\r\n")
     assert text.ends_with("\r\n--$boundary--\r\n")
     assert text.contains("Content-Disposition: form-data; name=\":action\"\r\n\r\nfile_upload")
@@ -83,7 +137,7 @@ test "publish pure helpers: globbing, auth header, metadata and multipart body" 
     assert text.contains("Content-Disposition: form-data; name=\"sha256_digest\"\r\n\r\n${wheel.sha256}")
     assert text.contains("Content-Disposition: form-data; name=\"md5_digest\"\r\n\r\n${wheel.md5}")
     assert text.contains("Content-Disposition: form-data; name=\"file\"; filename=\"demo_pkg-1.0.0-py3-none-any.whl\"")
-    assert text.contains("Content-Type: application/octet-stream\r\n\r\nhello\r\n")
+    assert text.contains("Content-Type: application/octet-stream\r\n\r\n")
     assert uv.cmd_publish.index_mentions_file("{\"files\":[{\"filename\":\"demo_pkg-1.0.0-py3-none-any.whl\"}]}", "demo_pkg-1.0.0-py3-none-any.whl")
     assert !uv.cmd_publish.index_mentions_file("<html>demo_pkg-1.0.0-py3-none-any.whl</html>", "other.whl")
 }
@@ -97,16 +151,18 @@ test "publish dry-run expands globs, reports missing files, and ignores unsuppor
         http.Client.Stub(.empty()),
     } {
         uv.make_dir_all("/work/dist")?
-        uv.write_text_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", "hello")?
-        uv.write_text_file("/work/dist/demo_pkg-2.0.0.tar.gz", "source")?
+        let wheel_bytes = make_wheel_bytes("Demo-Pkg", "1.0.0")?
+        let sdist_bytes = make_sdist_bytes("demo-pkg", "2.0.0")?
+        uv.write_bytes_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", wheel_bytes.clone())?
+        uv.write_bytes_file("/work/dist/demo_pkg-2.0.0.tar.gz", sdist_bytes.clone())?
         uv.write_text_file("/work/dist/README.txt", "ignore")?
 
         let ctx = make_ctx(["--directory", "/work", "publish", "--dry-run"])?
         assert uv.cmd_publish.run(ctx)? == 0
         let err = take_err()?
         assert err.contains("Checking 2 files against https://upload.pypi.org/legacy/")
-        assert err.contains("Would upload dist/demo_pkg-1.0.0-py3-none-any.whl (5B)")
-        assert err.contains("Would upload dist/demo_pkg-2.0.0.tar.gz (6B)")
+        assert err.contains("Would upload dist/demo_pkg-1.0.0-py3-none-any.whl (${uv.cmd.format_bytes(wheel_bytes.len())})")
+        assert err.contains("Would upload dist/demo_pkg-2.0.0.tar.gz (${uv.cmd.format_bytes(sdist_bytes.len())})")
         assert !err.contains("README")
         assert take_out()? == ""
         assert http.ClientStubCtrl.request_count() == 0u64
@@ -142,7 +198,8 @@ test "publish uploads multipart body with basic auth and handles success respons
         http.Client.Stub(http.ClientStubConfig.empty()),
     } {
         uv.make_dir_all("/work/dist")?
-        uv.write_text_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", "hello")?
+        let wheel_bytes = make_wheel_bytes("Demo-Pkg", "1.0.0")?
+        uv.write_bytes_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", wheel_bytes)?
         http.ClientStubCtrl.on_post("/legacy/", 200u16, "OK")
 
         let ctx = make_ctx([
@@ -157,7 +214,7 @@ test "publish uploads multipart body with basic auth and handles success respons
         assert uv.cmd_publish.run(ctx)? == 0
         let err = take_err()?
         assert err.contains("Publishing 1 file to https://upload.pypi.org/legacy/")
-        assert err.contains("Published demo_pkg-1.0.0-py3-none-any.whl (5B)")
+        assert err.contains("Published demo_pkg-1.0.0-py3-none-any.whl")
         assert http.ClientStubCtrl.request_count() == 1u64
         let reqs = http.ClientStubCtrl.requests()
         let req = reqs[0]
@@ -172,13 +229,14 @@ test "publish uploads multipart body with basic auth and handles success respons
         assert body.contains("name=\"name\"\r\n\r\ndemo-pkg")
         assert body.contains("name=\"version\"\r\n\r\n1.0.0")
         assert body.contains("name=\"file\"; filename=\"demo_pkg-1.0.0-py3-none-any.whl\"")
-        assert body.contains("Content-Type: application/octet-stream\r\n\r\nhello\r\n")
+        assert body.contains("Content-Type: application/octet-stream\r\n\r\n")
         assert body.ends_with("--$boundary--\r\n")
 
         // 201 is also a successful upload status, using username/password auth.
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
-        uv.write_text_file("/work/dist/demo_pkg-1.0.0.tar.gz", "source")?
+        let sdist_bytes = make_sdist_bytes("demo-pkg", "1.0.0")?
+        uv.write_bytes_file("/work/dist/demo_pkg-1.0.0.tar.gz", sdist_bytes)?
         http.ClientStubCtrl.on_post("/legacy/", 201u16, "created")
         let ctx2 = make_ctx([
             "--directory",
@@ -213,7 +271,8 @@ test "publish reports upload errors with response body and exit 1" {
         http.Client.Stub(http.ClientStubConfig.empty()),
     } {
         uv.make_dir_all("/work/dist")?
-        uv.write_text_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", "hello")?
+        let wheel_bytes = make_wheel_bytes("Demo-Pkg", "1.0.0")?
+        uv.write_bytes_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", wheel_bytes)?
         http.ClientStubCtrl.on_post("/legacy/", 403u16, "invalid token")
         let ctx = make_ctx([
             "--directory",
@@ -247,7 +306,8 @@ test "publish --check-url skips files that already exist in the simple index" {
         http.Client.Stub(http.ClientStubConfig.empty()),
     } {
         uv.make_dir_all("/work/dist")?
-        uv.write_text_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", "hello")?
+        let wheel_bytes = make_wheel_bytes("Demo-Pkg", "1.0.0")?
+        uv.write_bytes_file("/work/dist/demo_pkg-1.0.0-py3-none-any.whl", wheel_bytes)?
         let index = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"demo-pkg\",\"files\":[{\"filename\":\"demo_pkg-1.0.0-py3-none-any.whl\"}]}"
         http.ClientStubCtrl.on_get("/simple/demo-pkg/", 200u16, index)
         let ctx = make_ctx([
@@ -270,4 +330,45 @@ test "publish --check-url skips files that already exist in the simple index" {
         assert reqs[0].url == "http://index.test/simple/demo-pkg/"
         assert reqs[0].headers.get("Accept") == Option.Some("application/vnd.pypi.simple.v1+json")
     }
+}
+
+
+test "publish reads metadata from dist internals and rejects invalid distributions" {
+    let wheel_bytes = make_wheel_bytes("Actual-Name", "9.8.7")?
+    let wheel = uv.cmd_publish.describe_upload("dist/demo_pkg-1.0.0-py3-none-any.whl", "demo_pkg-1.0.0-py3-none-any.whl", wheel_bytes.view_of())?
+    assert wheel.name == "actual-name"
+    assert wheel.version == "9.8.7"
+    assert wheel.filetype == "bdist_wheel"
+    assert wheel.pyversion == "py3"
+    let boundary = uv.cmd_publish.make_boundary(wheel.sha256)
+    let body = uv.cmd_publish.build_upload_body(wheel, wheel_bytes.view_of(), boundary)
+    let text = std.text.from_utf8_lossy(body.view_of())
+    assert text.contains("Content-Disposition: form-data; name=\"name\"\r\n\r\nactual-name")
+    assert text.contains("Content-Disposition: form-data; name=\"version\"\r\n\r\n9.8.7")
+
+    let sdist_bytes = make_sdist_bytes("Sdist-Real", "2.0.0")?
+    let sdist = uv.cmd_publish.describe_upload("dist/demo_pkg-1.0.0.tar.gz", "demo_pkg-1.0.0.tar.gz", sdist_bytes.view_of())?
+    assert sdist.name == "sdist-real"
+    assert sdist.version == "2.0.0"
+    let boundary2 = uv.cmd_publish.make_boundary(sdist.sha256)
+    let body2 = uv.cmd_publish.build_upload_body(sdist, sdist_bytes.view_of(), boundary2)
+    let text2 = std.text.from_utf8_lossy(body2.view_of())
+    assert text2.contains("Content-Disposition: form-data; name=\"name\"\r\n\r\nsdist-real")
+    assert text2.contains("Content-Disposition: form-data; name=\"version\"\r\n\r\n2.0.0")
+
+    let py_files: Vec<(str, str)> = [
+        ("weird-0.1.0/pyproject.toml", "[project]\nname = \"Py-Proj\"\nversion = \"0.1.0\"\ndependencies = [\"a>=1\"]\n"),
+    ]
+    let py_sdist = make_tar_gz(py_files)?
+    let py_meta = uv.cmd_publish.describe_upload("dist/proj-0.1.0.tar.gz", "proj-0.1.0.tar.gz", py_sdist.view_of())?
+    assert py_meta.name == "py-proj"
+    assert py_meta.version == "0.1.0"
+
+    let payload: Vec<u8> = std.bytes.of_str("hello")
+    assert upload_error("dist/demo_pkg-1.0.0-py3-none-any.whl", "demo_pkg-1.0.0-py3-none-any.whl", payload.view_of()).contains("invalid wheel")
+    assert upload_error("dist/demo_pkg-1.0.0.tar.gz", "demo_pkg-1.0.0.tar.gz", payload.view_of()).contains("invalid sdist")
+    assert upload_error("dist/demo_pkg-1.0.0-py3-none-any.whl", "demo_pkg-1.0.0-py3-none-any.whl", sdist_bytes.view_of()).contains("invalid wheel")
+    assert upload_error("dist/demo_pkg-1.0.0.tar.gz", "demo_pkg-1.0.0.tar.gz", wheel_bytes.view_of()).contains("invalid sdist")
+    assert upload_error("dist/demo_pkg.zip", "demo_pkg.zip", payload.view_of()).contains("Unsupported file format")
+    assert upload_error("dist/bad.whl", "bad.whl", payload.view_of()).contains("Failed to parse wheel filename")
 }

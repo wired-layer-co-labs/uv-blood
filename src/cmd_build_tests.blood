@@ -343,6 +343,76 @@ test "uv build default both artifacts in MemFs, optional flags, and sdist->wheel
     }
 }
 
+priv fn pep517_backend_source() -> str {
+    r#"
+import io
+import os
+import tarfile
+import zipfile
+
+
+def get_requires_for_build_wheel(config_settings=None):
+    return []
+
+
+def get_requires_for_build_sdist(config_settings=None):
+    return []
+
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    name = "mini_demo-0.1.0-py3-none-any.whl"
+    path = os.path.join(wheel_directory, name)
+    dist_info = "mini_demo-0.1.0.dist-info"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mini_demo/__init__.py", "VALUE = 42\n")
+        zf.writestr("from_backend.txt", "built-by-backend\n")
+        zf.writestr(
+            dist_info + "/METADATA",
+            "Metadata-Version: 2.1\nName: mini-demo\nVersion: 0.1.0\n",
+        )
+        zf.writestr(
+            dist_info + "/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: mini\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+    return name
+
+
+def build_sdist(sdist_directory, config_settings=None):
+    name = "mini_demo-0.1.0.tar.gz"
+    path = os.path.join(sdist_directory, name)
+    root = "mini_demo-0.1.0"
+    payload = b"Metadata-Version: 2.1\nName: mini-demo\nVersion: 0.1.0\n"
+    with tarfile.open(path, "w:gz") as tf:
+        for rel, data in [
+            ("PKG-INFO", payload),
+            ("pyproject.toml", b"[project]\nname = \"mini-demo\"\nversion = \"0.1.0\"\n"),
+            ("from_backend.txt", b"built-by-backend\n"),
+        ]:
+            info = tarfile.TarInfo(root + "/" + rel)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return name
+"#
+}
+
+priv fn write_setuptools_stub_project(root: str) -> () needs { std.sys.Fs } fails { uv.Error } {
+    write_file(
+        "${root}/pyproject.toml",
+        "[build-system]\nrequires = []\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"mini-demo\"\nversion = \"0.1.0\"\n",
+    )?
+    write_file("${root}/setuptools/build_meta.py", pep517_backend_source())?
+    write_file("${root}/mini_demo/__init__.py", "VALUE = 42\n")?
+}
+
+priv fn wheel_entry_names(path: str) -> Vec<str> needs { std.sys.Fs } fails { uv.Error } {
+    let arch = read_wheel(path)?
+    let names: Vec<str> = []
+    for e in zip.Archive.entries(arch) {
+        names.push(e.path.clone())
+    }
+    names
+}
+
 test "setuptools legacy flat layout, workspace packages, missing project, and unsupported backend" {
     provide {
         std.sys.MemFs,
@@ -402,7 +472,7 @@ test "setuptools legacy flat layout, workspace packages, missing project, and un
         assert err.contains("pyproject.toml")
         assert err.contains("does not appear to be a Python project")
 
-        // Unsupported backend falls back to python -m build; Process.Test produces no artifact -> clear error.
+        // Unsupported backend runs the PEP 517 path; in MemFs no Python interpreter/venv is available.
         let other = "/work/hatch"
         write_file("${other}/pyproject.toml", "[project]\nname = \"hatch-proj\"\nversion = \"0.1.0\"\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n")?
         write_file("${other}/hatch_proj/__init__.py", "X = 1\n")?
@@ -410,8 +480,7 @@ test "setuptools legacy flat layout, workspace packages, missing project, and un
         let err = take_err()?
         assert err.contains("Failed to build")
         assert err.contains("hatchling.build")
-        assert err.contains("not supported")
-        assert err.contains("python3 -m build")
+        assert err.contains("PEP 517")
         assert !uv.file_exists("${other}/dist/hatch_proj-0.1.0-py3-none-any.whl")?
     }
 }
@@ -433,5 +502,92 @@ test "real TempDir integration writes valid wheel and sdist" {
         assert read_zip_text(arch, "demo_pkg/__init__.py")?.contains("def main()")
         let entries = read_sdist(sdist)?
         assert sdist_text(entries, "demo_pkg-1.2.3/PKG-INFO")?.contains("Name: Demo-Pkg\n")
+    }
+}
+
+
+test "PEP 517 backend-path builds wheel and sdist in an isolated env offline" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td = std.r#test.TempDir.with_prefix("uv-build-pep517-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let root = td.join("proj")?
+        let out = td.join("out")?
+        let cache = td.join("cache")?
+        write_file(
+            "${root}/pyproject.toml",
+            "[build-system]\nrequires = []\nbuild-backend = \"mini_backend\"\nbackend-path = [\".\"]\n\n[project]\nname = \"mini-demo\"\nversion = \"0.1.0\"\n",
+        )?
+        write_file("${root}/mini_backend.py", pep517_backend_source())?
+        write_file("${root}/mini_demo/__init__.py", "VALUE = 42\n")?
+
+        assert run_build(root, ["--out-dir", out.clone(), "--cache-dir", cache.clone()])? == 0
+        let err = take_err()?
+        assert err.contains("Successfully built")
+        assert err.contains("mini_demo-0.1.0.tar.gz")
+        assert err.contains("mini_demo-0.1.0-py3-none-any.whl")
+        let wheel_path = std.path.join(out.clone(), "mini_demo-0.1.0-py3-none-any.whl")
+        let sdist_path = std.path.join(out, "mini_demo-0.1.0.tar.gz")
+        let arch = read_wheel(wheel_path)?
+        assert read_zip_text(arch, "from_backend.txt")?.trim() == "built-by-backend"
+        assert read_zip_text(arch, "mini_demo-0.1.0.dist-info/METADATA")?.contains("Name: mini-demo\n")
+        let entries = read_sdist(sdist_path)?
+        let rels: Vec<str> = []
+        for f in entries {
+            rels.push(f.rel.clone())
+        }
+        assert rels.contains("mini_demo-0.1.0/from_backend.txt")
+        assert sdist_text(entries, "mini_demo-0.1.0/PKG-INFO")?.contains("Name: mini-demo\n")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "C sources and --force-pep517 route pure setuptools projects through PEP 517" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td = std.r#test.TempDir.with_prefix("uv-build-force-pep517-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let cache = td.join("cache")?
+
+        // Pure-Python setuptools project without C sources stays on the native fast path.
+        let native_root = td.join("native")?
+        write_setuptools_stub_project(native_root.clone())?
+        let native_out = td.join("native-out")?
+        assert run_build(native_root, ["--wheel", "--out-dir", native_out.clone(), "--cache-dir", cache.clone()])? == 0
+        let _ = take_err()?
+        let native_names = wheel_entry_names(std.path.join(native_out, "mini_demo-0.1.0-py3-none-any.whl"))?
+        assert !native_names.contains("from_backend.txt")
+        assert native_names.contains("mini_demo/__init__.py")
+
+        // --force-pep517 forces the isolated PEP 517 backend even for a simple project.
+        let forced_root = td.join("forced")?
+        write_setuptools_stub_project(forced_root.clone())?
+        let forced_out = td.join("forced-out")?
+        assert run_build(forced_root, ["--wheel", "--force-pep517", "--out-dir", forced_out.clone(), "--cache-dir", cache.clone()])? == 0
+        let err = take_err()?
+        assert err.contains("Successfully built")
+        let forced_names = wheel_entry_names(std.path.join(forced_out, "mini_demo-0.1.0-py3-none-any.whl"))?
+        assert forced_names.contains("from_backend.txt")
+
+        // Native C/C++/Cython sources always select the PEP 517 backend.
+        let c_root = td.join("with-c")?
+        write_setuptools_stub_project(c_root.clone())?
+        write_file("${c_root}/native.c", "int f(void) { return 1; }\n")?
+        let c_out = td.join("with-c-out")?
+        assert run_build(c_root, ["--wheel", "--out-dir", c_out.clone(), "--cache-dir", cache.clone()])? == 0
+        let _ = take_err()?
+        let c_names = wheel_entry_names(std.path.join(c_out, "mini_demo-0.1.0-py3-none-any.whl"))?
+        assert c_names.contains("from_backend.txt")
+        assert http.ClientStubCtrl.request_count() == 0u64
     }
 }
