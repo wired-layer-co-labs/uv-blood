@@ -1,0 +1,535 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>uv-blood — Python Package &amp; Project Manager in Blood</title>
+  <meta name="description" content="A ground-up rewrite of uv — the Python package and project manager — written in the Blood programming language by Wired Layer Co Labs." />
+  <style>
+    :root {
+      --bg: #090b10;
+      --surface: #111520;
+      --surface-2: #171c2b;
+      --border: #232a3d;
+      --text: #e6ebf5;
+      --muted: #98a4be;
+      --accent: #f43f5e;
+      --accent-soft: rgba(244, 63, 94, 0.14);
+      --blue: #60a5fa;
+      --green: #34d399;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+      --radius: 12px;
+      --maxw: 1080px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background:
+        radial-gradient(900px 420px at 15% -10%, rgba(244, 63, 94, 0.14), transparent 60%),
+        radial-gradient(700px 380px at 85% 0%, rgba(96, 165, 250, 0.10), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .wrap {
+      max-width: var(--maxw);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(10px);
+      background: rgba(9, 11, 16, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      color: var(--text);
+      letter-spacing: -0.02em;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--accent);
+      box-shadow: 0 0 14px var(--accent);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 0.92rem;
+    }
+
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+
+    section { padding: 72px 0; }
+    section + section { border-top: 1px solid var(--border); }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(244, 63, 94, 0.35);
+      color: #fda4af;
+      font-size: 0.82rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      margin-bottom: 18px;
+    }
+
+    h1 {
+      margin: 0 0 18px;
+      font-size: clamp(2.2rem, 5vw, 3.6rem);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+    }
+
+    .lead {
+      max-width: 720px;
+      font-size: 1.12rem;
+      color: var(--muted);
+      margin: 0 0 30px;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 18px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.95rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .btn:hover {
+      text-decoration: none;
+      border-color: #3a4563;
+      background: var(--surface-2);
+      transform: translateY(-1px);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .btn-primary:hover {
+      background: #e11d48;
+      border-color: #e11d48;
+    }
+
+    h2 {
+      margin: 0 0 10px;
+      font-size: 1.75rem;
+      letter-spacing: -0.02em;
+    }
+
+    .section-sub {
+      color: var(--muted);
+      margin: 0 0 28px;
+      max-width: 680px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 1.04rem;
+      letter-spacing: -0.01em;
+    }
+
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.93rem;
+    }
+
+    .code-box {
+      position: relative;
+      background: #0c1019;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .copy-btn {
+      font-family: var(--sans);
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .copy-btn:hover { border-color: #465378; }
+
+    pre {
+      margin: 0;
+      padding: 16px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.88rem;
+      line-height: 1.55;
+      color: #dbe4f6;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.9em;
+      background: rgba(148, 163, 184, 0.12);
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+
+    pre code {
+      background: transparent;
+      padding: 0;
+      font-size: inherit;
+    }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+
+    .tab {
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.88rem;
+      cursor: pointer;
+    }
+
+    .tab.active {
+      background: var(--accent-soft);
+      border-color: rgba(244, 63, 94, 0.45);
+      color: #fff;
+    }
+
+    .cmd-panel { display: none; }
+    .cmd-panel.active { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+
+    .cmd-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+
+    .cmd-item code {
+      display: inline-block;
+      color: var(--green);
+      background: rgba(52, 211, 153, 0.10);
+      margin-bottom: 6px;
+    }
+
+    .cmd-item p {
+      margin: 0;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 36px 0 48px;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    .footer-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    @media (max-width: 680px) {
+      .nav-links { display: none; }
+      section { padding: 52px 0; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="#hero">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>uv-blood</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#quickstart">Quickstart</a>
+        <a href="#features">Features</a>
+        <a href="#commands">Commands</a>
+        <a href="#docs">Docs</a>
+        <a href="https://github.com/wired-layer-co-labs/uv-blood" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section id="hero">
+      <div class="wrap">
+        <div class="eyebrow">Wired Layer Co Labs · Pure Blood</div>
+        <h1>A rewrite of <code>uv</code> in Blood.</h1>
+        <p class="lead">
+          <code>uv-blood</code> reimplements the core workflows of Astral's Python package and project manager
+          using <a href="https://blood-lang.org" target="_blank" rel="noopener">Blood</a> — with explicit algebraic effects,
+          typed failures, deterministic builds, and zero Python/Rust/C shims inside <code>src/</code>.
+        </p>
+        <div class="actions">
+          <a class="btn btn-primary" href="https://github.com/wired-layer-co-labs/uv-blood" target="_blank" rel="noopener">View on GitHub</a>
+          <a class="btn" href="#quickstart">Build &amp; Quickstart</a>
+          <a class="btn" href="https://github.com/wired-layer-co-labs/uv-blood/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener">Architecture</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <div class="wrap">
+        <h2>Install &amp; Quickstart</h2>
+        <p class="section-sub">
+          Clone the repository and build the native <code>uv</code> binary with the Blood toolchain.
+        </p>
+        <div class="code-box">
+          <div class="code-head">
+            <span>shell</span>
+            <button class="copy-btn" type="button" data-copy="quickstart-code">Copy</button>
+          </div>
+          <pre id="quickstart-code"><code>git clone https://github.com/wired-layer-co-labs/uv-blood.git
+cd uv-blood
+export PATH="$HOME/.blood/bin:$PATH"
+
+# Type-check &amp; build the binary
+blood check src/
+blood build uv.main -o bin/uv
+
+# Try it out
+./bin/uv --version
+./bin/uv init hello-app
+./bin/uv venv</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="wrap">
+        <h2>Architecture &amp; Capabilities</h2>
+        <p class="section-sub">
+          Modular, pure-Blood layers with explicit capability requirements (<code>std.sys.Fs</code>,
+          <code>std.sys.Env</code>, <code>std.sys.Process</code>, <code>http.Client</code>) and unified <code>uv.Error</code> handling.
+        </p>
+        <div class="grid">
+          <article class="card">
+            <h3>PEP Standards Engine</h3>
+            <p>PEP 440 versions &amp; specifiers, PEP 508 requirements &amp; environment markers, PEP 503 name normalization, and PEP 425/600 wheel tag ranking.</p>
+          </article>
+          <article class="card">
+            <h3>Backtracking Resolver &amp; Index</h3>
+            <p>PEP 691 Simple API JSON client, SHA-256 verification, PEP 658 metadata fetch, offline cache support, and deterministic topological resolution.</p>
+          </article>
+          <article class="card">
+            <h3>Safe Wheel Installer</h3>
+            <p>Pure-Blood ZIP extraction with path-traversal rejection, <code>.data/{purelib,platlib,scripts,headers,data}</code> mapping, <code>#!python</code> shebang rewriting, POSIX chmod, and <code>RECORD</code>-backed uninstall.</p>
+          </article>
+          <article class="card">
+            <h3>Project &amp; Lockfile Management</h3>
+            <p>Comment-preserving <code>pyproject.toml</code> edits (PEP 621 &amp; PEP 735 dev groups) and uv-compatible <code>uv.lock</code> parsing &amp; rendering.</p>
+          </article>
+          <article class="card">
+            <h3>Virtual Environments</h3>
+            <p>Interpreter discovery across flags, <code>.python-version</code>, <code>UV_PYTHON</code>, and <code>PATH</code>, plus POSIX virtualenv creation and inspection.</p>
+          </article>
+          <article class="card">
+            <h3>Cache &amp; Effect-Safe Testing</h3>
+            <p>XDG/<code>UV_CACHE_DIR</code> cache sizing, cleaning, and pruning, tested with Blood's <code>TempDir</code> and in-memory <code>MemFs</code> layers.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="commands">
+      <div class="wrap">
+        <h2>Supported Command Surface</h2>
+        <p class="section-sub">
+          Designed for behavior-compatible coverage of everyday <code>uv</code> workflows.
+        </p>
+
+        <div class="tabs" role="tablist" aria-label="Command groups">
+          <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="project">Projects</button>
+          <button class="tab" type="button" role="tab" aria-selected="false" data-tab="pip">Pip Interface</button>
+          <button class="tab" type="button" role="tab" aria-selected="false" data-tab="python">Python &amp; Venv</button>
+          <button class="tab" type="button" role="tab" aria-selected="false" data-tab="tools">Tools, Cache &amp; Self</button>
+        </div>
+
+        <div class="cmd-panel active" data-panel="project">
+          <div class="cmd-item"><code>uv init [PATH]</code><p>Create a minimal PEP 621 project with <code>pyproject.toml</code>.</p></div>
+          <div class="cmd-item"><code>uv add / remove</code><p>Edit dependencies and dev groups while preserving TOML layout.</p></div>
+          <div class="cmd-item"><code>uv lock / sync</code><p>Resolve dependencies to <code>uv.lock</code> and synchronize <code>.venv</code>.</p></div>
+          <div class="cmd-item"><code>uv run [CMD]</code><p>Run commands or Python modules inside the project environment.</p></div>
+          <div class="cmd-item"><code>uv tree / export</code><p>Inspect the dependency graph or export lockfiles to <code>requirements.txt</code>.</p></div>
+          <div class="cmd-item"><code>uv version</code><p>Read or update the project's version (<code>--short</code>, <code>--bump</code>).</p></div>
+        </div>
+
+        <div class="cmd-panel" data-panel="pip">
+          <div class="cmd-item"><code>uv pip compile</code><p>Resolve requirements into pinned output.</p></div>
+          <div class="cmd-item"><code>uv pip install / sync</code><p>Install wheels or sync an environment to requirements.</p></div>
+          <div class="cmd-item"><code>uv pip uninstall</code><p>Safely uninstall packages via dist-info <code>RECORD</code>.</p></div>
+          <div class="cmd-item"><code>uv pip list / freeze</code><p>List installed distributions in tabular, JSON, or freeze format.</p></div>
+          <div class="cmd-item"><code>uv pip show / tree</code><p>Inspect package metadata, dependencies, and environment trees.</p></div>
+        </div>
+
+        <div class="cmd-panel" data-panel="python">
+          <div class="cmd-item"><code>uv venv [PATH]</code><p>Create a POSIX virtual environment (defaults to <code>.venv</code>).</p></div>
+          <div class="cmd-item"><code>uv python list</code><p>List available Python installations.</p></div>
+          <div class="cmd-item"><code>uv python find</code><p>Locate a matching Python interpreter.</p></div>
+          <div class="cmd-item"><code>uv python pin / dir</code><p>Read or write <code>.python-version</code> and display Python install dir.</p></div>
+        </div>
+
+        <div class="cmd-panel" data-panel="tools">
+          <div class="cmd-item"><code>uv tool run / install</code><p>Run or install CLI tools provided by Python packages.</p></div>
+          <div class="cmd-item"><code>uv tool list / uninstall</code><p>Inspect or remove installed tools.</p></div>
+          <div class="cmd-item"><code>uv cache dir / size</code><p>Print the cache directory path or recursive cache size.</p></div>
+          <div class="cmd-item"><code>uv cache clean / prune</code><p>Clear or prune cached downloads and entries.</p></div>
+          <div class="cmd-item"><code>uv self version / help</code><p>Print version info, command documentation, and shell completions.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="docs">
+      <div class="wrap">
+        <h2>Documentation &amp; Links</h2>
+        <p class="section-sub">Explore the design contracts, CLI behavior reference, and source code.</p>
+        <div class="grid">
+          <a class="card" href="https://github.com/wired-layer-co-labs/uv-blood/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener">
+            <h3>Architecture &amp; Contracts &rarr;</h3>
+            <p>Module layout, shared <code>uv.Error</code> conventions, and every Blood interface contract.</p>
+          </a>
+          <a class="card" href="https://github.com/wired-layer-co-labs/uv-blood/blob/main/docs/UV-CLI-BEHAVIOR.md" target="_blank" rel="noopener">
+            <h3>CLI Behavior Reference &rarr;</h3>
+            <p>Verified flags, exit codes, and stdout/stderr examples from real <code>uv 0.13.6</code>.</p>
+          </a>
+          <a class="card" href="https://github.com/wired-layer-co-labs/uv-blood" target="_blank" rel="noopener">
+            <h3>Source Repository &rarr;</h3>
+            <p>Browse <code>src/*.blood</code>, test suites, issues, and active development on GitHub.</p>
+          </a>
+          <a class="card" href="https://github.com/wired-layer-co-labs" target="_blank" rel="noopener">
+            <h3>Wired Layer Co Labs &rarr;</h3>
+            <p>More systems projects, tooling experiments, and engineering studies.</p>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <span>Built by <a href="https://github.com/wired-layer-co-labs" target="_blank" rel="noopener">Wired Layer Co Labs</a></span>
+      <span><a href="https://github.com/wired-layer-co-labs/uv-blood" target="_blank" rel="noopener">wired-layer-co-labs/uv-blood</a> · Written in <a href="https://blood-lang.org" target="_blank" rel="noopener">Blood</a></span>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-tab');
+        document.querySelectorAll('.tab').forEach((t) => {
+          const active = t === btn;
+          t.classList.toggle('active', active);
+          t.setAttribute('aria-selected', String(active));
+        });
+        document.querySelectorAll('.cmd-panel').forEach((panel) => {
+          panel.classList.toggle('active', panel.getAttribute('data-panel') === target);
+        });
+      });
+    });
+
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const el = document.getElementById(btn.getAttribute('data-copy'));
+        if (!el) return;
+        try {
+          await navigator.clipboard.writeText(el.innerText);
+          const prev = btn.textContent;
+          btn.textContent = 'Copied';
+          setTimeout(() => { btn.textContent = prev; }, 1400);
+        } catch {
+          btn.textContent = 'Failed';
+        }
+      });
+    });
+  </script>
+</body>
+</html>
