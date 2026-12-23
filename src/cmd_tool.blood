@@ -1,4 +1,4 @@
-/// Handlers for `uv tool` (`run`, `install`, `list`, `uninstall`, `dir`).
+/// Handlers for `uv tool` (`run`, `install`, `list`, `uninstall`, `dir`, `audit`).
 namespace uv.cmd_tool
 
 /// A parsed `[console_scripts]` entry (`name = module:attr`).
@@ -755,7 +755,398 @@ priv fn cmd_update_shell(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.
     0
 }
 
-/// Dispatch `uv tool <run|install|upgrade|list|uninstall|update-shell|dir>`.
+// ── `uv tool audit` ───────────────────────────────────────────────────────────────────────
+
+/// A vulnerability finding attributed to one installed tool environment.
+@derive(std.Eq, std.Show)
+pub struct ToolFinding {
+    pub tool: str,
+    pub package: str,
+    pub version: str,
+    pub vulnerability: uv.cmd_audit.Vulnerability,
+}
+
+/// Audit result for one installed tool: its packages and filtered findings.
+@derive(std.Eq, std.Show)
+pub struct ToolAuditReport {
+    pub name: str,
+    pub packages: Vec<uv.cmd_audit.QueryPackage>,
+    pub findings: Vec<ToolFinding>,
+}
+
+priv fn wrap_tool_finding(tool_name: str, finding: uv.cmd_audit.Finding) -> ToolFinding {
+    ToolFinding {
+        tool: tool_name.clone(),
+        package: finding.package.clone(),
+        version: finding.version.clone(),
+        vulnerability: finding.vulnerability.clone(),
+    }
+}
+
+priv fn audit_packages_in_tool(tools_dir: str, tool_name: str) -> Vec<uv.cmd_audit.QueryPackage> needs { std.sys.Fs } fails { uv.Error } {
+    let env_dir = std.path.join(tools_dir, tool_name)
+    let venv = uv.venv.open_venv(env_dir)?
+    let dists = uv.install.installed_dists(venv)?
+    let out: Vec<uv.cmd_audit.QueryPackage> = []
+    for dist in dists {
+        out.push(uv.cmd_audit.QueryPackage {
+            name: uv.pep508.normalize_name(dist.name),
+            version: dist.version.clone(),
+        })
+    }
+    out
+}
+
+priv fn load_tool_audit_report(tools_dir: str, tool_name: str) -> ToolAuditReport needs { std.sys.Fs } fails { uv.Error } {
+    let env_dir = std.path.join(tools_dir, tool_name)
+    let receipt_path = std.path.join(env_dir, "uv-receipt.toml")
+    if !uv.file_exists(receipt_path)? {
+        fail uv.Error { message: "Tool `$tool_name` has an invalid receipt: missing `$receipt_path`" }
+    }
+    let receipt = parse_tool_receipt(uv.read_text_file(receipt_path)?)?
+    let packages = audit_packages_in_tool(tools_dir, tool_name)?
+    ToolAuditReport {
+        name: receipt.name.clone(),
+        packages,
+        findings: [],
+    }
+}
+
+priv fn load_tool_audit_report_opt(tools_dir: str, tool_name: str) -> Option<ToolAuditReport> needs { std.sys.Fs } {
+    try {
+        .Some(load_tool_audit_report(tools_dir, tool_name)?)
+    } catch {
+        uv.Error { .. } => .None,
+    }
+}
+
+priv fn lowered_ignore_ids(ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        let trimmed = std.text.ascii_lower_str(std.text.trim(id))
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+priv fn vulnerability_matches_ids(v: uv.cmd_audit.Vulnerability, lowered: Vec<str>) -> bool {
+    if lowered.contains(std.text.ascii_lower_str(v.id)) {
+        return true
+    }
+    let i: u64 = 0
+    while i < v.aliases.len() {
+        if lowered.contains(std.text.ascii_lower_str(v.aliases[i])) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Remove findings matched by `--ignore` (always) or `--ignore-until-fixed` (only when
+/// the vulnerability has no known fixed version), matching IDs and aliases case-insensitively.
+pub fn filter_ignored_findings(
+    findings: Vec<ToolFinding>,
+    ignores: Vec<str>,
+    ignore_until_fixed: Vec<str>,
+) -> Vec<ToolFinding> {
+    let lowered_ignores = lowered_ignore_ids(ignores)
+    let lowered_until = lowered_ignore_ids(ignore_until_fixed)
+    let out: Vec<ToolFinding> = []
+    for finding in findings {
+        if vulnerability_matches_ids(finding.vulnerability.clone(), lowered_ignores.clone()) {
+            continue
+        }
+        if finding.vulnerability.fixed_versions.is_empty() {
+            if vulnerability_matches_ids(finding.vulnerability.clone(), lowered_until.clone()) {
+                continue
+            }
+        }
+        out.push(finding.clone())
+    }
+    out
+}
+
+/// Render tool findings as one line per vulnerability: `tool package version id: summary`.
+pub fn render_audit_text(findings: Vec<ToolFinding>) -> str {
+    let out: str = ""
+    for finding in findings {
+        out.push(finding.tool)
+        out.push(" ")
+        out.push(finding.package)
+        out.push(" ")
+        out.push(finding.version)
+        out.push(" ")
+        out.push(finding.vulnerability.id)
+        out.push(": ")
+        out.push(uv.cmd_audit.Vulnerability.display_summary(finding.vulnerability))
+        out.push("\n")
+    }
+    out
+}
+
+/// Render per-tool audit reports as a structured JSON document.
+pub fn render_audit_json(reports: Vec<ToolAuditReport>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema")
+    w.begin_object()
+    w.field_str("version", "preview")
+    w.end_object()
+    w.key("tools")
+    w.begin_array()
+    for report in reports {
+        w.begin_object()
+        w.field_str("name", report.name)
+        w.key("summary")
+        w.begin_object()
+        w.field_u64("audited_packages", report.packages.len())
+        w.field_u64("vulnerabilities", report.findings.len())
+        w.end_object()
+        w.key("vulnerabilities")
+        w.begin_array()
+        for finding in report.findings {
+            w.begin_object()
+            w.field_str("package", finding.package)
+            w.field_str("version", finding.version)
+            w.field_str("id", finding.vulnerability.id)
+            w.field_str("summary", uv.cmd_audit.Vulnerability.display_summary(finding.vulnerability))
+            w.key("aliases")
+            w.begin_array()
+            for alias in finding.vulnerability.aliases {
+                w.str(alias)
+            }
+            w.end_array()
+            w.key("fixed_versions")
+            w.begin_array()
+            for fixed in finding.vulnerability.fixed_versions {
+                w.str(fixed)
+            }
+            w.end_array()
+            if !finding.vulnerability.link.is_empty() {
+                w.field_str("link", finding.vulnerability.link)
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let out = w.finish()
+    out.push("\n")
+    out
+}
+
+/// Render tool findings as a minimal valid SARIF 2.1.0 log with tool attribution.
+pub fn render_audit_sarif(findings: Vec<ToolFinding>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("$$schema", "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json")
+    w.field_str("version", "2.1.0")
+    w.key("runs")
+    w.begin_array()
+    w.begin_object()
+    w.key("tool")
+    w.begin_object()
+    w.key("driver")
+    w.begin_object()
+    w.field_str("name", "uv")
+    w.field_str("version", uv.cmd.UV_VERSION)
+    w.field_str("informationUri", "https://pypi.org/project/uv/")
+    w.end_object()
+    w.end_object()
+    w.key("invocations")
+    w.begin_array()
+    w.begin_object()
+    w.field_bool("executionSuccessful", true)
+    w.end_object()
+    w.end_array()
+    w.key("results")
+    w.begin_array()
+    for finding in findings {
+        let summary = uv.cmd_audit.Vulnerability.display_summary(finding.vulnerability)
+        let message: str = "Tool `${finding.tool}`: ${finding.package} ${finding.version} is vulnerable to ${finding.vulnerability.id}: $summary"
+        let fqn: str = "${finding.package}@${finding.version}"
+        let fingerprint: str = "${finding.vulnerability.id}:${finding.tool}:${finding.package}:${finding.version}"
+        w.begin_object()
+        w.field_str("ruleId", finding.vulnerability.id)
+        w.field_str("level", "error")
+        w.field_str("kind", "fail")
+        w.key("message")
+        w.begin_object()
+        w.field_str("text", message)
+        w.end_object()
+        w.key("locations")
+        w.begin_array()
+        w.begin_object()
+        w.key("logicalLocations")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("name", finding.package)
+        w.field_str("fullyQualifiedName", fqn)
+        w.field_str("kind", "package")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.key("partialFingerprints")
+        w.begin_object()
+        w.field_str("uv/vulnerability", fingerprint)
+        w.end_object()
+        w.key("properties")
+        w.begin_object()
+        w.field_str("tool", finding.tool)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    let out = w.finish()
+    out.push("\n")
+    out
+}
+
+/// Audit installed tool environments against OSV advisories.
+pub fn audit(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let format_raw: str = match ctx.args.option_value("--output-format") {
+        .Some(v) => v,
+        .None => match ctx.args.option_value("--format") {
+            .Some(v) => v,
+            .None => "text".clone(),
+        },
+    }
+    let format = std.text.ascii_lower_str(std.text.trim(format_raw))
+    if format != "text" && format != "json" && format != "sarif" {
+        return uv.cmd.fail_usage("invalid value '$format_raw' for '--output-format <OUTPUT_FORMAT>': possible values: text, json, sarif")
+    }
+    let service_format = ctx.args.option_value("--service-format") ?? "osv"
+    if service_format != "osv" {
+        return uv.cmd.fail_usage("unsupported service format '$service_format' (expected `osv`)")
+    }
+    if ctx.settings.offline || ctx.args.has_option("--offline") {
+        return uv.cmd.fail_usage("Auditing requires network access and cannot be performed in offline mode")
+    }
+
+    let all_tools = ctx.args.has_option("--all")
+    if !all_tools && ctx.args.positionals.is_empty() {
+        return uv.cmd.fail_usage("the following required arguments were not provided: <NAME>... or --all")
+    }
+
+    let tools_dir = default_tools_dir()
+    let reports: Vec<ToolAuditReport> = []
+    if all_tools {
+        if !uv.is_dir(tools_dir)? {
+            ctx.status("No tools installed")
+            return 0
+        }
+        let dirs = uv.list_dir_names(tools_dir)?
+        dirs.sort()
+        let candidates: Vec<str> = []
+        for d in dirs {
+            if uv.is_dir(std.path.join(tools_dir, d))? {
+                let receipt_path = std.path.join(std.path.join(tools_dir, d), "uv-receipt.toml")
+                if uv.file_exists(receipt_path)? {
+                    candidates.push(d.clone())
+                }
+            }
+        }
+        if candidates.is_empty() {
+            ctx.status("No tools installed")
+            return 0
+        }
+        for name in candidates {
+            match load_tool_audit_report_opt(tools_dir, name.clone()) {
+                .Some(report) => reports.push(report),
+                .None => ctx.warn("Ignoring malformed tool `$name` (run `uv tool uninstall $name` to remove)"),
+            }
+        }
+        if reports.is_empty() {
+            ctx.status("No auditable tools installed")
+            return 0
+        }
+    } else {
+        let seen: Vec<str> = []
+        for raw in ctx.args.positionals {
+            let name = uv.pep508.normalize_name(raw)
+            if seen.contains(name.clone()) {
+                continue
+            }
+            seen.push(name.clone())
+            let env_dir = std.path.join(tools_dir, name)
+            if !uv.is_dir(env_dir)? {
+                return uv.cmd.fail_usage("`$name` is not installed; run `uv tool install $name` to install")
+            }
+            let receipt_path = std.path.join(env_dir, "uv-receipt.toml")
+            if !uv.file_exists(receipt_path)? {
+                return uv.cmd.fail_usage("Tool `$name` has an invalid receipt: missing `$receipt_path`")
+            }
+            let report = try {
+                load_tool_audit_report(tools_dir, name)?
+            } catch {
+                uv.Error { message } => return uv.cmd.fail_usage(message),
+            }
+            reports.push(report)
+        }
+    }
+
+    let service_url: str = match ctx.args.option_value("--service-url") {
+        .Some(v) if !v.is_empty() => v,
+        _ => uv.cmd_audit.DEFAULT_SERVICE_URL.clone(),
+    }
+    let ignore_ids: Vec<str> = ctx.args.option_values("--ignore")
+    let ignore_until_fixed: Vec<str> = ctx.args.option_values("--ignore-until-fixed")
+
+    let audited_reports: Vec<ToolAuditReport> = []
+    let all_findings: Vec<ToolFinding> = []
+    let total_packages: u64 = 0
+    for report in reports {
+        total_packages += report.packages.len()
+        let raw_findings: Vec<uv.cmd_audit.Finding> = if report.packages.is_empty() {
+            []
+        } else {
+            uv.cmd_audit.query_osv(report.packages.clone(), service_url.clone())?
+        }
+        let wrapped: Vec<ToolFinding> = []
+        for finding in raw_findings {
+            wrapped.push(wrap_tool_finding(report.name.clone(), finding))
+        }
+        let filtered = filter_ignored_findings(wrapped, ignore_ids.clone(), ignore_until_fixed.clone())
+        for finding in filtered {
+            all_findings.push(finding.clone())
+        }
+        audited_reports.push(ToolAuditReport {
+            name: report.name.clone(),
+            packages: report.packages.clone(),
+            findings: filtered,
+        })
+    }
+
+    let rendered: str = if format == "json" {
+        render_audit_json(audited_reports)
+    } else if format == "sarif" {
+        render_audit_sarif(all_findings)
+    } else {
+        render_audit_text(all_findings)
+    }
+    if !rendered.is_empty() {
+        uv.cmd.write_stdout(rendered)?
+    }
+
+    let count: u64 = all_findings.len()
+    if count == 0 {
+        ctx.status("No known vulnerabilities found in $total_packages package(s)")
+    } else {
+        ctx.status("Found $count known vulnerabilities in $total_packages package(s)")
+    }
+    if count > 0 { 1u8 } else { 0u8 }
+}
+
+/// Dispatch `uv tool <run|install|upgrade|list|uninstall|update-shell|dir|audit>`.
 pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     let sub = match ctx.args.subcommand {
         .Some(s) => s,
@@ -772,7 +1163,7 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         "list" => cmd_list(ctx)?,
         "uninstall" => cmd_uninstall(ctx)?,
         "update-shell" => cmd_update_shell(ctx)?,
-        "audit" => uv.cmd.fail_usage("`uv tool audit` is not supported in uv-blood yet"),
+        "audit" => audit(ctx)?,
         _ => uv.cmd.fail_usage("unrecognized subcommand 'uv tool $sub'"),
     }
 }
