@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>uv-blood: Python package &amp; project manager rewritten in Blood</title>
-  <meta name="description" content="A drop-in rewrite of uv in pure Blood. 3.6 MB native binary, zero unsafe, typed effects, backtracking PEP 691 resolver, and real benchmarks against uv 0.13.6.">
+  <meta name="description" content="A drop-in rewrite of uv in pure Blood. 3.88 MB native binary, zero unsafe, typed effects, backtracking PEP 691 resolver, and real benchmarks against uv 0.13.6.">
   <meta name="theme-color" content="#090909">
   <link rel="canonical" href="https://uv-blood.wired.rs/">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
@@ -12,7 +12,7 @@
   <meta property="og:site_name" content="uv-blood">
   <meta property="og:url" content="https://uv-blood.wired.rs/">
   <meta property="og:title" content="uv-blood: Python package &amp; project manager in pure Blood">
-  <meta property="og:description" content="3.6 MB native binary, zero unsafe, typed effects, PEP 440/508/658/691/723 support, and live benchmarks against uv 0.13.6.">
+  <meta property="og:description" content="3.88 MB native binary, zero unsafe, typed effects, PEP 440/508/658/691/723 support, and live benchmarks against uv 0.13.6.">
   <meta name="twitter:card" content="summary">
   <link rel="preload" href="./assets/fonts/anton-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./assets/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
@@ -87,7 +87,7 @@
         <h1 class="bs-sr-only">uv-blood: Python package and project manager rewritten in Blood</h1>
 
         <p class="bs-hero-lead">
-          a <a class="bs-stamp" href="#benchmarks">3.6 MB</a> Python package and project manager rewritten in <a class="bs-stamp" href="#architecture">pure Blood</a>.<br>
+          a <a class="bs-stamp" href="#benchmarks">3.88 MB</a> Python package and project manager rewritten in <a class="bs-stamp" href="#architecture">pure Blood</a>.<br>
           <a class="bs-stamp" href="#why">zero unsafe</a> with <a class="bs-stamp" href="#architecture">typed effects</a>, backtracking resolution, and <a class="bs-stamp" href="#demo">PEP 723</a> script execution.
         </p>
 
@@ -130,35 +130,68 @@
       <div class="bs-rail">
         <h2>really fast</h2>
         <p id="bm-rail-note">
-          <span class="bs-stamp">7.11×</span> faster than uv 0.13.6 on <code>uv --help</code> and <code>3.63×</code> faster on cold startup.
+          <span class="bs-stamp">10.9×</span> faster shell completion, <span class="bs-stamp">7.1×</span> faster help, and a binary nearly ten times smaller on disk.
         </p>
         <p>
-          Every number below is measured on this machine, including workloads where upstream Rust <code>uv</code> is still ahead.
+          Every number below is measured on this machine with median, p95, min/max, and Peak RSS via <code>/usr/bin/time -v</code>, including workloads where upstream Rust <code>uv</code> still leads.
         </p>
-        <a class="bs-link-arrow" href="./assets/benchmarks.json" target="_blank" rel="noopener noreferrer">
-          raw json <span class="arr" aria-hidden="true">↗</span>
-        </a>
+        <div class="bm-rail-links">
+          <a class="bs-link-arrow" href="./assets/benchmarks.json" target="_blank" rel="noopener noreferrer">
+            raw json <span class="arr" aria-hidden="true">↗</span>
+          </a>
+          <a class="bs-link-arrow bs-link-secondary" href="./assets/run_benchmarks.py" target="_blank" rel="noopener noreferrer">
+            bench script <span class="arr" aria-hidden="true">↗</span>
+          </a>
+        </div>
       </div>
 
       <div class="bs-stage">
-        <div class="bs-tabs" role="tablist" aria-label="Benchmark categories">
-          <button type="button" class="bs-tab" role="tab" aria-selected="true" data-bench-tab="startup">startup &amp; cli</button>
-          <button type="button" class="bs-tab" role="tab" aria-selected="false" data-bench-tab="project">project &amp; export</button>
-          <button type="button" class="bs-tab" role="tab" aria-selected="false" data-bench-tab="resolve">lock &amp; sync</button>
-          <button type="button" class="bs-tab" role="tab" aria-selected="false" data-bench-tab="footprint">binary size</button>
-        </div>
+        <!-- Animated Headline KPI Strip -->
+        <div id="bm-kpi-strip" class="bm-kpi-strip" aria-label="Headline benchmark metrics"></div>
 
-        <div id="bm-table-wrap">
-          <div class="bm-head" aria-hidden="true">
-            <span>command</span>
-            <span class="bm-col-blood bm-hide-sm">uv-blood vs uv 0.13.6 (100%)</span>
-            <span class="bm-col-num bm-hide-sm">delta</span>
-            <span class="bm-col-num bm-col-blood">uv-blood</span>
-            <span class="bm-col-num">uv 0.13.6</span>
+        <!-- Tabs + Scale/View Controls -->
+        <div class="bm-toolbar">
+          <div class="bs-tabs" role="tablist" aria-label="Benchmark categories">
+            <button type="button" class="bs-tab" role="tab" aria-selected="true" data-bench-tab="startup">startup &amp; cli</button>
+            <button type="button" class="bs-tab" role="tab" aria-selected="false" data-bench-tab="project">project &amp; pip</button>
+            <button type="button" class="bs-tab" role="tab" aria-selected="false" data-bench-tab="resolve">resolve &amp; install</button>
+            <button type="button" class="bs-tab" role="tab" aria-selected="false" data-bench-tab="memory">memory (rss)</button>
+            <button type="button" class="bs-tab" role="tab" aria-selected="false" data-bench-tab="footprint">binary &amp; build</button>
           </div>
-          <div id="bm-rows" class="bm-rows" role="region" aria-live="polite" aria-label="Benchmark results"></div>
+          <div class="bm-controls" id="bm-controls">
+            <div class="bm-seg" role="group" aria-label="Chart scale">
+              <button type="button" class="bm-seg-btn" data-scale="linear" aria-pressed="true">linear</button>
+              <button type="button" class="bm-seg-btn" data-scale="log" aria-pressed="false">log</button>
+            </div>
+            <div class="bm-seg" role="group" aria-label="Display mode">
+              <button type="button" class="bm-seg-btn" data-view="chart" aria-pressed="true">chart</button>
+              <button type="button" class="bm-seg-btn" data-view="table" aria-pressed="false">table</button>
+            </div>
+          </div>
         </div>
 
+        <!-- Legend -->
+        <div id="bm-legend" class="bm-legend" aria-hidden="true">
+          <span class="bm-leg-item"><span class="bm-swatch bm-swatch-blood"></span> uv-blood (median)</span>
+          <span class="bm-leg-item"><span class="bm-swatch bm-swatch-real"></span> uv 0.13.6 (median)</span>
+          <span class="bm-leg-hint">hover or focus any row for p95, min/max &amp; exact command</span>
+        </div>
+
+        <!-- Paired Bar Chart View -->
+        <div id="bm-chart-wrap">
+          <div id="bm-rows" class="bm-rows" role="region" aria-live="polite" aria-label="Benchmark chart"></div>
+        </div>
+
+        <!-- Accessible Data Table Fallback View -->
+        <div id="bm-raw-table-wrap" class="bm-raw-table-wrap" hidden></div>
+
+        <!-- Hover / Focus Live Inspector -->
+        <div id="bm-inspector" class="bm-inspector" aria-live="polite">
+          <span class="bm-insp-kicker">inspector</span>
+          <span class="bm-insp-text">Hover or focus any benchmark row to inspect command, p95, min/max, and methodology notes.</span>
+        </div>
+
+        <!-- Footprint + Codebase + Self-Build Panel -->
         <div id="bm-footprint-wrap" hidden></div>
 
         <div id="bm-env-bar" class="bm-env-bar"></div>
@@ -212,13 +245,13 @@
         <div class="bento">
           <article class="bento-cell span-7 accent-tint">
             <div>
-              <div class="bento-metric">3.60 MB</div>
-              <h3>Tiny native executable, instant cold start</h3>
+              <div class="bento-metric">3.88 MB</div>
+              <h3>Tiny native executable, low RAM, instant cold start</h3>
             </div>
             <p>
-              Compiled with <code>blood build --release uv.main</code> on Blood 0.0.20. Ten times smaller than upstream Rust <code>uv</code> on disk, starting up in 4.27 ms with zero runtime interpreter or GC pause.
+              Compiled with <code>blood build --release uv.main</code> on Blood 0.0.20. Over 9× smaller than upstream Rust <code>uv</code> on disk, starting in 3.69 ms with 4.7 MB peak RSS and zero garbage collector.
             </p>
-            <div class="bento-code">blood build --release uv.main -o bin/uv  # 3,774,874 bytes</div>
+            <div class="bento-code">blood build --release uv.main -o bin/uv  # 3.88 MB (9.28× smaller)</div>
           </article>
 
           <article class="bento-cell span-5">
