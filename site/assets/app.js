@@ -107,9 +107,10 @@ function initInstallBox() {
   });
 }
 
-// ==================== BENCHMARKS ====================
+// ==================== EXPRESSIVE BENCHMARKS ====================
 const FALLBACK_BENCH = {
   generated_at: "2026-12-23T18:04:38Z",
+  commit: "0030cbf",
   environment: {
     cpu: "AMD Ryzen 7 3700U with Radeon Vega Mobile Gfx",
     cores: 8,
@@ -119,48 +120,12 @@ const FALLBACK_BENCH = {
     real_uv: "uv 0.13.6 (x86_64-unknown-linux-gnu)",
     build_flags: "blood build --release uv.main",
   },
-  binary_size: {
-    blood_bytes: 3774874,
-    real_bytes: 37780000,
-    blood_mb: 3.6,
-    real_mb: 36.03,
-    ratio: 10.0,
-  },
-  benchmarks: [
-    { category: "startup", id: "version-flag", label: "uv --version", detail: "cold process startup & exit", blood_ms: 4.27, real_ms: 15.5, runs: 30, ratio: 3.63 },
-    { category: "startup", id: "help-flag", label: "uv --help", detail: "root CLI help render", blood_ms: 2.75, real_ms: 19.56, runs: 30, ratio: 7.11 },
-    { category: "startup", id: "self-version", label: "uv self version", detail: "subcommand dispatch + version", blood_ms: 6.25, real_ms: 21.27, runs: 30, ratio: 3.4 },
-    { category: "startup", id: "completion", label: "generate-shell-completion", detail: "bash completion script output", blood_ms: 3.44, real_ms: 37.79, runs: 25, ratio: 10.99 },
-    { category: "project", id: "version-read", label: "uv version --short", detail: "discover & parse pyproject.toml", blood_ms: 7.48, real_ms: 20.67, runs: 25, ratio: 2.76 },
-    { category: "project", id: "version-bump", label: "uv version --bump patch --dry-run", detail: "PEP 440 parse & bump", blood_ms: 7.86, real_ms: 20.79, runs: 25, ratio: 2.65 },
-    { category: "project", id: "tree", label: "uv tree", detail: "render 6-package dependency tree", blood_ms: 7.49, real_ms: 25.86, runs: 20, ratio: 3.45 },
-    { category: "project", id: "export", label: "uv export --format requirements-txt", detail: "export locked deps + sha256 hashes", blood_ms: 11.55, real_ms: 22.73, runs: 20, ratio: 1.97 },
-    { category: "project", id: "init", label: "uv init <dir>", detail: "scaffold new pyproject.toml project", blood_ms: 54.43, real_ms: 33.53, runs: 15, ratio: 0.62 },
-    { category: "resolve", id: "sync-noop", label: "uv sync --offline (audit)", detail: "verify synced 6-pkg .venv", blood_ms: 7.01, real_ms: 21.97, runs: 15, ratio: 3.13 },
-    { category: "resolve", id: "lock-offline", label: "uv lock --offline (6 pkgs)", detail: "resolve six + requests from warm cache", blood_ms: 123.31, real_ms: 28.26, runs: 15, ratio: 0.23 },
-    { category: "resolve", id: "lock-check", label: "uv lock --check", detail: "verify lockfile matches pyproject", blood_ms: 127.56, real_ms: 24.46, runs: 15, ratio: 0.19 },
-    { category: "resolve", id: "sync-fresh", label: "uv sync --offline (fresh .venv)", detail: "create .venv + extract 6 wheels (python -m venv)", blood_ms: 4084.24, real_ms: 48.72, runs: 5, ratio: 0.01 },
-  ],
-  methodology: "Measured locally on idle scratch directories with isolated UV_CACHE_DIR, NO_COLOR=1, UV_NO_PROGRESS=1. Warmup iterations discarded; reported values are medians of repeated subprocess runs via Python time.perf_counter(). Real PyPI packages (six + requests + transitive deps = 6 packages) pre-cached before offline resolve/sync runs.",
-};
-
-const BENCH_RAIL_NOTES = {
-  startup: {
-    stamp: "7.11×",
-    text: "faster than uv 0.13.6 on <code>uv --help</code> and <code>3.63×</code> faster on cold startup, with zero GC warmup.",
-  },
-  project: {
-    stamp: "3.45×",
-    text: "faster on <code>uv tree</code> and <code>2.76×</code> faster on <code>uv version --short</code> over real lockfiles and TOML manifests.",
-  },
-  resolve: {
-    stamp: "3.13×",
-    text: "faster on synced <code>uv sync --offline</code> audits. Fresh <code>.venv</code> creation still shells out to <code>python -m venv</code>; native venv scaffolding is next.",
-  },
-  footprint: {
-    stamp: "10.0×",
-    text: "smaller release binary on disk: <code>3.60 MB</code> native Blood binary vs <code>36.03 MB</code> for upstream Rust uv 0.13.6.",
-  },
+  binary_size: { blood_bytes: 4089446, real_bytes: 37780000, blood_mb: 3.9, real_mb: 36.03, ratio: 9.24 },
+  self_build: { blood_check_ms: 58230, blood_build_release_ms: 195000 },
+  codebase: { prod_files: 25, test_files: 20, total_files: 45, prod_loc: 8200, test_loc: 5600, total_loc: 13800, test_cases: 240, unsafe_blocks: 0 },
+  memory_rss: [],
+  benchmarks: [],
+  methodology: "Measured locally in isolated scratch directories.",
 };
 
 function formatMs(ms) {
@@ -169,23 +134,131 @@ function formatMs(ms) {
   return `${ms.toFixed(2)} ms`;
 }
 
+function formatMb(mb) {
+  return `${mb.toFixed(2)} MB`;
+}
+
+function animateCounter(el, target, suffix, decimals = 1) {
+  if (REDUCED_MOTION) {
+    el.textContent = `${target.toFixed(decimals)}${suffix}`;
+    return;
+  }
+  const dur = 850;
+  const start = performance.now();
+  function step(now) {
+    const t = Math.min(1, (now - start) / dur);
+    const eased = 1 - Math.pow(1 - t, 3);
+    el.textContent = `${(target * eased).toFixed(decimals)}${suffix}`;
+    if (t < 1) requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+}
+
 async function initBenchmarks() {
   let data = FALLBACK_BENCH;
   try {
     const res = await fetch("./assets/benchmarks.json");
     if (res.ok) data = await res.json();
   } catch {
-    // Use inline verified fallback when opened via file://
+    // Fallback when opened via file://
   }
 
   const tabs = document.querySelectorAll("[data-bench-tab]");
+  const scaleBtns = document.querySelectorAll("[data-scale]");
+  const viewBtns = document.querySelectorAll("[data-view]");
+  const controlsWrap = document.getElementById("bm-controls");
+  const legendWrap = document.getElementById("bm-legend");
+  const kpiStrip = document.getElementById("bm-kpi-strip");
   const rowsWrap = document.getElementById("bm-rows");
-  const tableWrap = document.getElementById("bm-table-wrap");
+  const chartWrap = document.getElementById("bm-chart-wrap");
+  const rawTableWrap = document.getElementById("bm-raw-table-wrap");
+  const inspectorEl = document.getElementById("bm-inspector");
   const footprintWrap = document.getElementById("bm-footprint-wrap");
   const railNote = document.getElementById("bm-rail-note");
   const envBar = document.getElementById("bm-env-bar");
   const methEl = document.getElementById("bm-methodology");
 
+  let activeCat = "startup";
+  let activeScale = "linear";
+  let activeView = "chart";
+
+  // 1. Populate dynamic Headline KPI strip directly from measured JSON
+  if (kpiStrip && data.benchmarks.length > 0) {
+    const bestBench = [...data.benchmarks].sort((a, b) => b.ratio - a.ratio)[0];
+    const helpBench = data.benchmarks.find((b) => b.id === "help-flag") || bestBench;
+    const bestRss = data.memory_rss && data.memory_rss.length > 0
+      ? [...data.memory_rss].sort((a, b) => b.ratio - a.ratio)[0]
+      : null;
+    const binRatio = data.binary_size ? data.binary_size.ratio : 9.2;
+
+    const kpis = [
+      {
+        val: bestBench.ratio,
+        suffix: "×",
+        dec: 1,
+        label: "peak cli speedup",
+        sub: `${bestBench.label}: ${formatMs(bestBench.blood_ms)} vs ${formatMs(bestBench.real_ms)}`,
+      },
+      {
+        val: helpBench.ratio,
+        suffix: "×",
+        dec: 1,
+        label: "faster cold help",
+        sub: `uv --help: ${formatMs(helpBench.blood_ms)} vs ${formatMs(helpBench.real_ms)}`,
+      },
+      {
+        val: binRatio,
+        suffix: "×",
+        dec: 1,
+        label: "smaller binary",
+        sub: `${data.binary_size.blood_mb.toFixed(2)} MB vs ${data.binary_size.real_mb.toFixed(2)} MB`,
+      },
+      bestRss
+        ? {
+            val: bestRss.ratio,
+            suffix: "×",
+            dec: 1,
+            label: "lower peak rss",
+            sub: `${bestRss.label}: ${bestRss.blood_mb.toFixed(1)} MB vs ${bestRss.real_mb.toFixed(1)} MB`,
+          }
+        : {
+            val: 0,
+            suffix: "",
+            dec: 0,
+            label: "unsafe blocks",
+            sub: `${data.codebase?.total_loc?.toLocaleString() || ""} LOC pure Blood`,
+          },
+    ];
+
+    kpiStrip.innerHTML = kpis
+      .map(
+        (k, i) => `
+      <div class="bm-kpi">
+        <div class="bm-kpi-val" data-kpi-idx="${i}">${k.val.toFixed(k.dec)}${k.suffix}</div>
+        <div class="bm-kpi-label">${k.label}</div>
+        <div class="bm-kpi-sub">${k.sub}</div>
+      </div>`
+      )
+      .join("");
+
+    let kpiAnimated = false;
+    const kpiIo = new IntersectionObserver(
+      (entries) => {
+        if (!kpiAnimated && entries[0]?.isIntersecting) {
+          kpiAnimated = true;
+          kpis.forEach((k, i) => {
+            const el = kpiStrip.querySelector(`[data-kpi-idx="${i}"]`);
+            if (el) animateCounter(el, k.val, k.suffix, k.dec);
+          });
+          kpiIo.disconnect();
+        }
+      },
+      { threshold: 0.01, rootMargin: "0px 0px 80px 0px" }
+    );
+    kpiIo.observe(kpiStrip);
+  }
+
+  // 2. Environment & Methodology bar
   if (envBar && data.environment) {
     const e = data.environment;
     const bloodVer = e.blood_compiler.replace(/^blood\s+/i, "").split(" ")[0] || "0.0.20";
@@ -195,18 +268,23 @@ async function initBenchmarks() {
       <span><strong>CPU</strong> ${e.cpu}</span>
       <span><strong>OS</strong> ${e.os}</span>
       <span><strong>Blood</strong> ${bloodVer}</span>
+      <span><strong>Commit</strong> ${data.commit || "main"}</span>
       <span><strong>Baseline</strong> ${realVer}</span>
       <span><strong>Python</strong> ${pyVer}</span>
       <span><strong>Measured</strong> ${data.generated_at.slice(0, 10)}</span>
     `;
   }
-
   if (methEl && data.methodology) {
     methEl.textContent = data.methodology;
   }
 
+  // 3. Footprint & Codebase Panel
   if (footprintWrap && data.binary_size) {
     const s = data.binary_size;
+    const cb = data.codebase || {};
+    const sb = data.self_build || {};
+    const checkSec = sb.blood_check_ms ? `${(sb.blood_check_ms / 1000).toFixed(1)}s` : "n/a";
+    const buildSec = sb.blood_build_release_ms ? `${(sb.blood_build_release_ms / 1000).toFixed(1)}s` : "n/a";
     footprintWrap.innerHTML = `
       <div class="bm-footprint">
         <div class="bm-size-card accent">
@@ -220,71 +298,241 @@ async function initBenchmarks() {
           <div class="bm-size-meta">${s.real_bytes.toLocaleString()} bytes · x86_64-unknown-linux-gnu</div>
         </div>
       </div>
+      <div class="bm-codebase-grid">
+        <div class="bm-cb-card">
+          <div class="bm-cb-val">${(cb.total_loc || 0).toLocaleString()}</div>
+          <div class="bm-cb-label">pure Blood LOC (${cb.prod_files || 0} src + ${cb.test_files || 0} test files)</div>
+        </div>
+        <div class="bm-cb-card">
+          <div class="bm-cb-val">${cb.test_cases || 0}</div>
+          <div class="bm-cb-label">unit &amp; E2E tests in src/*_tests.blood</div>
+        </div>
+        <div class="bm-cb-card">
+          <div class="bm-cb-val">${cb.unsafe_blocks ?? 0}</div>
+          <div class="bm-cb-label">unsafe blocks across src/</div>
+        </div>
+        <div class="bm-cb-card">
+          <div class="bm-cb-val">${checkSec}</div>
+          <div class="bm-cb-label">blood check src/ · release build ${buildSec}</div>
+        </div>
+      </div>
     `;
   }
 
-  function renderCategory(cat) {
-    tabs.forEach((t) => {
-      t.setAttribute("aria-selected", String(t.dataset.benchTab === cat));
-    });
-
-    if (railNote && BENCH_RAIL_NOTES[cat]) {
-      const note = BENCH_RAIL_NOTES[cat];
-      railNote.innerHTML = `<span class="bs-stamp">${note.stamp}</span> ${note.text}`;
+  function scalePct(val, maxVal) {
+    if (maxVal <= 0) return 5;
+    if (activeScale === "log") {
+      const lv = Math.log10(Math.max(0.5, val) + 1);
+      const lm = Math.log10(Math.max(0.5, maxVal) + 1);
+      return Math.max(5, Math.min(100, (lv / lm) * 100));
     }
+    return Math.max(3, Math.min(100, (val / maxVal) * 100));
+  }
 
-    if (cat === "footprint") {
-      tableWrap.hidden = true;
-      footprintWrap.hidden = false;
+  function showInspector(item, isRss = false) {
+    if (!inspectorEl) return;
+    if (isRss) {
+      const delta = item.blood_kb <= item.real_kb
+        ? `${item.ratio.toFixed(2)}× less RAM than uv 0.13.6`
+        : `${(item.blood_kb / item.real_kb).toFixed(2)}× more RAM than uv 0.13.6`;
+      inspectorEl.innerHTML = `
+        <span class="bm-insp-kicker">peak rss</span>
+        <span class="bm-insp-cmd">${item.label}</span>
+        <span>uv-blood: <strong>${item.blood_mb.toFixed(2)} MB</strong> (${item.blood_kb.toLocaleString()} KB)</span>
+        <span>uv 0.13.6: <strong>${item.real_mb.toFixed(2)} MB</strong> (${item.real_kb.toLocaleString()} KB)</span>
+        <span>${delta} · ${item.runs} runs via /usr/bin/time -v</span>
+      `;
+      return;
+    }
+    inspectorEl.innerHTML = `
+      <span class="bm-insp-kicker">cmd</span>
+      <span class="bm-insp-cmd">$ ${item.command}</span>
+      <span>uv-blood: <strong>${formatMs(item.blood_ms)}</strong> (p95 ${formatMs(item.blood_p95_ms)}, min ${formatMs(item.blood_min_ms)}, max ${formatMs(item.blood_max_ms)})</span>
+      <span>uv 0.13.6: <strong>${formatMs(item.real_ms)}</strong> (p95 ${formatMs(item.real_p95_ms)})</span>
+      <span>${item.runs} runs</span>
+      ${item.note ? `<span class="bm-insp-note">${item.note}</span>` : ""}
+    `;
+  }
+
+  function updateRailNote(cat) {
+    if (!railNote) return;
+    const byCat = data.benchmarks.filter((b) => b.category === cat);
+    if (cat === "startup" && byCat.length) {
+      const top = [...byCat].sort((a, b) => b.ratio - a.ratio)[0];
+      railNote.innerHTML = `<span class="bs-stamp">${top.ratio.toFixed(1)}×</span> faster on <code>${top.label}</code> (${formatMs(top.blood_ms)} vs ${formatMs(top.real_ms)}) with zero GC or interpreter warmup.`;
+    } else if (cat === "project" && byCat.length) {
+      const top = [...byCat].sort((a, b) => b.ratio - a.ratio)[0];
+      railNote.innerHTML = `<span class="bs-stamp">${top.ratio.toFixed(1)}×</span> faster on <code>${top.label}</code> across real lockfiles, TOML manifests, and <code>.venv</code> metadata scans.`;
+    } else if (cat === "resolve" && byCat.length) {
+      const audit = byCat.find((b) => b.id === "sync-audit") || byCat[0];
+      railNote.innerHTML = `<span class="bs-stamp">${audit.ratio.toFixed(1)}×</span> faster on synced <code>uv sync --offline</code> audits. Upstream Rust <code>uv</code> still leads on cold resolution and native venv creation (captioned per row).`;
+    } else if (cat === "memory" && data.memory_rss?.length) {
+      const top = [...data.memory_rss].sort((a, b) => b.ratio - a.ratio)[0];
+      railNote.innerHTML = `<span class="bs-stamp">${top.ratio.toFixed(1)}×</span> lower peak resident memory on <code>${top.label}</code> (${top.blood_mb.toFixed(1)} MB vs ${top.real_mb.toFixed(1)} MB) measured via <code>/usr/bin/time -v</code>.`;
+    } else if (cat === "footprint" && data.binary_size) {
+      railNote.innerHTML = `<span class="bs-stamp">${data.binary_size.ratio.toFixed(1)}×</span> smaller release executable: <code>${data.binary_size.blood_mb.toFixed(2)} MB</code> native Blood binary vs <code>${data.binary_size.real_mb.toFixed(2)} MB</code> for upstream Rust uv.`;
+    }
+  }
+
+  function render() {
+    tabs.forEach((t) => t.setAttribute("aria-selected", String(t.dataset.benchTab === activeCat)));
+    scaleBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.scale === activeScale)));
+    viewBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.view === activeView)));
+    updateRailNote(activeCat);
+
+    const isFootprint = activeCat === "footprint";
+    controlsWrap.hidden = isFootprint;
+    legendWrap.hidden = isFootprint || activeView === "table";
+    footprintWrap.hidden = !isFootprint;
+    inspectorEl.hidden = isFootprint;
+
+    if (isFootprint) {
+      chartWrap.hidden = true;
+      rawTableWrap.hidden = true;
       return;
     }
 
-    tableWrap.hidden = false;
-    footprintWrap.hidden = true;
+    const isRss = activeCat === "memory";
+    const items = isRss
+      ? (data.memory_rss || [])
+      : data.benchmarks.filter((b) => b.category === activeCat);
 
-    const items = data.benchmarks.filter((b) => b.category === cat);
+    if (activeView === "table") {
+      chartWrap.hidden = true;
+      rawTableWrap.hidden = false;
+      if (isRss) {
+        rawTableWrap.innerHTML = `
+          <table class="bm-raw-table">
+            <thead>
+              <tr><th>command</th><th>runs</th><th>uv-blood RSS</th><th>uv 0.13.6 RSS</th><th>delta</th></tr>
+            </thead>
+            <tbody>
+              ${items
+                .map((it) => {
+                  const win = it.blood_kb <= it.real_kb;
+                  const d = win ? `${it.ratio.toFixed(2)}× less` : `${(it.blood_kb / it.real_kb).toFixed(2)}× more`;
+                  return `<tr>
+                    <td>${it.label}</td>
+                    <td>${it.runs}</td>
+                    <td class="col-blood">${formatMb(it.blood_mb)}</td>
+                    <td>${formatMb(it.real_mb)}</td>
+                    <td class="${win ? "col-win" : ""}">${d}</td>
+                  </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>`;
+      } else {
+        rawTableWrap.innerHTML = `
+          <table class="bm-raw-table">
+            <thead>
+              <tr><th>command</th><th>runs</th><th>uv-blood med</th><th>uv-blood p95</th><th>uv 0.13.6 med</th><th>uv 0.13.6 p95</th><th>delta</th></tr>
+            </thead>
+            <tbody>
+              ${items
+                .map((it) => {
+                  const win = it.blood_ms <= it.real_ms;
+                  const d = win ? `${it.ratio.toFixed(2)}× faster` : `${(it.blood_ms / it.real_ms).toFixed(1)}× slower`;
+                  return `<tr>
+                    <td>${it.label}</td>
+                    <td>${it.runs}</td>
+                    <td class="col-blood">${formatMs(it.blood_ms)}</td>
+                    <td>${formatMs(it.blood_p95_ms)}</td>
+                    <td>${formatMs(it.real_ms)}</td>
+                    <td>${formatMs(it.real_p95_ms)}</td>
+                    <td class="${win ? "col-win" : ""}">${d}</td>
+                  </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>`;
+      }
+      if (items[0]) showInspector(items[0], isRss);
+      return;
+    }
+
+    chartWrap.hidden = false;
+    rawTableWrap.hidden = true;
     rowsWrap.innerHTML = "";
 
+    const maxVal = items.reduce(
+      (acc, it) => Math.max(acc, isRss ? Math.max(it.blood_mb, it.real_mb) : Math.max(it.blood_ms, it.real_ms)),
+      1
+    );
+
     items.forEach((item, idx) => {
-      const win = item.blood_ms <= item.real_ms;
-      const pct = win
-        ? Math.max(4, Math.min(100, (item.blood_ms / item.real_ms) * 100))
-        : 100;
-      const ratioText = win
-        ? `${item.ratio.toFixed(2)}× faster`
-        : `${(item.blood_ms / item.real_ms).toFixed(1)}× slower`;
+      const bVal = isRss ? item.blood_mb : item.blood_ms;
+      const rVal = isRss ? item.real_mb : item.real_ms;
+      const win = bVal <= rVal;
+      const bPct = scalePct(bVal, maxVal);
+      const rPct = scalePct(rVal, maxVal);
+      const badgeText = isRss
+        ? (win ? `${item.ratio.toFixed(2)}× less RAM` : `${(bVal / rVal).toFixed(2)}× more`)
+        : (win ? `${item.ratio.toFixed(2)}× faster` : `${(bVal / rVal).toFixed(1)}× slower`);
+      const subText = isRss
+        ? `${item.runs} runs · /usr/bin/time -v`
+        : `${item.detail} · ${item.runs} runs`;
+      const miniRight = isRss
+        ? `${item.blood_kb.toLocaleString()} KB`
+        : `p95 ${formatMs(item.blood_p95_ms)}`;
 
       const row = document.createElement("div");
       row.className = "bm-row";
+      row.tabIndex = 0;
+      row.setAttribute("role", "button");
+      row.setAttribute("aria-label", `${item.label}: uv-blood ${isRss ? formatMb(bVal) : formatMs(bVal)} vs uv 0.13.6 ${isRss ? formatMb(rVal) : formatMs(rVal)}`);
       row.innerHTML = `
         <div class="bm-label-wrap">
           <span class="bm-label">${item.label}</span>
-          <span class="bm-sub">${item.detail} (${item.runs} runs)</span>
+          <span class="bm-sub">${subText}</span>
         </div>
-        <div class="bm-track bm-hide-sm" aria-hidden="true">
-          <div class="bm-bar" style="width:${pct.toFixed(1)}%" data-slower="${!win}"></div>
+        <div class="bm-pair" aria-hidden="true">
+          <div class="bm-lane">
+            <div class="bm-lane-track">
+              <div class="bm-lane-fill bm-lane-fill-blood" style="width:${bPct.toFixed(1)}%" data-slower="${!win}"></div>
+            </div>
+            <span class="bm-lane-val bm-lane-val-blood">${isRss ? formatMb(bVal) : formatMs(bVal)}</span>
+          </div>
+          <div class="bm-lane">
+            <div class="bm-lane-track">
+              <div class="bm-lane-fill bm-lane-fill-real" style="width:${rPct.toFixed(1)}%"></div>
+            </div>
+            <span class="bm-lane-val bm-lane-val-real">${isRss ? formatMb(rVal) : formatMs(rVal)}</span>
+          </div>
         </div>
-        <div class="bm-ratio bm-hide-sm" data-win="${win}">${ratioText}</div>
-        <div class="bm-num bm-num-blood">${formatMs(item.blood_ms)}</div>
-        <div class="bm-num bm-num-real">${formatMs(item.real_ms)}</div>
+        <div class="bm-delta-col">
+          <span class="bm-badge" data-win="${win}">${badgeText}</span>
+          <span class="bm-p95-mini">${miniRight}</span>
+        </div>
       `;
+
+      const activate = () => {
+        rowsWrap.querySelectorAll(".bm-row").forEach((r) => delete r.dataset.active);
+        row.dataset.active = "true";
+        showInspector(item, isRss);
+      };
+      row.addEventListener("mouseenter", activate);
+      row.addEventListener("focus", activate);
+      row.addEventListener("click", activate);
+
       rowsWrap.appendChild(row);
+      if (idx === 0) activate();
 
       if (REDUCED_MOTION) {
         row.dataset.drawn = "true";
       } else {
         window.setTimeout(() => {
           row.dataset.drawn = "true";
-        }, 45 + idx * 55);
+        }, 40 + idx * 45);
       }
     });
   }
 
-  tabs.forEach((t) => {
-    t.addEventListener("click", () => renderCategory(t.dataset.benchTab));
-  });
+  tabs.forEach((t) => t.addEventListener("click", () => { activeCat = t.dataset.benchTab; render(); }));
+  scaleBtns.forEach((b) => b.addEventListener("click", () => { activeScale = b.dataset.scale; render(); }));
+  viewBtns.forEach((b) => b.addEventListener("click", () => { activeView = b.dataset.view; render(); }));
 
-  renderCategory("startup");
+  render();
 }
 
 // ==================== INTERACTIVE TERMINAL DEMO ====================
@@ -601,10 +849,12 @@ const COMPAT_ROWS = [
   { group: "system", cmd: "uv --version / self version", status: "live", notes: "Matches uv 0.13.6 output format (x86_64-unknown-linux-gnu)" },
   { group: "system", cmd: "uv generate-shell-completion", status: "live", notes: "bash, zsh, and fish completion script generation" },
   { group: "system", cmd: "uv --directory / --project / --offline", status: "live", notes: "Global flags + UV_CACHE_DIR, UV_OFFLINE, UV_PYTHON environment variables" },
-  { group: "pip", cmd: "uv pip compile / install / sync / list / freeze / show / uninstall", status: "wip", notes: "Core resolver, index, and wheel installer ready; CLI handler wiring in progress" },
-  { group: "pip", cmd: "uv python list / find / pin / dir", status: "wip", notes: "Python discovery in uv.venv ready; CLI subcommand wiring in progress" },
-  { group: "pip", cmd: "uv tool run / install / list / uninstall", status: "wip", notes: "Isolated tool environment runner in progress" },
-  { group: "pip", cmd: "uv cache dir / size / clean / prune", status: "wip", notes: "uv.cache engine complete and unit-tested; CLI subcommand wiring in progress" },
+  { group: "pip", cmd: "uv pip compile / install / sync / list / freeze / show / tree / check / uninstall", status: "live", notes: "Full pip-compatible workflow: --generate-hashes, JSON list, RECORD uninstall, dependency check" },
+  { group: "pip", cmd: "uv python install / upgrade / uninstall / list / find / pin / dir / update-shell", status: "live", notes: "Managed CPython installs + system discovery with symlink deduplication, JSON list, .python-version" },
+  { group: "pip", cmd: "uv tool run / install / list / uninstall / dir", status: "live", notes: "Isolated tool venvs, entry_points.txt console wrappers, executable shims" },
+  { group: "pip", cmd: "uv cache dir / size / clean / prune", status: "live", notes: "Cache inspection, targeted package clean, wheel/sdist pruning, --dry-run" },
+  { group: "system", cmd: "uv check / uv audit", status: "live", notes: "Live OSV vulnerability audit over uv.lock; ty integration for uv check" },
+  { group: "system", cmd: "uv build / publish / auth / workspace / format", status: "wip", notes: "Active integration branches landing next" },
 ];
 
 function initCompatMatrix() {
@@ -650,7 +900,7 @@ function initReveals() {
         }
       }
     },
-    { threshold: 0.1, rootMargin: "0px 0px -40px 0px" }
+    { threshold: 0.01, rootMargin: "0px 0px 80px 0px" }
   );
 
   els.forEach((el) => io.observe(el));
