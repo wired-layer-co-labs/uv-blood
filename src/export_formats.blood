@@ -1,0 +1,334 @@
+/// Pure exporters from `uv.lockfile.Lockfile` to PEP 751 (`pylock.toml`) and CycloneDX 1.5 JSON.
+namespace uv.export_formats
+
+priv fn escape_toml_str(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+priv fn escape_json_str(s: str) -> str {
+    escape_toml_str(s)
+}
+
+priv fn filename_from_url(url: str) -> str {
+    let no_frag = try {
+        let p = std.text.split_once(url, "#")?
+        p.before
+    } catch {
+        NotFound => url.clone(),
+    }
+    let no_query = try {
+        let p = std.text.split_once(no_frag, "?")?
+        p.before
+    } catch {
+        NotFound => no_frag,
+    }
+    try {
+        let p = std.text.rsplit_once(no_query, "/")?
+        p.after
+    } catch {
+        NotFound => no_query,
+    }
+}
+
+priv fn split_hash(raw: str) -> Option<(str, str)> {
+    try {
+        let p = std.text.split_once(raw, ":")?
+        if p.before.is_empty() || p.after.is_empty() {
+            .None
+        } else {
+            .Some((p.before, p.after))
+        }
+    } catch {
+        NotFound => .None,
+    }
+}
+
+priv fn render_pylock_file_inline(f: uv.lockfile.LockedFile) -> str {
+    let out = "{ "
+    let fname = filename_from_url(f.url)
+    let first = true
+    if !fname.is_empty() {
+        out.push("name = \"${escape_toml_str(fname)}\"")
+        first = false
+    }
+    if !f.url.is_empty() {
+        if !first { out.push(", ") }
+        out.push("url = \"${escape_toml_str(f.url)}\"")
+        first = false
+    }
+    if f.size is .Some(sz) {
+        if !first { out.push(", ") }
+        out.push("size = ")
+        std.text.push_u64(mut out, sz)
+        first = false
+    }
+    if f.hash is .Some(h) {
+        if split_hash(h) is .Some((alg, val)) {
+            if !first { out.push(", ") }
+            out.push("hashes = { ${alg} = \"${escape_toml_str(val)}\" }")
+        }
+    }
+    out.push(" }")
+    out
+}
+
+/// Render `lock` into a PEP 751 `pylock.toml` document (`lock-version = "1.0"`).
+pub fn render_pylock_toml(lock: uv.lockfile.Lockfile) -> str {
+    let out = ""
+    out.push("lock-version = \"1.0\"\n")
+    out.push("created-by = \"uv\"\n")
+    if lock.requires_python is .Some(rp) {
+        if !rp.is_empty() {
+            out.push("requires-python = \"${escape_toml_str(rp)}\"\n")
+        }
+    }
+
+    // Collect top-level extras and dependency groups declared in lock packages.
+    let extras: Vec<str> = []
+    let groups: Vec<str> = []
+    for pkg in lock.packages {
+        for opt_g in pkg.optional_dependencies {
+            if !extras.contains(opt_g.name) {
+                extras.push(opt_g.name.clone())
+            }
+        }
+        for dev_g in pkg.dev_dependencies {
+            if !groups.contains(dev_g.name) {
+                groups.push(dev_g.name.clone())
+            }
+        }
+    }
+    if !extras.is_empty() {
+        extras.sort()
+        out.push("extras = [")
+        let i: u64 = 0u64
+        for e in extras {
+            if i > 0u64 { out.push(", ") }
+            out.push("\"${escape_toml_str(e)}\"")
+            i += 1u64
+        }
+        out.push("]\n")
+    }
+    if !groups.is_empty() {
+        groups.sort()
+        out.push("dependency-groups = [")
+        let i: u64 = 0u64
+        for g in groups {
+            if i > 0u64 { out.push(", ") }
+            out.push("\"${escape_toml_str(g)}\"")
+            i += 1u64
+        }
+        out.push("]\n")
+    }
+
+    for pkg in lock.packages {
+        out.push("\n[[packages]]\n")
+        out.push("name = \"${escape_toml_str(pkg.name)}\"\n")
+        if !pkg.version.is_empty() {
+            out.push("version = \"${escape_toml_str(pkg.version)}\"\n")
+        }
+        if pkg.requires_python is .Some(rp) {
+            if !rp.is_empty() {
+                out.push("requires-python = \"${escape_toml_str(rp)}\"\n")
+            }
+        }
+
+        let is_local = pkg.source.is_empty()
+        if is_local {
+            let dir_path = match pkg.source_detail {
+                .Some(sd) => if sd.value.is_empty() { ".".clone() } else { sd.value.clone() },
+                .None => ".".clone(),
+            }
+            let is_editable = match pkg.source_detail {
+                .Some(sd) => sd.kind == "editable" || sd.kind == "virtual",
+                .None => true,
+            }
+            if is_editable {
+                out.push("directory = { path = \"${escape_toml_str(dir_path)}\", editable = true }\n")
+            } else {
+                out.push("directory = { path = \"${escape_toml_str(dir_path)}\" }\n")
+            }
+        } else {
+            if pkg.sdist is .Some(sd) {
+                out.push("sdist = ${render_pylock_file_inline(sd)}\n")
+            }
+            if !pkg.wheels.is_empty() {
+                out.push("wheels = [\n")
+                for w in pkg.wheels {
+                    out.push("    ${render_pylock_file_inline(w)},\n")
+                }
+                out.push("]\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn bom_ref_of(name: str, version: str) -> str {
+    if version.is_empty() {
+        name.clone()
+    } else {
+        "$name@$version"
+    }
+}
+
+priv fn first_sha256_of(pkg: uv.lockfile.LockedPackage) -> Option<str> {
+    for w in pkg.wheels {
+        if w.hash is .Some(h) {
+            if split_hash(h) is .Some((alg, val)) {
+                if alg == "sha256" {
+                    return .Some(val)
+                }
+            }
+        }
+    }
+    if pkg.sdist is .Some(sd) {
+        if sd.hash is .Some(h) {
+            if split_hash(h) is .Some((alg, val)) {
+                if alg == "sha256" {
+                    return .Some(val)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Render `lock` into a CycloneDX 1.5 JSON SBOM (`bomFormat: "CycloneDX"`, `specVersion: "1.5"`).
+pub fn render_cyclonedx_1_5(lock: uv.lockfile.Lockfile) -> str {
+    // Build name -> bom-ref map for dependency edges.
+    let ref_by_name: Map<str, str> = Map.new<str, str>()
+    for pkg in lock.packages {
+        ref_by_name.insert(pkg.name.clone(), bom_ref_of(pkg.name, pkg.version))
+    }
+
+    let root_idx = uv.lockfile.Lockfile.root_package(lock)
+
+    let out = "{\n"
+    out.push("  \"bomFormat\": \"CycloneDX\",\n")
+    out.push("  \"specVersion\": \"1.5\",\n")
+    out.push("  \"version\": 1,\n")
+
+    // metadata
+    out.push("  \"metadata\": {\n")
+    out.push("    \"tools\": [\n")
+    out.push("      {\n")
+    out.push("        \"vendor\": \"Astral Software Inc.\",\n")
+    out.push("        \"name\": \"uv\",\n")
+    out.push("        \"version\": \"${uv.cmd.UV_VERSION}\"\n")
+    out.push("      }\n")
+    out.push("    ]")
+    if root_idx is .Some(ridx) {
+        let root = lock.packages[ridx]
+        let rref = bom_ref_of(root.name, root.version)
+        out.push(",\n")
+        out.push("    \"component\": {\n")
+        out.push("      \"type\": \"library\",\n")
+        out.push("      \"bom-ref\": \"${escape_json_str(rref)}\",\n")
+        out.push("      \"name\": \"${escape_json_str(root.name)}\",\n")
+        out.push("      \"version\": \"${escape_json_str(root.version)}\",\n")
+        out.push("      \"properties\": [\n")
+        out.push("        {\n")
+        out.push("          \"name\": \"uv:package:is_project_root\",\n")
+        out.push("          \"value\": \"true\"\n")
+        out.push("        }\n")
+        out.push("      ]\n")
+        out.push("    }\n")
+    } else {
+        out.push("\n")
+    }
+    out.push("  },\n")
+
+    // components (all non-root packages)
+    out.push("  \"components\": [")
+    let comp_count: u64 = 0u64
+    let idx: u64 = 0u64
+    for pkg in lock.packages {
+        let is_root = match root_idx {
+            .Some(ridx) => idx == ridx,
+            .None => false,
+        }
+        idx += 1u64
+        if is_root {
+            continue
+        }
+        if comp_count > 0u64 {
+            out.push(",")
+        }
+        out.push("\n    {\n")
+        let bref = bom_ref_of(pkg.name, pkg.version)
+        let purl = "pkg:pypi/${pkg.name}@${pkg.version}"
+        out.push("      \"type\": \"library\",\n")
+        out.push("      \"bom-ref\": \"${escape_json_str(bref)}\",\n")
+        out.push("      \"name\": \"${escape_json_str(pkg.name)}\",\n")
+        out.push("      \"version\": \"${escape_json_str(pkg.version)}\",\n")
+        out.push("      \"purl\": \"${escape_json_str(purl)}\"")
+        if first_sha256_of(pkg) is .Some(hex) {
+            out.push(",\n      \"hashes\": [\n")
+            out.push("        {\n")
+            out.push("          \"alg\": \"SHA-256\",\n")
+            out.push("          \"content\": \"${escape_json_str(hex)}\"\n")
+            out.push("        }\n")
+            out.push("      ]\n")
+        } else {
+            out.push("\n")
+        }
+        out.push("    }")
+        comp_count += 1u64
+    }
+    if comp_count > 0u64 {
+        out.push("\n  ")
+    }
+    out.push("],\n")
+
+    // dependencies
+    out.push("  \"dependencies\": [")
+    let dep_count: u64 = 0u64
+    for pkg in lock.packages {
+        if dep_count > 0u64 {
+            out.push(",")
+        }
+        let bref = bom_ref_of(pkg.name, pkg.version)
+        out.push("\n    {\n")
+        out.push("      \"ref\": \"${escape_json_str(bref)}\"")
+        if !pkg.dependencies.is_empty() {
+            out.push(",\n      \"dependsOn\": [")
+            let di: u64 = 0u64
+            for dep_name in pkg.dependencies {
+                if di > 0u64 {
+                    out.push(", ")
+                }
+                let dep_ref = ref_by_name.lookup(dep_name) ?? dep_name.clone()
+                out.push("\"${escape_json_str(dep_ref)}\"")
+                di += 1u64
+            }
+            out.push("]\n")
+        } else {
+            out.push("\n")
+        }
+        out.push("    }")
+        dep_count += 1u64
+    }
+    if dep_count > 0u64 {
+        out.push("\n  ")
+    }
+    out.push("]\n")
+    out.push("}\n")
+    out
+}

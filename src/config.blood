@@ -1,0 +1,282 @@
+/// `uv.toml` and `pyproject.toml` (`[tool.uv]`) configuration discovery, parsing, and merging.
+///
+/// Precedence (lowest to highest, per https://docs.astral.sh/uv/concepts/configuration-files/):
+/// 1. User config: `$XDG_CONFIG_HOME/uv/uv.toml` or `$HOME/.config/uv/uv.toml`
+/// 2. Project/workspace config: nearest ancestor directory containing `pyproject.toml` (`[tool.uv]`)
+///    and/or `uv.toml` (`uv.toml` overrides `pyproject.toml` in the same directory)
+/// 3. Environment override: `UV_CONFIG_FILE`
+/// 4. Explicit CLI flag: `--config-file <PATH>`
+///
+/// At settings application time (`apply_with_env_precedence`), `UV_*` environment variables take
+/// precedence over config files, and CLI flags applied afterwards take precedence over both.
+namespace uv.config
+
+@derive(std.Eq, std.Show)
+pub struct ConfigData {
+    pub offline: Option<bool> = .None,
+    pub no_cache: Option<bool> = .None,
+    pub cache_dir: Option<str> = .None,
+    pub index_url: Option<str> = .None,
+    pub default_index: Option<str> = .None,
+    pub python: Option<str> = .None,
+    pub frozen: Option<bool> = .None,
+    pub no_config: Option<bool> = .None,
+    pub no_project: Option<bool> = .None,
+    pub python_preference: Option<str> = .None,
+    pub python_downloads: Option<str> = .None,
+    pub link_mode: Option<str> = .None,
+}
+
+/// An empty configuration with all fields unset.
+pub fn ConfigData.empty() -> ConfigData {
+    ConfigData {}
+}
+
+priv fn pick_opt_bool(base: Option<bool>, overlay: Option<bool>) -> Option<bool> {
+    if overlay.is_some() { overlay } else { base }
+}
+
+priv fn pick_opt_str(base: Option<str>, overlay: Option<str>) -> Option<str> {
+    if overlay.is_some() { overlay.clone() } else { base.clone() }
+}
+
+/// Merge two configs where non-`.None` fields in `overlay` override `base`.
+pub fn ConfigData.merge(base: ConfigData, overlay: ConfigData) -> ConfigData {
+    ConfigData {
+        offline: pick_opt_bool(base.offline, overlay.offline),
+        no_cache: pick_opt_bool(base.no_cache, overlay.no_cache),
+        cache_dir: pick_opt_str(base.cache_dir, overlay.cache_dir),
+        index_url: pick_opt_str(base.index_url, overlay.index_url),
+        default_index: pick_opt_str(base.default_index, overlay.default_index),
+        python: pick_opt_str(base.python, overlay.python),
+        frozen: pick_opt_bool(base.frozen, overlay.frozen),
+        no_config: pick_opt_bool(base.no_config, overlay.no_config),
+        no_project: pick_opt_bool(base.no_project, overlay.no_project),
+        python_preference: pick_opt_str(base.python_preference, overlay.python_preference),
+        python_downloads: pick_opt_str(base.python_downloads, overlay.python_downloads),
+        link_mode: pick_opt_str(base.link_mode, overlay.link_mode),
+    }
+}
+
+priv fn parse_toml_with_label(text: str, label: str) -> toml.Value fails { uv.Error } {
+    try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => {
+            fail uv.Error { message: "invalid TOML in $label at line $line, column $col: $msg" }
+        },
+    }
+}
+
+priv fn extract_table_config(table: toml.Value) -> ConfigData {
+    let py: Option<str> = match table.get_str("python") {
+        .Some(v) => .Some(v),
+        .None => table.get_str("python-version"),
+    }
+    ConfigData {
+        offline: table.get_bool("offline"),
+        no_cache: table.get_bool("no-cache"),
+        cache_dir: table.get_str("cache-dir"),
+        index_url: table.get_str("index-url"),
+        default_index: table.get_str("default-index"),
+        python: py,
+        frozen: table.get_bool("frozen"),
+        no_config: table.get_bool("no-config"),
+        no_project: table.get_bool("no-project"),
+        python_preference: table.get_str("python-preference"),
+        python_downloads: table.get_str("python-downloads"),
+        link_mode: table.get_str("link-mode"),
+    }
+}
+
+/// Parse `uv.toml` (when `is_pyproject == false`) or `pyproject.toml` `[tool.uv]` (when `is_pyproject == true`).
+/// Unknown keys are ignored; malformed TOML fails with `uv.Error`.
+pub fn ConfigData.parse(text: str, is_pyproject: bool) -> ConfigData fails { uv.Error } {
+    let label = if is_pyproject { "pyproject.toml" } else { "uv.toml" }
+    ConfigData.parse_with_path(text, is_pyproject, label)?
+}
+
+/// Parse configuration text while reporting `path` in any parse error.
+pub fn ConfigData.parse_with_path(text: str, is_pyproject: bool, path: str) -> ConfigData fails { uv.Error } {
+    let doc = parse_toml_with_label(text, path)?
+    if !is_pyproject {
+        return extract_table_config(doc)
+    }
+    let .Some(tool) = doc.get_table("tool") else {
+        return ConfigData.empty()
+    }
+    let .Some(uv_table) = tool.get_table("uv") else {
+        return ConfigData.empty()
+    }
+    extract_table_config(uv_table)
+}
+
+priv fn user_config_path() -> Option<str> needs { std.sys.Env } {
+    if uv.env_var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return .Some(std.path.join(xdg, "uv/uv.toml"))
+        }
+    }
+    if uv.env_var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return .Some(std.path.join(home, ".config/uv/uv.toml"))
+        }
+    }
+    .None
+}
+
+priv fn discover_project_config(start: str) -> ConfigData needs { std.sys.Fs } fails { uv.Error } {
+    let cur = if start.is_empty() { ".".clone() } else { std.path.normalize(start) }
+    loop {
+        let uv_toml = std.path.join(cur, "uv.toml")
+        let pyproject = std.path.join(cur, "pyproject.toml")
+        let has_uv = uv.file_exists(uv_toml)?
+        let has_py = uv.file_exists(pyproject)?
+        if has_uv || has_py {
+            let cfg = ConfigData.empty()
+            if has_py {
+                let text = uv.read_text_file(pyproject)?
+                let parsed = ConfigData.parse_with_path(text, true, pyproject)?
+                cfg = ConfigData.merge(cfg, parsed)
+            }
+            if has_uv {
+                let text = uv.read_text_file(uv_toml)?
+                let parsed = ConfigData.parse_with_path(text, false, uv_toml)?
+                cfg = ConfigData.merge(cfg, parsed)
+            }
+            return cfg
+        }
+        if cur == "/" || cur == "." {
+            return ConfigData.empty()
+        }
+        let parent = try {
+            std.path.parent(cur)?
+        } catch {
+            NotFound => "",
+        }
+        if parent.is_empty() || parent == cur {
+            return ConfigData.empty()
+        }
+        cur = parent
+    }
+}
+
+/// Discover and merge uv configuration files.
+/// Returns `ConfigData.empty()` immediately when `no_config` is `true`.
+pub fn discover(start: str, explicit: Option<str>, no_config: bool) -> ConfigData needs { std.sys.Fs, std.sys.Env } fails { uv.Error } {
+    if no_config {
+        return ConfigData.empty()
+    }
+
+    let merged = ConfigData.empty()
+
+    // 1. User-level config (`$XDG_CONFIG_HOME/uv/uv.toml` or `$HOME/.config/uv/uv.toml`).
+    if user_config_path() is .Some(user_path) {
+        if uv.file_exists(user_path)? {
+            let text = uv.read_text_file(user_path)?
+            let user_cfg = ConfigData.parse_with_path(text, false, user_path)?
+            merged = ConfigData.merge(merged, user_cfg)
+        }
+    }
+
+    // 2. Project / ancestor `pyproject.toml` (`[tool.uv]`) + `uv.toml`.
+    let proj_cfg = discover_project_config(start)?
+    merged = ConfigData.merge(merged, proj_cfg)
+
+    // 3. `UV_CONFIG_FILE` environment variable (must exist when set).
+    if uv.env_var("UV_CONFIG_FILE") is .Some(env_path) {
+        if !env_path.is_empty() {
+            let text = uv.read_text_file(env_path)?
+            let env_cfg = ConfigData.parse_with_path(text, false, env_path)?
+            merged = ConfigData.merge(merged, env_cfg)
+        }
+    }
+
+    // 4. Explicit `--config-file` CLI flag (highest file precedence; must exist).
+    if explicit is .Some(exp_path) {
+        if !exp_path.is_empty() {
+            let text = uv.read_text_file(exp_path)?
+            let exp_cfg = ConfigData.parse_with_path(text, false, exp_path)?
+            merged = ConfigData.merge(merged, exp_cfg)
+        }
+    }
+
+    merged
+}
+
+/// Unconditionally overlay all set fields of `cfg` onto `s`.
+pub fn apply_to_settings(move s: uv.settings.Settings, cfg: ConfigData) -> uv.settings.Settings {
+    let out = move s
+    if cfg.cache_dir is .Some(dir) {
+        out = out.with_flag_cache_dir(dir)
+    }
+    if cfg.offline is .Some(v) {
+        out = out.with_flag_offline(v)
+    }
+    if cfg.no_cache is .Some(v) {
+        out = out.with_flag_no_cache(v)
+    }
+    if cfg.python is .Some(py) {
+        out = out.with_flag_python(.Some(py.clone()))
+    }
+    if cfg.frozen is .Some(v) {
+        out = out.with_flag_frozen(v)
+    }
+    if cfg.no_config is .Some(v) {
+        out = out.with_flag_no_config(v)
+    }
+    out
+}
+
+priv fn env_is_set(name: str) -> bool needs { std.sys.Env } {
+    match uv.env_var(name) {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+}
+
+/// Apply `cfg` to `s` while respecting `UV_*` environment variables (env > config > defaults).
+/// Intended to be called after `uv.settings.default_settings()` and before applying CLI flags.
+pub fn apply_with_env_precedence(move s: uv.settings.Settings, cfg: ConfigData) -> uv.settings.Settings needs { std.sys.Env } {
+    let out = move s
+    if !env_is_set("UV_CACHE_DIR") {
+        if cfg.cache_dir is .Some(dir) {
+            out = out.with_flag_cache_dir(dir)
+        }
+    }
+    if !env_is_set("UV_OFFLINE") {
+        if cfg.offline is .Some(v) {
+            out = out.with_flag_offline(v)
+        }
+    }
+    if !env_is_set("UV_NO_CACHE") {
+        if cfg.no_cache is .Some(v) {
+            out = out.with_flag_no_cache(v)
+        }
+    }
+    if !env_is_set("UV_PYTHON") {
+        if cfg.python is .Some(py) {
+            out = out.with_flag_python(.Some(py.clone()))
+        }
+    }
+    if !env_is_set("UV_FROZEN") {
+        if cfg.frozen is .Some(v) {
+            out = out.with_flag_frozen(v)
+        }
+    }
+    if !env_is_set("UV_NO_CONFIG") {
+        if cfg.no_config is .Some(v) {
+            out = out.with_flag_no_config(v)
+        }
+    }
+    out
+}
+
+/// Preferred index URL configured in `cfg` (`default-index` takes precedence over `index-url`).
+pub fn effective_index_url(cfg: ConfigData) -> Option<str> {
+    if cfg.default_index is .Some(u) {
+        .Some(u.clone())
+    } else {
+        cfg.index_url.clone()
+    }
+}

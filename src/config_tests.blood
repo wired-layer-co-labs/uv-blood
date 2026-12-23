@@ -1,0 +1,115 @@
+namespace uv.config_tests
+
+test "ConfigData.parse parses uv.toml and pyproject.toml [tool.uv] and ignores unknown keys" {
+    let uv_toml = "offline = true\nno-cache = false\ncache-dir = \"/tmp/uv-cache\"\nindex-url = \"https://example.org/simple\"\ndefault-index = \"https://mirror.example.org/simple\"\npython = \"3.12\"\nfrozen = true\nno-project = true\nlink-mode = \"copy\"\nfuture-unknown-key = 123\n"
+    let cfg = uv.config.ConfigData.parse(uv_toml, false)?
+    assert cfg.offline == .Some(true)
+    assert cfg.no_cache == .Some(false)
+    assert cfg.cache_dir == .Some("/tmp/uv-cache")
+    assert cfg.index_url == .Some("https://example.org/simple")
+    assert cfg.default_index == .Some("https://mirror.example.org/simple")
+    assert cfg.python == .Some("3.12")
+    assert cfg.frozen == .Some(true)
+    assert cfg.no_project == .Some(true)
+    assert cfg.link_mode == .Some("copy")
+    assert uv.config.effective_index_url(cfg) == .Some("https://mirror.example.org/simple")
+
+    let pyproject = "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[tool.uv]\noffline = true\npython-version = \"3.13\"\nunknown = \"ignored\"\n"
+    let py_cfg = uv.config.ConfigData.parse(pyproject, true)?
+    assert py_cfg.offline == .Some(true)
+    assert py_cfg.python == .Some("3.13")
+    assert py_cfg.cache_dir == .None
+
+    let no_tool = "[project]\nname = \"plain\"\n"
+    assert uv.config.ConfigData.parse(no_tool, true)? == uv.config.ConfigData.empty()
+}
+
+test "ConfigData.parse_with_path includes file path on invalid TOML" {
+    let res = try uv.config.ConfigData.parse_with_path("offline = [unclosed", false, "/proj/uv.toml")
+    assert res.is_err()
+    match res {
+        .Err(uv.Error { message }) => assert message.contains("/proj/uv.toml"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "discover merges user, pyproject.toml, uv.toml, UV_CONFIG_FILE, and explicit --config-file in order" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+    } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/dev/.xdg")
+        uv.make_dir_all("/home/dev/.xdg/uv")?
+        uv.make_dir_all("/repo/sub/deep")?
+        uv.make_dir_all("/etc-cfg")?
+
+        // 1. User config (lowest)
+        uv.write_text_file(
+            "/home/dev/.xdg/uv/uv.toml",
+            "offline = false\ncache-dir = \"/user-cache\"\npython = \"3.11\"\nindex-url = \"https://user.test/simple\"\n",
+        )?
+        // 2a. Project pyproject.toml [tool.uv]
+        uv.write_text_file(
+            "/repo/pyproject.toml",
+            "[project]\nname = \"demo\"\n[tool.uv]\ncache-dir = \"/proj-py-cache\"\npython = \"3.12\"\n",
+        )?
+        // 2b. Project uv.toml overrides pyproject.toml in same dir
+        uv.write_text_file(
+            "/repo/uv.toml",
+            "cache-dir = \"/proj-uv-cache\"\nfrozen = true\n",
+        )?
+
+        // Without env or explicit flag: user < pyproject < uv.toml
+        let c1 = uv.config.discover("/repo/sub/deep", .None, false)?
+        assert c1.offline == .Some(false)
+        assert c1.index_url == .Some("https://user.test/simple")
+        assert c1.python == .Some("3.12")
+        assert c1.cache_dir == .Some("/proj-uv-cache")
+        assert c1.frozen == .Some(true)
+
+        // 3. UV_CONFIG_FILE overrides project & user
+        uv.write_text_file("/etc-cfg/env.toml", "offline = true\npython = \"3.13\"\n")?
+        std.sys.Env.Test.set("UV_CONFIG_FILE", "/etc-cfg/env.toml")
+        let c2 = uv.config.discover("/repo/sub/deep", .None, false)?
+        assert c2.offline == .Some(true)
+        assert c2.python == .Some("3.13")
+        assert c2.cache_dir == .Some("/proj-uv-cache")
+
+        // 4. Explicit --config-file overrides UV_CONFIG_FILE
+        uv.write_text_file("/etc-cfg/explicit.toml", "python = \"3.14\"\n")?
+        let c3 = uv.config.discover("/repo/sub/deep", .Some("/etc-cfg/explicit.toml"), false)?
+        assert c3.python == .Some("3.14")
+        assert c3.offline == .Some(true)
+
+        // no_config = true skips all files
+        let c4 = uv.config.discover("/repo/sub/deep", .Some("/etc-cfg/explicit.toml"), true)?
+        assert c4 == uv.config.ConfigData.empty()
+    }
+}
+
+test "apply_with_env_precedence keeps UV_* env vars over config values" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("UV_OFFLINE", "false")
+        std.sys.Env.Test.set("UV_CACHE_DIR", "/env-cache")
+
+        let cfg = uv.config.ConfigData {
+            offline: .Some(true),
+            cache_dir: .Some("/cfg-cache"),
+            python: .Some("3.12"),
+            frozen: .Some(true),
+        }
+        let s0 = uv.settings.default_settings()
+        let s1 = uv.config.apply_with_env_precedence(move s0, cfg)
+        // Env wins for offline and cache_dir; config fills python and frozen
+        assert !s1.offline
+        assert s1.cache_dir == "/env-cache"
+        assert s1.python == .Some("3.12")
+        assert s1.frozen
+
+        // apply_to_settings overwrites unconditionally
+        let s2 = uv.config.apply_to_settings(move s1, uv.config.ConfigData { offline: .Some(true) })
+        assert s2.offline
+    }
+}
