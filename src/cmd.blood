@@ -23,7 +23,7 @@ pub fn resolve_path(base: str, rel: str) -> str {
 }
 
 /// Build a command context by merging `UV_*` environment defaults with parsed CLI globals.
-pub fn Context.from_parsed(move args: uv.cli.ParsedArgs) -> Context needs { std.sys.Env } {
+pub fn Context.from_parsed(move args: uv.cli.ParsedArgs) -> Context needs { std.sys.Env, std.sys.Fs } {
     let settings = uv.settings.default_settings()
     if args.globals.cache_dir is .Some(dir) {
         settings = settings.with_flag_cache_dir(dir)
@@ -56,7 +56,11 @@ pub fn Context.from_parsed(move args: uv.cli.ParsedArgs) -> Context needs { std.
         settings = settings.with_flag_no_config(true)
     }
 
-    let base_cwd = uv.current_dir_hint()
+    let base_cwd = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        _ => uv.current_dir_hint(),
+    }
     let cwd = match settings.directory {
         .Some(d) => resolve_path(base_cwd, d),
         .None => base_cwd,

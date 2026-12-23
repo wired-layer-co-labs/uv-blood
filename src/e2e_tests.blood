@@ -1,0 +1,184 @@
+/// End-to-end subprocess tests exercising the compiled `bin/uv` binary.
+namespace uv.e2e_tests
+
+priv fn uv_bin_path() -> str needs { std.sys.Env, std.sys.Fs } fails { uv.Error } {
+    let cwd = uv.current_dir_hint()
+    let path = std.path.join(cwd, "bin/uv")
+    if !uv.file_exists(path)? {
+        fail uv.Error { message: "bin/uv not found at $path (run `blood build uv.main -o bin/uv` first)" }
+    }
+    path
+}
+
+priv fn run_uv(bin: str, args: Vec<str>, cwd: str) -> (u8, str, str) needs { std.sys.Process } fails { uv.Error } {
+    let cmd = std.sys.command(bin)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "spawn $p failed: ${kind.message()}" },
+    }
+    (uv.cmd.exit_code_from_status(out.status), out.stdout, out.stderr)
+}
+
+priv fn build_sample_wheel(pkg_name: str, version: str, body_py: str) -> Vec<u8> fails { uv.Error } {
+    let arch = zip.Archive.new()
+    let md = "Metadata-Version: 2.1\nName: $pkg_name\nVersion: $version\n"
+    let wheel_meta = "Wheel-Version: 1.0\nGenerator: uv-blood-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    try {
+        arch.put("$pkg_name/__init__.py", std.bytes.of_str(body_py), .Deflated)?
+        arch.put("$pkg_name-$version.dist-info/METADATA", std.bytes.of_str(md), .Stored)?
+        arch.put("$pkg_name-$version.dist-info/WHEEL", std.bytes.of_str(wheel_meta), .Stored)?
+    } catch {
+        e => fail uv.Error { message: "failed to construct wheel zip: $e" },
+    }
+    zip.Archive.to_bytes(arch)
+}
+
+test "e2e: bin/uv version, help, completions, and usage errors" {
+    provide { std.sys.Host } {
+        let bin = uv_bin_path()?
+        let tmp = std.r#test.TempDir.with_prefix("uv-blood-e2e-cli-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let r1 = run_uv(bin, ["--version"], tmp.path())?
+        assert r1.0 == 0
+        assert r1.1.contains("uv ${uv.cmd.UV_VERSION}")
+
+        let r2 = run_uv(bin, ["self", "version", "--short"], tmp.path())?
+        assert r2.0 == 0
+        assert r2.1.trim() == uv.cmd.UV_VERSION
+
+        let r3 = run_uv(bin, ["self", "version", "--output-format", "json"], tmp.path())?
+        assert r3.0 == 0
+        assert r3.1.contains("\"package_name\": \"uv\"")
+
+        let r4 = run_uv(bin, ["help", "venv"], tmp.path())?
+        assert r4.0 == 0
+        assert r4.1.contains("Usage: uv venv")
+
+        let r5 = run_uv(bin, ["generate-shell-completion", "zsh"], tmp.path())?
+        assert r5.0 == 0
+        assert r5.1.contains("#compdef uv")
+
+        let r6 = run_uv(bin, ["--bogus-flag"], tmp.path())?
+        assert r6.0 == 2
+        assert r6.2.contains("unexpected argument '--bogus-flag'")
+
+        let r7 = run_uv(bin, ["version"], tmp.path())?
+        assert r7.0 == 2
+        assert r7.2.contains("pyproject.toml")
+    }
+}
+
+test "e2e: bin/uv venv and uv run execute python inside created venv" {
+    provide { std.sys.Host } {
+        let bin = uv_bin_path()?
+        let tmp = std.r#test.TempDir.with_prefix("uv-blood-e2e-venv-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let venv_dir = tmp.join(".venv")?
+        let r_venv = run_uv(bin, ["venv", venv_dir.clone()], tmp.path())?
+        assert r_venv.0 == 0
+        assert r_venv.2.contains("Creating virtual environment at:")
+        assert uv.file_exists(std.path.join(venv_dir, "pyvenv.cfg"))?
+
+        let r_run = run_uv(bin, ["run", "--no-project", "python", "-c", "import sys; print(sys.prefix)"], tmp.path())?
+        assert r_run.0 == 0
+        assert r_run.1.trim() == venv_dir
+
+        // Non-zero exit code propagation from child command.
+        let r_exit = run_uv(bin, ["run", "--no-project", "python", "-c", "import sys; sys.exit(42)"], tmp.path())?
+        assert r_exit.0 == 42
+    }
+}
+
+test "e2e: bin/uv init -> add -> lock -> sync -> run imports installed wheel -> remove" {
+    provide { std.sys.Host } {
+        let bin = uv_bin_path()?
+        let tmp = std.r#test.TempDir.with_prefix("uv-blood-e2e-full-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Seed an offline cache with a real pure-Python wheel + SHA-256 verified PEP 691 index.
+        let cache_dir = tmp.join("cache")?
+        let wheel_bytes = build_sample_wheel("tiny", "1.0.0", "VALUE = 'hello-from-wheel'\n")?
+        let sha = uv.index.sha256_hex(wheel_bytes)
+        let wheel_name = "tiny-1.0.0-py3-none-any.whl"
+
+        uv.make_dir_all(std.path.join(cache_dir, "simple"))?
+        uv.make_dir_all(std.path.join(cache_dir, "wheels/tiny"))?
+        uv.make_dir_all(std.path.join(cache_dir, "metadata/tiny"))?
+
+        uv.write_bytes_file(std.path.join(std.path.join(cache_dir, "wheels/tiny"), wheel_name), wheel_bytes)?
+        uv.write_text_file(
+            std.path.join(cache_dir, "metadata/tiny/1.0.0.metadata"),
+            "Metadata-Version: 2.1\nName: tiny\nVersion: 1.0.0\n",
+        )?
+        let simple_json = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"tiny\",\"files\":[{"
+        simple_json.push("\"filename\":\"$wheel_name\",")
+        simple_json.push("\"url\":\"https://files.example.org/$wheel_name\",")
+        simple_json.push("\"hashes\":{\"sha256\":\"$sha\"},")
+        simple_json.push("\"core-metadata\":true")
+        simple_json.push("}]}")
+        uv.write_text_file(std.path.join(cache_dir, "simple/tiny.json"), simple_json)?
+
+        // 1. init
+        let proj_dir = tmp.join("demo")?
+        let r_init = run_uv(bin, ["init", proj_dir.clone(), "--no-pin-python"], tmp.path())?
+        assert r_init.0 == 0
+        assert uv.file_exists(std.path.join(proj_dir, "pyproject.toml"))?
+
+        // 2. version bump
+        let r_ver = run_uv(bin, ["--directory", proj_dir.clone(), "version", "--bump", "minor"], tmp.path())?
+        assert r_ver.0 == 0
+        assert r_ver.1.trim() == "demo 0.1.0 => 0.2.0"
+
+        // 3. add (edits pyproject.toml, resolves tiny==1.0.0, writes uv.lock, creates .venv, installs wheel!)
+        let r_add = run_uv(
+            bin,
+            ["--directory", proj_dir.clone(), "--cache-dir", cache_dir.clone(), "--offline", "add", "tiny>=1.0"],
+            tmp.path(),
+        )?
+        assert r_add.0 == 0
+        assert uv.file_exists(std.path.join(proj_dir, "uv.lock"))?
+        assert uv.file_exists(std.path.join(proj_dir, ".venv/pyvenv.cfg"))?
+
+        // 4. tree & export
+        let r_tree = run_uv(bin, ["--directory", proj_dir.clone(), "tree"], tmp.path())?
+        assert r_tree.0 == 0
+        assert r_tree.1.contains("demo v0.2.0")
+        assert r_tree.1.contains("tiny v1.0.0")
+
+        let r_exp = run_uv(bin, ["--directory", proj_dir.clone(), "export", "--no-header"], tmp.path())?
+        assert r_exp.0 == 0
+        assert r_exp.1.contains("tiny==1.0.0")
+        assert r_exp.1.contains("--hash=sha256:$sha")
+
+        // 5. run python importing the installed wheel!
+        let r_imp = run_uv(
+            bin,
+            ["--directory", proj_dir.clone(), "run", "python", "-c", "import tiny; print(tiny.VALUE)"],
+            tmp.path(),
+        )?
+        assert r_imp.0 == 0
+        assert r_imp.1.trim() == "hello-from-wheel"
+
+        // 6. remove uninstalls `tiny` from .venv and re-locks
+        let r_rm = run_uv(
+            bin,
+            ["--directory", proj_dir.clone(), "--cache-dir", cache_dir.clone(), "--offline", "remove", "tiny"],
+            tmp.path(),
+        )?
+        assert r_rm.0 == 0
+
+        let r_gone = run_uv(
+            bin,
+            ["--directory", proj_dir.clone(), "run", "python", "-c", "import tiny"],
+            tmp.path(),
+        )?
+        assert r_gone.0 != 0
+    }
+}

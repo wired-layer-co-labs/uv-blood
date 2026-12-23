@@ -18,7 +18,7 @@ pub struct Context {
 
 ### Helpers in `uv.cmd`
 
-- `Context.from_parsed(move args: uv.cli.ParsedArgs) -> Context needs { std.sys.Env }`
+- `Context.from_parsed(move args: uv.cli.ParsedArgs) -> Context needs { std.sys.Env, std.sys.Fs }`
 - `Context.project_start_dir(ctx: Context) -> str` — `--project` (resolved against `cwd`) if set, else `cwd`
 - `Context.status(ctx: Context, msg: str) needs { std.sys.Stdio }` — writes `msg` to stderr unless `ctx.settings.quiet`
 - `Context.warn(ctx: Context, msg: str) needs { std.sys.Stdio }` — writes `warning: <msg>` to stderr unless `ctx.settings.quiet`

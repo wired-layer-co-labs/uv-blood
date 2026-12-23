@@ -298,6 +298,8 @@ priv fn uninstall_dist_in(venv_root: str, site_packages: str, name: str) needs {
         }
     }
     for dist_dir in matched_dirs {
+        let norm_site: str = std.path.normalize(site_packages)
+        let touched_dirs: Vec<str> = Vec.new<str>()
         let record_path: str = std.path.join(dist_dir, "RECORD")
         if uv.file_exists(record_path)? {
             let record_text: str = uv.read_text_file(record_path)?
@@ -320,6 +322,40 @@ priv fn uninstall_dist_in(venv_root: str, site_packages: str, name: str) needs {
                     continue
                 }
                 remove_file_quiet(norm_target)?
+                try {
+                    let parent: str = std.path.normalize(std.path.parent(norm_target)?)
+                    if parent != norm_site && std.path.is_under_in(std.path.PathFlavor.Posix, parent, norm_site) {
+                        if !touched_dirs.contains(parent) {
+                            touched_dirs.push(parent)
+                        }
+                    }
+                } catch {
+                    NotFound => {},
+                }
+            }
+        }
+        // Clean __pycache__ and now-empty package directories under site-packages so uninstalled
+        // packages do not linger as empty PEP 420 namespace packages.
+        for dir in touched_dirs {
+            let pycache: str = std.path.join(dir, "__pycache__")
+            if uv.is_dir(pycache)? {
+                uv.remove_tree(pycache)?
+            }
+            let cur: str = dir.clone()
+            while cur != norm_site && std.path.is_under_in(std.path.PathFlavor.Posix, cur, norm_site) {
+                if !uv.is_dir(cur)? {
+                    break
+                }
+                let entries: Vec<str> = uv.list_dir_names(cur)?
+                if !entries.is_empty() {
+                    break
+                }
+                uv.remove_tree(cur)?
+                cur = try {
+                    std.path.normalize(std.path.parent(cur)?)
+                } catch {
+                    NotFound => break,
+                }
             }
         }
         let norm_dist: str = std.path.normalize(dist_dir)
