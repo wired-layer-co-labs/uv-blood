@@ -520,11 +520,34 @@ priv fn detect_full_python_version(proj_root: str, requested: Option<str>) -> st
     }
 }
 
+priv fn req_to_locked_requirement(r: uv.pep508.Requirement) -> uv.lockfile.LockedRequirement {
+    let spec: Option<str> = if uv.pep440.Specifiers.is_empty(r.specifiers) {
+        .None
+    } else {
+        .Some(uv.pep440.Specifiers.to_str(r.specifiers))
+    }
+    let mark: Option<str> = match r.marker {
+        .Some(m) => .Some(uv.markers.Marker.to_str(m)),
+        .None => .None,
+    }
+    uv.lockfile.LockedRequirement {
+        name: r.name.clone(),
+        specifier: move spec,
+        extras: r.extras.clone(),
+        marker: move mark,
+        url: r.url.clone(),
+    }
+}
+
 priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool, dry_run: bool) -> uv.lockfile.Lockfile needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     let reqs: Vec<uv.pep508.Requirement> = []
     let root_deps: Vec<str> = []
+    let meta_requires_dist: Vec<uv.lockfile.LockedRequirement> = []
+    let meta_dev_reqs: Vec<uv.lockfile.LockedRequirement> = []
+
     for raw_dep in proj.dependencies {
         let parsed = uv.pep508.Requirement.parse(raw_dep)?
+        meta_requires_dist.push(req_to_locked_requirement(parsed))
         if !root_deps.contains(parsed.name) {
             root_deps.push(parsed.name.clone())
         }
@@ -533,11 +556,26 @@ priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool,
     if !ctx.args.has_option("--no-dev") {
         for raw_dep in proj.dev_dependencies {
             let parsed = uv.pep508.Requirement.parse(raw_dep)?
+            meta_dev_reqs.push(req_to_locked_requirement(parsed))
             if !root_deps.contains(parsed.name) {
                 root_deps.push(parsed.name.clone())
             }
             reqs.push(move parsed)
         }
+    }
+
+    let root_metadata: Option<uv.lockfile.LockedMetadata> = if !meta_requires_dist.is_empty() || !meta_dev_reqs.is_empty() {
+        let dev_groups: Vec<uv.lockfile.LockedRequirementGroup> = if !meta_dev_reqs.is_empty() {
+            [uv.lockfile.LockedRequirementGroup { name: "dev", requirements: move meta_dev_reqs }]
+        } else {
+            []
+        }
+        .Some(uv.lockfile.LockedMetadata {
+            requires_dist: move meta_requires_dist,
+            requires_dev: move dev_groups,
+        })
+    } else {
+        .None
     }
 
     let packages: Vec<uv.lockfile.LockedPackage> = []
@@ -549,6 +587,7 @@ priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool,
         sdist: .None,
         wheels: [],
         requires_python: proj.requires_python.clone(),
+        metadata: move root_metadata,
     })
 
     if !reqs.is_empty() {
@@ -596,7 +635,7 @@ priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool,
 
     let lock = uv.lockfile.Lockfile {
         version: 1,
-        revision: 3,
+        revision: 5,
         requires_python: proj.requires_python.clone(),
         packages: move packages,
     }

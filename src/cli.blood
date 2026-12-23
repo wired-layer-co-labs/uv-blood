@@ -761,7 +761,12 @@ pub fn command_specs() -> Vec<CommandSpec> {
             sub(
                 "tree",
                 flags_with(
-                    [vflag("--depth"), vflag("--package")],
+                    [
+                        svflag("--depth", "-d"),
+                        vflag("--package"),
+                        vflag("--prune"),
+                        vflag("--format"),
+                    ],
                     [flag("--invert"), flag("--outdated"), flag("--no-dedupe")],
                 ),
             ),
