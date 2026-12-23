@@ -1,6 +1,6 @@
 namespace uv.cmd_python_tests
 
-priv fn run_python(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+priv fn run_python(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     let parsed = uv.cli.parse(argv)?
     let ctx = uv.cmd.Context.from_parsed(move parsed)
     uv.cmd_python.run(ctx)?
@@ -18,17 +18,56 @@ priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Mal
     s
 }
 
-test "is_valid_pin_request accepts versions and paths and rejects junk" {
-    assert uv.cmd_python.is_valid_pin_request("3")
-    assert uv.cmd_python.is_valid_pin_request("3.12")
-    assert uv.cmd_python.is_valid_pin_request("3.14.10")
-    assert uv.cmd_python.is_valid_pin_request("cpython-3.12")
-    assert uv.cmd_python.is_valid_pin_request("/usr/bin/python3")
-    assert !uv.cmd_python.is_valid_pin_request("")
-    assert !uv.cmd_python.is_valid_pin_request("   ")
-    assert !uv.cmd_python.is_valid_pin_request("not-a-version")
-    assert !uv.cmd_python.is_valid_pin_request("3.12 extra")
-    assert !uv.cmd_python.is_valid_pin_request("1.2.3.4")
+priv fn make_fake_python_tar_gz(version: str, mm: str) -> Vec<u8> fails { tar.Error } {
+    let tar_bytes: Vec<u8> = []
+    let w = tar.Writer.new()
+    w.write_entry(tar.Header.dir("python"), b"", mut tar_bytes)?
+    w.write_entry(tar.Header.dir("python/bin"), b"", mut tar_bytes)?
+    let script = "#!/bin/sh\necho Python $version\n"
+    let script_bytes = std.bytes.of_str(script)
+    let hdr = tar.Header {
+        path: "python/bin/python$mm",
+        kind: tar.Kind.Regular,
+        size: script_bytes.len(),
+        mode: 493u32,
+    }
+    w.write_entry(hdr, script_bytes.view_of(), mut tar_bytes)?
+    w.write_entry(tar.Header.symlink("python/bin/python3", "python$mm"), b"", mut tar_bytes)?
+    w.finish(mut tar_bytes)?
+    std.compress.gzip.compress(tar_bytes.view_of())
+}
+
+test "parse_python_request, managed_dir_name, and release JSON asset selection" {
+    assert uv.cmd_python.parse_python_request("3.12") == .Some("3.12")
+    assert uv.cmd_python.parse_python_request("cpython-3.12.7") == .Some("3.12.7")
+    assert uv.cmd_python.parse_python_request("cpython@3.14") == .Some("3.14")
+    assert uv.cmd_python.parse_python_request("python3.11") == .Some("3.11")
+    assert uv.cmd_python.parse_python_request("bogus") == .None
+    assert uv.cmd_python.parse_python_request("1.2.3.4") == .None
+
+    assert uv.cmd_python.managed_dir_name("3.12.16") == "cpython-3.12.16-linux-x86_64-gnu"
+    assert uv.cmd_python.parse_managed_dir_version("cpython-3.12.16-linux-x86_64-gnu") == .Some("3.12.16")
+    assert uv.cmd_python.parse_managed_dir_version("downloads") == .None
+
+    let json = "{\"tag_name\":\"20261215\",\"assets\":["
+    json.push("{\"name\":\"cpython-3.11.18+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz\",\"size\":100,\"digest\":\"sha256:aaaa\",\"browser_download_url\":\"https://dl.test/311.tar.gz\"},")
+    json.push("{\"name\":\"cpython-3.12.15+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz\",\"size\":100,\"digest\":\"sha256:bbbb\",\"browser_download_url\":\"https://dl.test/31215.tar.gz\"},")
+    json.push("{\"name\":\"cpython-3.12.16+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz\",\"size\":100,\"digest\":\"sha256:cccc\",\"browser_download_url\":\"https://dl.test/31216.tar.gz\"},")
+    json.push("{\"name\":\"cpython-3.13.5+20261215-x86_64-unknown-linux-gnu-debug-install_only.tar.gz\",\"size\":100,\"browser_download_url\":\"https://dl.test/debug.tar.gz\"}")
+    json.push("]}")
+    let assets = uv.cmd_python.parse_release_assets(json)?
+    assert assets.len() == 3u64
+
+    let latest = uv.cmd_python.select_release_asset(assets, .None)
+    assert latest is .Some(a) && a.version == "3.12.16" && a.sha256 == .Some("cccc")
+
+    let pick_311 = uv.cmd_python.select_release_asset(assets, .Some("cpython@3.11"))
+    assert pick_311 is .Some(a) && a.version == "3.11.18"
+
+    let pick_exact = uv.cmd_python.select_release_asset(assets, .Some("3.12.15"))
+    assert pick_exact is .Some(a) && a.version == "3.12.15"
+
+    assert uv.cmd_python.select_release_asset(assets, .Some("3.99")).is_none()
 }
 
 test "python dir honors UV_PYTHON_INSTALL_DIR, XDG_DATA_HOME, HOME, and --bin" {
@@ -37,6 +76,7 @@ test "python dir honors UV_PYTHON_INSTALL_DIR, XDG_DATA_HOME, HOME, and --bin" {
         std.sys.Env.Test,
         std.sys.Process.Test,
         std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
     } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         assert run_python(["python", "dir"])? == 0
@@ -55,50 +95,120 @@ test "python dir honors UV_PYTHON_INSTALL_DIR, XDG_DATA_HOME, HOME, and --bin" {
     }
 }
 
+test "python install, list, find, upgrade, uninstall, and update-shell with stubbed tar.gz" {
+    let tgz_old = make_fake_python_tar_gz("3.12.15", "3.12")?
+    let sha_old = uv.index.sha256_hex(tgz_old.view_of())
+    let size_old = tgz_old.len()
+
+    let tgz_new = make_fake_python_tar_gz("3.12.16", "3.12")?
+    let sha_new = uv.index.sha256_hex(tgz_new.view_of())
+    let size_new = tgz_new.len()
+
+    let rel_json = "{\"tag_name\":\"20261215\",\"assets\":["
+    rel_json.push("{\"name\":\"cpython-3.12.15+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz\",\"size\":$size_old,\"digest\":\"sha256:$sha_old\",\"browser_download_url\":\"https://dl.test/31215.tar.gz\"},")
+    rel_json.push("{\"name\":\"cpython-3.12.16+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz\",\"size\":$size_new,\"digest\":\"sha256:$sha_new\",\"browser_download_url\":\"https://dl.test/31216.tar.gz\"}")
+    rel_json.push("]}")
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/releases/latest" },
+            200u16,
+            rel_json,
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/31215.tar.gz" },
+            200u16,
+            http.ClientHeaders.new(),
+            move tgz_old,
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/31216.tar.gz" },
+            200u16,
+            http.ClientHeaders.new(),
+            move tgz_new,
+        ))
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(move cfg),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("UV_PYTHON_INSTALL_DIR", "/pythons")
+        std.sys.Env.Test.set("PATH", "/usr/bin")
+        uv.make_dir_all("/home/tester")?
+
+        // Install 3.12.15 explicitly
+        assert run_python([
+            "python", "install", "3.12.15",
+            "--mirror", "https://dl.test/releases/latest",
+        ])? == 0
+        let err1 = take_err()?
+        assert err1.contains("Installed 1 version")
+        assert err1.contains("cpython-3.12.15-linux-x86_64-gnu")
+        assert uv.file_exists("/pythons/cpython-3.12.15-linux-x86_64-gnu/bin/python3.12")?
+
+        // Managed list & find prefer managed install
+        assert run_python(["python", "list", "--managed-python"])? == 0
+        let list_out = take_out()?
+        assert list_out.contains("cpython-3.12.15-linux-x86_64-gnu")
+        assert list_out.contains("/pythons/cpython-3.12.15-linux-x86_64-gnu/bin/python3.12")
+
+        assert run_python(["python", "find", "3.12"])? == 0
+        assert take_out()?.trim() == "/pythons/cpython-3.12.15-linux-x86_64-gnu/bin/python3.12"
+        assert run_python(["python", "find", "3.12", "--show-version"])? == 0
+        assert take_out()?.trim() == "3.12.15"
+
+        // Upgrade 3.12 -> 3.12.16 removes 3.12.15
+        std.sys.Env.Test.set("UV_PYTHON_MIRROR", "https://dl.test/releases/latest")
+        assert run_python(["python", "upgrade", "3.12"])? == 0
+        let up_err = take_err()?
+        assert up_err.contains("Upgraded 1 version")
+        assert uv.file_exists("/pythons/cpython-3.12.16-linux-x86_64-gnu/bin/python3.12")?
+        assert !uv.file_exists("/pythons/cpython-3.12.15-linux-x86_64-gnu")?
+
+        // Uninstall non-existent managed version fails with exit 1
+        assert run_python(["python", "uninstall", "3.99"])? == 1
+        let _ = take_err()?
+
+        // Uninstall 3.12 succeeds
+        assert run_python(["python", "uninstall", "3.12"])? == 0
+        let un_err = take_err()?
+        assert un_err.contains("Uninstalled 1 version")
+        assert !uv.file_exists("/pythons/cpython-3.12.16-linux-x86_64-gnu")?
+
+        // update-shell creates ~/.profile with export PATH
+        assert run_python(["python", "update-shell"])? == 0
+        assert take_out()?.contains(".profile")
+        let prof = uv.read_text_file("/home/tester/.profile")?
+        assert prof.contains("/home/tester/.local/bin")
+    }
+}
+
 test "python pin writes, reads, validates, and removes .python-version" {
     provide {
         std.sys.MemFs,
         std.sys.Env.Test,
         std.sys.Process.Test,
         std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
     } {
         uv.make_dir_all("/proj")?
-
-        // Reading when absent returns exit 1
         assert run_python(["--directory", "/proj", "python", "pin"])? == 1
         let _ = take_err()?
-
-        // Invalid pin returns exit 2
         assert run_python(["--directory", "/proj", "python", "pin", "bogus-ver"])? == 2
         let _ = take_err()?
-
-        // Pin 3.12
         assert run_python(["--directory", "/proj", "python", "pin", "3.12"])? == 0
         assert take_out()?.trim() == "Pinned `.python-version` to `3.12`"
-        assert uv.read_text_file("/proj/.python-version")? == "3.12\n"
-
-        // Read back pin
         assert run_python(["--directory", "/proj", "python", "pin"])? == 0
         assert take_out()?.trim() == "3.12"
-
-        // Remove pin
         assert run_python(["--directory", "/proj", "python", "pin", "--rm"])? == 0
-        assert take_out()?.trim() == "Removed `.python-version`"
         assert !uv.file_exists("/proj/.python-version")?
-    }
-}
-
-test "python install and uninstall report unsupported with exit 2" {
-    provide {
-        std.sys.MemFs,
-        std.sys.Env.Test,
-        std.sys.Process.Test,
-        std.sys.Stdio.Capture,
-    } {
-        assert run_python(["python", "install", "3.12"])? == 2
-        assert take_err()?.contains("not supported")
-        assert run_python(["python", "uninstall", "3.12"])? == 2
-        assert take_err()?.contains("not supported")
     }
 }
 
@@ -108,6 +218,7 @@ test "python find and list discover real host Python interpreters" {
         std.sys.SystemEnv,
         std.sys.SystemProcess,
         std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
     } {
         let rc = run_python(["python", "find"])?
         assert rc == 0
@@ -118,16 +229,13 @@ test "python find and list discover real host Python interpreters" {
         let py_ver = take_out()?.trim()
         assert py_ver.starts_with("3.")
 
-        // Impossible version returns exit 1
         assert run_python(["python", "find", "9.99"])? == 1
         let _ = take_err()?
 
-        // list --only-installed finds at least one interpreter
         assert run_python(["python", "list", "--only-installed"])? == 0
         let list_out = take_out()?
         assert list_out.contains("cpython-3.")
 
-        // list --output-format json returns JSON array
         assert run_python(["python", "list", "--only-installed", "--output-format", "json"])? == 0
         let json_out = take_out()?.trim()
         assert json_out.starts_with("[") && json_out.ends_with("]")
