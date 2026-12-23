@@ -1,0 +1,6 @@
+.blood/
+bin/
+.venv/
+__pycache__/
+*.pyc
+tests/tmp/

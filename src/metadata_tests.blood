@@ -1,0 +1,209 @@
+namespace uv.metadata_tests
+
+priv fn expect_parse_err(text: str, needle: str) needs { std.test.Asserts } {
+    let res = try uv.metadata.parse_metadata(text)
+    match res {
+        .Ok(_) => std.r#test.fail_msg("expected parse_metadata error containing '$needle'"),
+        .Err(e) => assert e.message.contains(needle),
+    }
+}
+
+priv fn expect_wheel_err(wheel_bytes: [u8], needle: str) needs { std.test.Asserts } {
+    let res = try uv.metadata.extract_wheel_metadata(wheel_bytes)
+    match res {
+        .Ok(_) => std.r#test.fail_msg("expected extract_wheel_metadata error containing '$needle'"),
+        .Err(e) => assert e.message.contains(needle),
+    }
+}
+
+test "parse basic metadata with normalization, multiple requires-dist, and extras" {
+    let raw = "Metadata-Version: 2.3\n"
+    raw.push("Name: My_Awesome.Pkg\n")
+    raw.push("Version: 1.2.3\n")
+    raw.push("Summary: Example package\n")
+    raw.push("Requires-Python: >=3.9, <4.0\n")
+    raw.push("Provides-Extra: Dev_Tools\n")
+    raw.push("Provides-Extra: SOCKS\n")
+    raw.push("Provides-Extra: dev..tools\n")
+    raw.push("Requires-Dist: requests>=2.31.0\n")
+    raw.push("Requires-Dist: urllib3<3,>=1.21.1\n")
+    raw.push("Requires-Dist: pytest>=8; extra == \"dev-tools\"\n")
+
+    let meta = uv.metadata.parse_metadata(raw)?
+    assert meta.name == "my-awesome-pkg"
+    assert meta.version == "1.2.3"
+    assert meta.requires_python == .Some(">=3.9, <4.0")
+    assert meta.provides_extras == ["dev-tools", "socks"]
+    assert meta.requires_dist == [
+        "requests>=2.31.0",
+        "urllib3<3,>=1.21.1",
+        "pytest>=8; extra == \"dev-tools\"",
+    ]
+}
+
+test "parse metadata with RFC 822 header folding (space and tab)" {
+    let raw = "Metadata-Version: 2.1\n"
+    raw.push("Name: Folded__Pkg\n")
+    raw.push("Version: 0.4.0\n")
+    raw.push("Description: first line of legacy description\n")
+    raw.push("        \n")
+    raw.push("        second paragraph still inside folded header\n")
+    raw.push("Requires-Python: >=3.10,\n")
+    raw.push("\t!=3.11.0\n")
+    raw.push("Requires-Dist: httpx>=0.25;\n")
+    raw.push(" python_version >= \"3.10\"\n")
+    raw.push("  and sys_platform == \"linux\"\n")
+    raw.push("Requires-Dist:\n")
+    raw.push("\tclick>=8.1\n")
+    raw.push("Provides-Extra:\n")
+    raw.push("   Async_HTTP\n")
+
+    let meta = uv.metadata.parse_metadata(raw)?
+    assert meta.name == "folded-pkg"
+    assert meta.version == "0.4.0"
+    assert meta.requires_python == .Some(">=3.10, !=3.11.0")
+    assert meta.requires_dist == [
+        "httpx>=0.25; python_version >= \"3.10\" and sys_platform == \"linux\"",
+        "click>=8.1",
+    ]
+    assert meta.provides_extras == ["async-http"]
+}
+
+test "parse metadata ignores body after first blank line (LF and CRLF)" {
+    let raw_lf = "Metadata-Version: 2.1\nName: Demo\nVersion: 2.0.0\nRequires-Dist: real-dep>=1\n\n"
+    raw_lf.push("Name: Hijacked\n")
+    raw_lf.push("Version: 9.9.9\n")
+    raw_lf.push("Requires-Dist: fake-dep>=99\n")
+    raw_lf.push("Provides-Extra: bogus\n")
+    raw_lf.push("This is not even a header line without colon!\n")
+
+    let meta_lf = uv.metadata.parse_metadata(raw_lf)?
+    assert meta_lf.name == "demo"
+    assert meta_lf.version == "2.0.0"
+    assert meta_lf.requires_python == .None
+    assert meta_lf.requires_dist == ["real-dep>=1"]
+    assert meta_lf.provides_extras.is_empty()
+
+    let raw_crlf = "Metadata-Version: 2.1\r\nName: Win_Pkg\r\nVersion: 3.1.4\r\n"
+    raw_crlf.push("Requires-Dist: dep-a>=1,\r\n <2\r\n\r\n")
+    raw_crlf.push("Requires-Dist: ignored-after-crlf\r\n")
+
+    let meta_crlf = uv.metadata.parse_metadata(raw_crlf)?
+    assert meta_crlf.name == "win-pkg"
+    assert meta_crlf.version == "3.1.4"
+    assert meta_crlf.requires_dist == ["dep-a>=1, <2"]
+}
+
+test "parse metadata handles minimal fields, case-insensitive keys, and UTF-8 BOM" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0xef)
+    bytes.push_byte(0xbb)
+    bytes.push_byte(0xbf)
+    bytes.push_str("name: Simple_Lib\nversion: 0.1.0\nrequires-python: \n")
+    let raw = std.bytes.Bytes.into_str(move bytes)?
+
+    let meta = uv.metadata.parse_metadata(raw)?
+    assert meta.name == "simple-lib"
+    assert meta.version == "0.1.0"
+    assert meta.requires_python == .None
+    assert meta.requires_dist.is_empty()
+    assert meta.provides_extras.is_empty()
+}
+
+test "parse metadata rejects missing required fields and malformed headers" {
+    expect_parse_err("Metadata-Version: 2.1\nVersion: 1.0.0\n", "Name")
+    expect_parse_err("Metadata-Version: 2.1\nName: only-name\n", "Version")
+    expect_parse_err("Name:   \nVersion: 1.0.0\n", "Name")
+    expect_parse_err("Name: pkg\nVersion:   \n", "Version")
+    expect_parse_err("", "Name")
+    expect_parse_err("\nName: in-body\nVersion: 1.0\n", "Name")
+    expect_parse_err(" leading-continuation\nName: pkg\nVersion: 1.0\n", "continuation")
+    expect_parse_err("Name: pkg\nnot-a-header\nVersion: 1.0\n", "missing ':'")
+    expect_parse_err(": value\nName: pkg\nVersion: 1.0\n", "empty header name")
+}
+
+test "extract_wheel_metadata reads in-memory zip wheel (deflated and stored)" {
+    let md = "Metadata-Version: 2.3\n"
+    md.push("Name: Sample.Wheel_Pkg\n")
+    md.push("Version: 4.5.6\n")
+    md.push("Requires-Python: >=3.11\n")
+    md.push("Provides-Extra: Test_Extra\n")
+    md.push("Requires-Dist: anyio>=4.0;\n")
+    md.push(" python_version >= \"3.11\"\n")
+    md.push("Requires-Dist: pytest; extra == \"test-extra\"\n")
+    md.push("\n")
+    md.push("Requires-Dist: body-should-be-ignored\n")
+
+    let arch = zip.Archive.new()
+    arch.put("sample_wheel_pkg/__init__.py", std.bytes.of_str("__version__ = '4.5.6'\n"), .Deflated)?
+    arch.put("sample_wheel_pkg-4.5.6.dist-info/WHEEL", std.bytes.of_str("Wheel-Version: 1.0\n"), .Stored)?
+    arch.put("sample_wheel_pkg-4.5.6.dist-info/METADATA", std.bytes.of_str(md), .Deflated)?
+    // Nested *.dist-info/METADATA inside a subdirectory should be ignored.
+    arch.put(
+        "sample_wheel_pkg/nested/other-0.1.dist-info/METADATA",
+        std.bytes.of_str("Name: other\nVersion: 0.1\n"),
+        .Stored,
+    )?
+    let wire = zip.Archive.to_bytes(arch)
+
+    let meta = uv.metadata.extract_wheel_metadata(wire)?
+    assert meta.name == "sample-wheel-pkg"
+    assert meta.version == "4.5.6"
+    assert meta.requires_python == .Some(">=3.11")
+    assert meta.provides_extras == ["test-extra"]
+    assert meta.requires_dist == [
+        "anyio>=4.0; python_version >= \"3.11\"",
+        "pytest; extra == \"test-extra\"",
+    ]
+}
+
+test "extract_wheel_metadata errors on missing, duplicate, corrupt, or non-utf8 metadata" {
+    // Missing METADATA altogether.
+    let no_md = zip.Archive.new()
+    no_md.put("pkg/__init__.py", std.bytes.of_str(""), .Stored)?
+    no_md.put("pkg-1.0.dist-info/WHEEL", std.bytes.of_str("Wheel-Version: 1.0\n"), .Stored)?
+    expect_wheel_err(zip.Archive.to_bytes(no_md), "missing *.dist-info/METADATA")
+
+    // Only a nested *.dist-info/METADATA (not top-level) counts as missing.
+    let nested_only = zip.Archive.new()
+    nested_only.put("sub/pkg-1.0.dist-info/METADATA", std.bytes.of_str("Name: p\nVersion: 1\n"), .Stored)?
+    expect_wheel_err(zip.Archive.to_bytes(nested_only), "missing *.dist-info/METADATA")
+
+    // Empty prefix `.dist-info/METADATA` is not a valid dist-info dir.
+    let empty_prefix = zip.Archive.new()
+    empty_prefix.put(".dist-info/METADATA", std.bytes.of_str("Name: p\nVersion: 1\n"), .Stored)?
+    expect_wheel_err(zip.Archive.to_bytes(empty_prefix), "missing *.dist-info/METADATA")
+
+    // Multiple top-level *.dist-info/METADATA entries.
+    let dup_md = zip.Archive.new()
+    dup_md.put("a-1.0.dist-info/METADATA", std.bytes.of_str("Name: a\nVersion: 1.0\n"), .Stored)?
+    dup_md.put("b-1.0.dist-info/METADATA", std.bytes.of_str("Name: b\nVersion: 1.0\n"), .Stored)?
+    expect_wheel_err(zip.Archive.to_bytes(dup_md), "multiple *.dist-info/METADATA")
+
+    // Invalid UTF-8 bytes in METADATA.
+    let bad_utf8 = zip.Archive.new()
+    let invalid_bytes: Vec<u8> = [0xffu8, 0xfeu8, 0xfdu8]
+    bad_utf8.put("bad-1.0.dist-info/METADATA", invalid_bytes, .Stored)?
+    expect_wheel_err(zip.Archive.to_bytes(bad_utf8), "UTF-8")
+
+    // Wheel METADATA missing required Version header.
+    let no_ver = zip.Archive.new()
+    no_ver.put("nover-1.0.dist-info/METADATA", std.bytes.of_str("Name: nover\n"), .Stored)?
+    expect_wheel_err(zip.Archive.to_bytes(no_ver), "Version")
+
+    // Not a zip archive.
+    expect_wheel_err(std.bytes.of_str("not a wheel"), "invalid wheel zip archive")
+}
+
+test "parse metadata preserves colons inside header values (direct URLs)" {
+    let raw = "Metadata-Version: 2.1\n"
+    raw.push("Name: Url_Pkg\n")
+    raw.push("Version: 1.0.0\n")
+    raw.push("Project-URL: Homepage, https://example.com/pkg\n")
+    raw.push("Requires-Dist: dep @ https://example.com/dep-1.0-py3-none-any.whl\n")
+
+    let meta = uv.metadata.parse_metadata(raw)?
+    assert meta.name == "url-pkg"
+    assert meta.version == "1.0.0"
+    assert meta.requires_dist == ["dep @ https://example.com/dep-1.0-py3-none-any.whl"]
+}

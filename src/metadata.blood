@@ -1,0 +1,240 @@
+/// Core Python package METADATA parsing (PEP 314/345/566/685) and wheel METADATA extraction.
+namespace uv.metadata
+
+/// Parsed core metadata fields from a distribution's METADATA or PKG-INFO file.
+@derive(std.Eq, std.Show)
+pub struct DistMetadata {
+    pub name: str,
+    pub version: str,
+    pub requires_python: Option<str>,
+    pub requires_dist: Vec<str>,
+    pub provides_extras: Vec<str>,
+}
+
+/// PEP 503 name normalization: lowercase ASCII and collapse runs of `-`, `_`, `.` to `-`.
+/// Local temporary helper until `uv.pep508.normalize_name` is available.
+priv fn normalize_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let in_sep = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' || b == '_' || b == '.' {
+            if !in_sep {
+                out.push_byte('-')
+                in_sep = true
+            }
+        } else {
+            in_sep = false
+            if b >= 'A' && b <= 'Z' {
+                out.push_byte(b + 32)
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => name.clone(),
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn commit_header(
+    key: str,
+    val: str,
+    mut name: Option<str>,
+    mut version: Option<str>,
+    mut requires_python: Option<str>,
+    mut requires_dist: Vec<str>,
+    mut provides_extras: Vec<str>,
+) {
+    let k = ascii_lower(key)
+    let v = std.text.trim(val)
+    if v.is_empty() {
+        return
+    }
+    if k == "name" {
+        name = .Some(normalize_name(v))
+    } else if k == "version" {
+        version = .Some(move v)
+    } else if k == "requires-python" {
+        requires_python = .Some(move v)
+    } else if k == "requires-dist" {
+        requires_dist.push(move v)
+    } else if k == "provides-extra" {
+        let norm = normalize_name(v)
+        if !provides_extras.contains(norm) {
+            provides_extras.push(move norm)
+        }
+    }
+}
+
+/// Parses RFC 822-style Python core METADATA / PKG-INFO headers.
+///
+/// Unfolds continuation lines starting with space or tab, stops at the first blank line
+/// (ignoring any body text), normalizes `Name` and `Provides-Extra` per PEP 503/685,
+/// and collects all `Requires-Dist` entries in order.
+pub fn parse_metadata(text: str) -> DistMetadata fails { uv.Error } {
+    let at: u64 = 0
+    // Skip optional UTF-8 BOM.
+    if text.len() >= 3 && text.byte(0) == 0xef && text.byte(1) == 0xbb && text.byte(2) == 0xbf {
+        at = 3
+    }
+
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let requires_python: Option<str> = .None
+    let requires_dist: Vec<str> = []
+    let provides_extras: Vec<str> = []
+
+    let cur_key = ""
+    let cur_val = ""
+    let has_cur = false
+    let line_no: u64 = 0
+
+    while at < text.len() {
+        line_no += 1
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        if start == end {
+            // First blank line separates headers from the body.
+            break
+        }
+        let first = text.byte(start)
+        if first == ' ' || first == '\t' {
+            if !has_cur {
+                fail uv.Error { message: "METADATA line $line_no: unexpected continuation line before any header" }
+            }
+            let cont_view: view str = text[start..end]
+            let cont = std.text.trim(cont_view)
+            if !cont.is_empty() {
+                if !cur_val.is_empty() {
+                    cur_val.push(" ")
+                }
+                cur_val.push(cont)
+            }
+        } else {
+            if has_cur {
+                commit_header(
+                    cur_key,
+                    cur_val,
+                    mut name,
+                    mut version,
+                    mut requires_python,
+                    mut requires_dist,
+                    mut provides_extras,
+                )
+            }
+            let colon = std.bytes.find_byte(text, start, end, ':')
+            if colon == end {
+                fail uv.Error { message: "METADATA line $line_no: missing ':' in header" }
+            }
+            let key_view: view str = text[start..colon]
+            let val_view: view str = text[colon + 1..end]
+            let key = std.text.trim(key_view)
+            if key.is_empty() {
+                fail uv.Error { message: "METADATA line $line_no: empty header name" }
+            }
+            cur_key = move key
+            cur_val = std.text.trim(val_view)
+            has_cur = true
+        }
+    }
+
+    if has_cur {
+        commit_header(
+            cur_key,
+            cur_val,
+            mut name,
+            mut version,
+            mut requires_python,
+            mut requires_dist,
+            mut provides_extras,
+        )
+    }
+
+    let .Some(dist_name) = name else {
+        fail uv.Error { message: "METADATA missing required Name header" }
+    }
+    let .Some(dist_version) = version else {
+        fail uv.Error { message: "METADATA missing required Version header" }
+    }
+
+    DistMetadata {
+        name: move dist_name,
+        version: move dist_version,
+        requires_python: move requires_python,
+        requires_dist: move requires_dist,
+        provides_extras: move provides_extras,
+    }
+}
+
+priv fn is_dist_info_metadata(path: str) -> bool {
+    let suffix = ".dist-info/METADATA"
+    if !path.ends_with(suffix) {
+        return false
+    }
+    let prefix_len = path.len() - suffix.len()
+    if prefix_len == 0 {
+        return false
+    }
+    for i in 0..prefix_len {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts and parses the single top-level `*.dist-info/METADATA` entry from wheel zip bytes.
+pub fn extract_wheel_metadata(wheel_bytes: [u8]) -> DistMetadata fails { uv.Error } {
+    let opts = zip.Options.default()
+    let archive = try {
+        zip.Archive.from_bytes_with(wheel_bytes, opts)?
+    } catch {
+        e => fail uv.Error { message: "invalid wheel zip archive: $e" },
+    }
+
+    let entries = archive.entries()
+    let found: Option<u64> = .None
+    for i in 0..entries.len() {
+        if is_dist_info_metadata(entries[i].path) {
+            if found is .Some(_) {
+                fail uv.Error { message: "wheel archive contains multiple *.dist-info/METADATA entries" }
+            }
+            found = .Some(i)
+        }
+    }
+
+    let .Some(idx) = found else {
+        fail uv.Error { message: "wheel archive missing *.dist-info/METADATA entry" }
+    }
+
+    let raw = try {
+        archive.bytes_at(idx, opts)?
+    } catch {
+        e => fail uv.Error { message: "failed to extract wheel METADATA: $e" },
+    }
+
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { at } => fail uv.Error { message: "wheel METADATA is not valid UTF-8 at byte $at" },
+    }
+
+    parse_metadata(text)?
+}
