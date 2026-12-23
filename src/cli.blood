@@ -465,7 +465,7 @@ priv fn venv_flags() -> Vec<FlagSpec> {
         [
             flag("--system-site-packages"),
             flag("--allow-existing"),
-            flag("--clear"),
+            sflag("--clear", "-c"),
             flag("--seed"),
             flag("--relocatable"),
         ],

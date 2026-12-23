@@ -38,7 +38,7 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `src/cmd.blood` | `uv.cmd` | **Implemented** | Shared `Context`, output/exit helpers, real `cwd` resolution, venv env builder. |
 | `src/main.blood` | `uv` | **Implemented** | Entry point (`provide { http.Client.Host }`), `uv.dispatch`, `run`/`tool run` flag passthrough, error formatting. |
 | `src/cmd_project.blood` | `uv.cmd_project` | **Implemented** | `init`, `add`, `remove`, `version`, `lock`, `sync`, `export`, `tree`, `run` (including PEP 723 inline script metadata). |
-| `src/cmd_venv.blood` | `uv.cmd_venv` | **Implemented** | `venv` creation with `.gitignore`, `--prompt`, `--clear`, `--allow-existing`, and uv-style stderr output. |
+| `src/cmd_venv.blood` | `uv.cmd_venv` | **Implemented** | `venv` creation with `.gitignore`, `CACHEDIR.TAG`, `--prompt`, `-c/--clear`, `--allow-existing`, `--seed`, `--system-site-packages`, `--relocatable`, `--no-project`, and uv-style stderr output. |
 | `src/cmd_pip.blood` | `uv.cmd_pip` | **Implemented** | `pip` (`compile`, `install`, `sync`, `uninstall`, `list`, `freeze`, `show`, `tree`, `check`). |
 | `src/cmd_python.blood` | `uv.cmd_python` | **Implemented** | `python` (`list`, `find`, `pin`, `dir`, `install`, `upgrade`, `uninstall`, `update-shell` with managed CPython downloads). |
 | `src/cmd_tool.blood` | `uv.cmd_tool` | **Implemented** | `tool` (`run`, `install`, `list`, `uninstall`, `dir`) with `entry_points.txt` console script wrappers and shims. |
@@ -79,7 +79,7 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 
 | `uv` Command | Status | Notes / Scope |
 | --- | --- | --- |
-| `uv venv` | **Partial** | Creates POSIX venv via `python -m venv --without-pip`, writes `.gitignore`, supports `[PATH]`, `-p/--python`, `--clear`, `--allow-existing`, `--prompt`, prints uv-style stderr messages. Does not yet implement `--seed`, `--system-site-packages`, or `--relocatable`. |
+| `uv venv` | **Implemented** | Creates POSIX venv via `python -m venv`, writes `.gitignore` and `CACHEDIR.TAG`, supports `[PATH]`, `-p/--python`, `-c/--clear`, `--allow-existing`, `--prompt`, `--seed`, `--system-site-packages`, `--relocatable`, `--no-project`, and prints uv-style stderr messages (`src/cmd_venv.blood`). |
 
 ### Pip-Compatible Interface (`uv pip`)
 
