@@ -1,0 +1,169 @@
+namespace uv.cmd_project_fix_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+test "requirement and version validation helpers match uv-shaped errors" {
+    assert uv.cmd_project.requirement_error_message("six") == .None
+    let good = uv.cmd_project.requirement_error_message("requests>=2.31; python_version >= '3.12'")
+    assert good == .None
+
+    let bad = uv.cmd_project.requirement_error_message("!!!bad_req")
+    match bad {
+        .Some(msg) => {
+            let want = "Failed to parse: `!!!bad_req`\n  cause: Expected package name starting with an alphanumeric character, found `!`\n         !!!bad_req\n         ^"
+            assert msg == want
+        },
+        .None => assert false,
+    }
+
+    assert uv.cmd_project.version_text_error("1.2.3") == .None
+    assert uv.cmd_project.version_text_error("v1.2.3") == .None
+    match uv.cmd_project.version_text_error("not-a-version") {
+        .Some(msg) => assert msg == "expected version to start with a number, but no leading ASCII digits were found",
+        .None => assert false,
+    }
+    match uv.cmd_project.version_text_error("") {
+        .Some(msg) => assert msg == "expected version to start with a number, but no leading ASCII digits were found",
+        .None => assert false,
+    }
+
+    assert uv.cmd_project.is_bump_component("major")
+    assert uv.cmd_project.is_bump_component("minor")
+    assert uv.cmd_project.is_bump_component("patch")
+    assert uv.cmd_project.is_bump_component("alpha")
+    assert uv.cmd_project.is_bump_component("post")
+    assert !uv.cmd_project.is_bump_component("bogus")
+    assert uv.cmd_project.bump_usage_error("bogus").contains("invalid bump component `bogus`")
+    assert uv.cmd_project.bump_usage_error("bogus").contains("Usage: uv version [OPTIONS] [VALUE]")
+
+    assert uv.cmd_project.bump_version_text("0.1.0", "minor")? == "0.2.0"
+    assert uv.cmd_project.bump_version_text("0.1.0", "post")? == "0.1.0.post1"
+    assert uv.cmd_project.bump_version_text("0.1.0a1", "alpha")? == "0.1.0a2"
+    assert uv.cmd_project.bump_version_text("0.1.0a1", "stable")? == "0.1.0"
+    assert uv.cmd_project.bump_version_text("1.2.3-rc.1", "rc")? == "1.2.3rc2"
+}
+
+test "init/remove/add/version validation errors exit 2 without mutating pyproject.toml" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        assert uv.dispatch(["init", "/work/demo", "--no-pin-python"]) == 0
+        let _ = take_err()?
+
+        // `uv init` in an already-initialized directory exits 2.
+        assert uv.dispatch(["init", "/work/demo", "--no-pin-python"]) == 2
+        let init_err = take_err()?
+        assert init_err.contains("error: Cannot initialize a project in `/work/demo` because `pyproject.toml` already exists")
+
+        let before = uv.read_text_file("/work/demo/pyproject.toml")?
+
+        // `uv version not-a-version` exits 2 and leaves pyproject untouched.
+        assert uv.dispatch(["--directory", "/work/demo", "version", "not-a-version"]) == 2
+        let ver_err = take_err()?
+        assert ver_err.contains("error: expected version to start with a number, but no leading ASCII digits were found")
+        assert uv.read_text_file("/work/demo/pyproject.toml")? == before
+
+        // Unknown `--bump` values exit 2.
+        assert uv.dispatch(["--directory", "/work/demo", "version", "--bump", "bogus"]) == 2
+        let bump_err = take_err()?
+        assert bump_err.contains("error: invalid bump component `bogus`")
+        assert bump_err.contains("Usage: uv version [OPTIONS] [VALUE]")
+        assert uv.read_text_file("/work/demo/pyproject.toml")? == before
+
+        // Qualified explicit versions are canonicalized.
+        assert uv.dispatch(["--directory", "/work/demo", "version", "v1.2.3"]) == 0
+        assert take_out()?.trim() == "demo 0.1.0 => 1.2.3"
+        let _ = take_err()?
+        assert uv.read_text_file("/work/demo/pyproject.toml")?.contains("version = \"1.2.3\"")
+
+        // Missing dependency on remove exits 2 with the uv message.
+        assert uv.dispatch(["--directory", "/work/demo", "remove", "nonexistent"]) == 2
+        let rm_err = take_err()?
+        assert rm_err.contains("error: The dependency `nonexistent` could not be found in `project.dependencies`")
+        assert !uv.read_text_file("/work/demo/pyproject.toml")?.contains("nonexistent")
+
+        // Invalid PEP 508 requirement on add exits 2 and does not mutate pyproject.toml.
+        let before_bad_add = uv.read_text_file("/work/demo/pyproject.toml")?
+        assert uv.dispatch(["--directory", "/work/demo", "add", "!!!bad_req"]) == 2
+        let add_err = take_err()?
+        assert add_err.contains("error: Failed to parse: `!!!bad_req`")
+        assert add_err.contains("cause: Expected package name starting with an alphanumeric character, found `!`")
+        assert uv.read_text_file("/work/demo/pyproject.toml")? == before_bad_add
+    }
+}
+
+test "failed add/remove resolution rolls back pyproject.toml" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        uv.make_dir_all("/work/app")?
+        let base = "# keep me\n[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\ndependencies = [\"six\"]\n"
+        uv.write_text_file("/work/app/pyproject.toml", base)?
+
+        // Failed `uv add` (offline resolution with empty cache) exits 1 and restores pyproject.toml.
+        let add_rc = uv.dispatch([
+            "--directory", "/work/app",
+            "--cache-dir", "/cache",
+            "--offline",
+            "add", "nonexistent-pkg-zzz-123456",
+        ])
+        assert add_rc == 1
+        let add_err = take_err()?
+        assert add_err.contains("error:")
+        assert !add_err.contains("Updated ")
+        assert uv.read_text_file("/work/app/pyproject.toml")? == base
+
+        // Project remains usable: removing `six` still works.
+        assert uv.dispatch(["--directory", "/work/app", "remove", "six", "--no-sync"]) == 0
+        let _ = take_err()?
+        let after_remove = uv.project.load_project("/work/app")?
+        assert after_remove.dependencies.is_empty()
+
+        // Failed `uv add --dev` also rolls back the dependency-groups edit.
+        uv.write_text_file("/work/app/pyproject.toml", base)?
+        let dev_rc = uv.dispatch([
+            "--directory", "/work/app",
+            "--cache-dir", "/cache",
+            "--offline",
+            "add", "--dev", "nonexistent-pkg-zzz-123456",
+        ])
+        assert dev_rc == 1
+        let _ = take_err()?
+        assert uv.read_text_file("/work/app/pyproject.toml")? == base
+
+        // Failed lock after `remove` restores the removed dependency.
+        let two_deps = "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\ndependencies = [\"six\", \"nonexistent-pkg-zzz-123456\"]\n"
+        uv.write_text_file("/work/app/pyproject.toml", two_deps)?
+        let rm_rc = uv.dispatch([
+            "--directory", "/work/app",
+            "--cache-dir", "/cache",
+            "--offline",
+            "remove", "six",
+        ])
+        assert rm_rc == 1
+        let _ = take_err()?
+        assert uv.read_text_file("/work/app/pyproject.toml")? == two_deps
+
+        // Dry-run/read paths still work after rollback.
+        assert uv.dispatch(["--directory", "/work/app", "version", "--short"]) == 0
+        assert take_out()?.trim() == "0.1.0"
+    }
+}
