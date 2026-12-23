@@ -32,6 +32,8 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `src/install.blood` | `uv.install` | **Implemented** | Wheel extraction (`.data/*`, shebang rewrite, `INSTALLER`/`REQUESTED`/`RECORD`), scan, safe uninstall with `__pycache__`/empty-dir cleanup. |
 | `src/resolver.blood` | `uv.resolver` | **Implemented** | Backtracking DFS dependency resolver with markers, extras, cycles, and topological ordering. |
 | `src/settings.blood` | `uv.settings` | **Implemented** | `UV_*` environment settings + flag overrides. |
+| `src/config.blood` | `uv.config` | **Implemented** | `uv.toml` / `[tool.uv]` config discovery (`--config-file`, `UV_CONFIG_FILE`, `--no-config`) with `CLI > env > config > defaults` precedence. |
+| `src/export_formats.blood` | `uv.export_formats` | **Implemented** | PEP 751 `pylock.toml` and CycloneDX 1.5 SBOM JSON lockfile exporters. |
 | `src/cli.blood` | `uv.cli` | **Implemented** | Command/subcommand/global-flag parser and help text. |
 | `src/cmd.blood` | `uv.cmd` | **Implemented** | Shared `Context`, output/exit helpers, real `cwd` resolution, venv env builder. |
 | `src/main.blood` | `uv` | **Implemented** | Entry point (`provide { http.Client.Host }`), `uv.dispatch`, `run`/`tool run` flag passthrough, error formatting. |
@@ -61,10 +63,10 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `uv init` | **Partial** | Supports `[PATH]`, `--name`, `--bare`, `--lib`, `--no-readme`, `--no-pin-python`, `-p/--python`; creates `pyproject.toml`, `.python-version`, `README.md`, `.gitignore`, `main.py` / `src/<pkg>/__init__.py`. Does not run `git init` (`--vcs`) or `--script`. |
 | `uv add` | **Partial** | Supports `<PACKAGES>...`, `-r/--requirements`, `-d/--dev`, `--group dev`, `-m/--marker`, `--no-sync`, `--frozen`; edits `pyproject.toml`, locks via `uv.resolver`, and syncs `.venv`. Does not yet support `--editable`, `--optional`, or custom dependency groups beyond `dev`. |
 | `uv remove` | **Partial** | Supports `<PACKAGES>...`, `-d/--dev`, `--group dev`, `--no-sync`, `--frozen`; edits `pyproject.toml`, re-locks, and syncs `.venv`. |
-| `uv version` | **Partial** | Supports read, explicit set, `--bump major\|minor\|patch`, `--short`, `--dry-run`, `--output-format text\|json`; exits `2` with hint when no `pyproject.toml`. Prerelease bumps (`alpha`/`beta`/`rc`/`post`/`dev`) not yet supported. |
+| `uv version` | **Implemented** | Supports read, explicit PEP 440-validated set (exits `2` on invalid version), `--bump major\|minor\|patch\|stable\|alpha\|beta\|rc\|post\|dev`, `--short`, `--dry-run`, `--output-format text\|json`; exits `2` with hint when no `pyproject.toml`. |
 | `uv lock` | **Partial** | Resolves `[project].dependencies` and `[dependency-groups].dev` via `uv.resolver`, writes `uv.lock` (`version = 1`, `revision = 3`), supports `--check`/`--check-exists`, `--dry-run`, `--no-dev`, `--refresh`, `--pre`/`--prerelease allow`, `--extra`, `--offline`. Wheel-only resolution. |
 | `uv sync` | **Partial** | Reads/creates `uv.lock`, creates/opens `.venv`, downloads & SHA-256 verifies compatible wheels, installs missing/changed packages, removes unlisted packages unless `--inexact`. Supports `--frozen`, `--locked`, `--dry-run`, `--offline`, `--no-install-project`. |
-| `uv export` | **Partial** | Exports `uv.lock` to `requirements.txt` format (`-o/--output-file`, `--no-header`, `--no-hashes`, `--no-emit-project`, `--no-editable`, `--frozen`). Does not yet emit `pylock.toml` or `cyclonedx1.5`. |
+| `uv export` | **Implemented** | Exports `uv.lock` to `requirements.txt`, PEP 751 `pylock.toml`, or CycloneDX 1.5 JSON (`--format`, `-o/--output-file`, `--no-header`, `--no-hashes`, `--no-emit-project`, `--no-editable`, `--frozen`). |
 | `uv tree` | **Partial** | Renders unicode dependency tree from `uv.lock` (or `pyproject.toml` fallback), supports `--depth`/`-d`, `--package`, `--no-project`, and cycle detection. Does not yet support `--invert`, `--outdated`, or `--format json`. |
 | `uv run` | **Partial** | Syncs project env unless `--no-sync`, runs commands, `.py` scripts, or `-m/--module` inside project/active `.venv` with `VIRTUAL_ENV` + `PATH` prepended, passthrough of child flags, exit-code propagation, and **PEP 723 inline script metadata** (`# /// script` ... `# ///` -> cached ephemeral env). Does not yet support `--with` ephemeral overrides. |
 | `uv build` | **Partial** | Native pure-Python wheel (`.whl`) and sdist (`.tar.gz`) builder supporting `--sdist`, `--wheel`, `-o/--out-dir` (`src/cmd_build.blood`); C-extension PEP 517 backends not yet executed. |
@@ -156,14 +158,14 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `--directory <DIR>` | `UV_WORKING_DIR` | **Implemented** | Overrides working directory for command path resolution and child `uv run` cwd. |
 | `-p`, `--python <SPEC>` | `UV_PYTHON` | **Implemented** | Passed to `uv.venv.find_python` across `init`, `venv`, `lock`, `sync`, `run`, `pip`, `python`, `tool`. |
 | `--frozen` | `UV_FROZEN` | **Implemented** | Disallows re-locking in `add`, `remove`, `sync`, `export`. |
-| `--no-config` | `UV_NO_CONFIG` | **Partial** | Parsed and stored in `Settings` (`uv.toml` config files are not read anyway). |
+| `--no-config` | `UV_NO_CONFIG` | **Implemented** | Disables `uv.toml` and `[tool.uv]` config file discovery. |
+| `--config-file <PATH>` | `UV_CONFIG_FILE` | **Implemented** | Loads explicit `uv.toml` config file (`CLI > env > config > defaults`). |
 | `-i`, `--index-url` / `--default-index` | `UV_INDEX_URL` | **Implemented** | Wired into `uv.cmd.Context.index_url` and passed to `uv.resolver`. |
 | `--color <CHOICE>` | — | **Partial** | Parsed into `GlobalOptions.color`; output is currently uncolored plain text. |
 | `--no-progress` | `UV_NO_PROGRESS` | **Partial** | Parsed into `GlobalOptions.no_progress` (no animated progress bars emitted). |
 | `--system-certs` / `--native-tls` | `UV_SYSTEM_CERTS` | **Unsupported** | Uses Blood's `http.Client.Host` default TLS roots. |
 | `--allow-insecure-host <HOST>` | `UV_INSECURE_HOST` | **Unsupported** | Not wired into HTTP client config. |
-| `--config-file <PATH>` | `UV_CONFIG_FILE` | **Unsupported** | `uv.toml` configuration files are not supported. |
-| `--managed-python` / `--no-managed-python` / `--no-python-downloads` | `UV_MANAGED_PYTHON` / `UV_NO_MANAGED_PYTHON` / `UV_PYTHON_DOWNLOADS` | **Partial** | Parsed in `uv.cli` (`GlobalOptions`), no managed Python downloader exists. |
+| `--managed-python` / `--no-managed-python` / `--no-python-downloads` | `UV_MANAGED_PYTHON` / `UV_NO_MANAGED_PYTHON` / `UV_PYTHON_DOWNLOADS` | **Partial** | Parsed in `uv.cli` (`GlobalOptions`), honored in `uv python`. |
 
 ---
 

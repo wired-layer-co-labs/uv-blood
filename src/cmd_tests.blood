@@ -199,3 +199,70 @@ test "uvx binary detection and argv rewriting" {
     assert uv.rewrite_uvx_argv(["--version"]) == ["--version"]
     assert uv.rewrite_uvx_argv(["-V"]) == ["-V"]
 }
+
+test "uv.toml config discovery precedence (CLI > env > config > defaults) and --config-file" {
+    let env_map = std.sys.EnvMap.from([
+        ("UV_OFFLINE", "1"),
+    ])?
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env_map),
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        uv.make_dir_all("/proj")?
+        let cfg_text = "cache-dir = \"/from-config-cache\"\noffline = false\nindex-url = \"https://mirror.example/simple\"\n"
+        uv.write_text_file("/proj/uv.toml", cfg_text)?
+
+        // Config cache-dir applies when UV_CACHE_DIR and --cache-dir are absent; env UV_OFFLINE=1 overrides config offline=false.
+        let p1 = uv.cli.parse(["--directory", "/proj", "cache", "dir"])?
+        let c1 = uv.cmd.Context.from_parsed_checked(move p1)?
+        assert c1.settings.cache_dir == "/from-config-cache"
+        assert c1.settings.offline == true
+        assert c1.index_url == "https://mirror.example/simple"
+
+        // CLI --cache-dir overrides config file.
+        let p2 = uv.cli.parse(["--directory", "/proj", "--cache-dir", "/from-cli", "cache", "dir"])?
+        let c2 = uv.cmd.Context.from_parsed_checked(move p2)?
+        assert c2.settings.cache_dir == "/from-cli"
+
+        // Explicit --config-file overrides project uv.toml.
+        uv.write_text_file("/custom.toml", "cache-dir = \"/from-explicit\"\n")?
+        let p3 = uv.cli.parse(["--directory", "/proj", "--config-file", "/custom.toml", "cache", "dir"])?
+        let c3 = uv.cmd.Context.from_parsed_checked(move p3)?
+        assert c3.settings.cache_dir == "/from-explicit"
+
+        // --no-config ignores uv.toml.
+        let p4 = uv.cli.parse(["--directory", "/proj", "--no-config", "cache", "dir"])?
+        let c4 = uv.cmd.Context.from_parsed_checked(move p4)?
+        assert c4.settings.cache_dir != "/from-config-cache"
+    }
+}
+
+test "uv export supports --format pylock.toml and --format cyclonedx1.5" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        assert uv.dispatch(["init", "/work/expfmt", "--no-pin-python"]) == 0
+        let _ = take_err()?
+        assert uv.dispatch(["--directory", "/work/expfmt", "lock"]) == 0
+        let _ = take_err()?
+
+        assert uv.dispatch(["--directory", "/work/expfmt", "export", "--format", "pylock.toml"]) == 0
+        let pylock_out = take_out()?
+        assert pylock_out.contains("lock-version = \"1.0\"")
+
+        assert uv.dispatch(["--directory", "/work/expfmt", "export", "--format", "cyclonedx1.5", "-o", "/work/expfmt/bom.json"]) == 0
+        let bom = uv.read_text_file("/work/expfmt/bom.json")?
+        assert bom.contains("\"bomFormat\": \"CycloneDX\"")
+        assert bom.contains("\"specVersion\": \"1.5\"")
+
+        assert uv.dispatch(["--directory", "/work/expfmt", "export", "--format", "invalid-fmt"]) == 2
+        let _ = take_err()?
+    }
+}

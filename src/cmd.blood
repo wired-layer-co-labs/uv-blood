@@ -22,9 +22,11 @@ pub fn resolve_path(base: str, rel: str) -> str {
     }
 }
 
-/// Build a command context by merging `UV_*` environment defaults with parsed CLI globals.
-pub fn Context.from_parsed(move args: uv.cli.ParsedArgs) -> Context needs { std.sys.Env, std.sys.Fs } {
+priv fn build_context(move args: uv.cli.ParsedArgs, cfg: uv.config.ConfigData, cwd: str) -> Context needs { std.sys.Env } {
+    // Precedence: CLI flags > UV_* env vars > config files > defaults.
     let settings = uv.settings.default_settings()
+    settings = uv.config.apply_with_env_precedence(move settings, cfg)
+
     if args.globals.cache_dir is .Some(dir) {
         settings = settings.with_flag_cache_dir(dir)
     }
@@ -56,23 +58,17 @@ pub fn Context.from_parsed(move args: uv.cli.ParsedArgs) -> Context needs { std.
         settings = settings.with_flag_no_config(true)
     }
 
-    let base_cwd = try {
-        std.sys.Fs.resolve(".")?
-    } catch {
-        _ => uv.current_dir_hint(),
-    }
-    let cwd = match settings.directory {
-        .Some(d) => resolve_path(base_cwd, d),
-        .None => base_cwd,
-    }
-
     let index_url = match args.option_value("--index-url") {
         .Some(u) => u,
         .None => match args.option_value("--default-index") {
             .Some(u) => u,
             .None => match uv.env_var("UV_INDEX_URL") {
-                .Some(u) => if u.is_empty() { uv.index.default_index_url() } else { u },
-                .None => uv.index.default_index_url(),
+                .Some(u) => if !u.is_empty() {
+                    u
+                } else {
+                    uv.config.effective_index_url(cfg) ?? uv.index.default_index_url()
+                },
+                .None => uv.config.effective_index_url(cfg) ?? uv.index.default_index_url(),
             },
         },
     }
@@ -80,9 +76,60 @@ pub fn Context.from_parsed(move args: uv.cli.ParsedArgs) -> Context needs { std.
     Context {
         settings: move settings,
         args: move args,
-        cwd: move cwd,
+        cwd: cwd.clone(),
         index_url: move index_url,
     }
+}
+
+priv fn compute_discovery_paths(args: uv.cli.ParsedArgs) -> (str, str, Option<str>, bool) needs { std.sys.Env, std.sys.Fs } {
+    let env_settings = uv.settings.default_settings()
+    let base_cwd = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        _ => uv.current_dir_hint(),
+    }
+    let dir_opt: Option<str> = match args.globals.directory {
+        .Some(d) => .Some(d.clone()),
+        .None => env_settings.directory.clone(),
+    }
+    let cwd = match dir_opt {
+        .Some(d) => resolve_path(base_cwd, d),
+        .None => base_cwd,
+    }
+    let proj_opt: Option<str> = match args.globals.project {
+        .Some(p) => .Some(p.clone()),
+        .None => env_settings.project.clone(),
+    }
+    let start_dir = match proj_opt {
+        .Some(p) => resolve_path(cwd, p),
+        .None => cwd.clone(),
+    }
+    let explicit_cfg: Option<str> = match args.option_value("--config-file") {
+        .Some(p) => if p.is_empty() { .None } else { .Some(resolve_path(cwd, p)) },
+        .None => .None,
+    }
+    let no_config = args.globals.no_config || env_settings.no_config
+    (cwd, start_dir, explicit_cfg, no_config)
+}
+
+/// Build a command context with strict `uv.toml` / `pyproject.toml` config discovery
+/// (`CLI > env > config > defaults`). Fails on missing explicit `--config-file` or invalid TOML.
+pub fn Context.from_parsed_checked(move args: uv.cli.ParsedArgs) -> Context needs { std.sys.Env, std.sys.Fs } fails { uv.Error } {
+    let (cwd, start_dir, explicit_cfg, no_config) = compute_discovery_paths(args)
+    let cfg = uv.config.discover(start_dir, explicit_cfg, no_config)?
+    build_context(move args, cfg, cwd)
+}
+
+/// Build a command context by merging `uv.toml` config, `UV_*` environment defaults,
+/// and parsed CLI globals (tolerating config discovery errors for test helpers).
+pub fn Context.from_parsed(move args: uv.cli.ParsedArgs) -> Context needs { std.sys.Env, std.sys.Fs } {
+    let (cwd, start_dir, explicit_cfg, no_config) = compute_discovery_paths(args)
+    let cfg = try {
+        uv.config.discover(start_dir, explicit_cfg, no_config)?
+    } catch {
+        uv.Error { .. } => uv.config.ConfigData.empty(),
+    }
+    build_context(move args, cfg, cwd)
 }
 
 /// Directory where project discovery should start (`--project` when set, else `cwd`).

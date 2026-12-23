@@ -125,7 +125,7 @@ priv fn dispatch_inner(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
         return 2
     }
 
-    let ctx = uv.cmd.Context.from_parsed(move parsed)
+    let ctx = uv.cmd.Context.from_parsed_checked(move parsed)?
     match ctx.args.command {
         "help" => uv.cmd_misc.run_help(ctx)?,
         "self" => uv.cmd_misc.run_self(ctx)?,
