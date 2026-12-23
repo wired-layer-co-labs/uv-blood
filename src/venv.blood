@@ -18,6 +18,22 @@ pub fn default_venv_path(root: str) -> str {
     std.path.join(root, ".venv")
 }
 
+/// Relative site-packages directory inside a virtual environment for `os`:
+/// `Lib/site-packages` on Windows, `lib/pythonX.Y/site-packages` on POSIX
+/// (Linux and macOS).
+pub fn site_packages_relpath(os: str, python_major: u64, python_minor: u64) -> str {
+    let name = std.text.ascii_lower_str(os.trim())
+    if name == "windows" || name == "win32" || name == "win" {
+        return "Lib/site-packages"
+    }
+    let rel: str = "lib/python"
+    rel.push_u64(python_major)
+    rel.push(".")
+    rel.push_u64(python_minor)
+    rel.push("/site-packages")
+    rel
+}
+
 /// Parse `pyvenv.cfg` text, answering `(major, minor, full)` from the first valid
 /// `version` or `version_info` line. Returns `None` when no usable version is present.
 pub fn python_version_from_cfg(cfg_text: str) -> Option<(u64, u64, str)> {
@@ -126,11 +142,14 @@ pub fn open_venv(root: str) -> Venv needs { std.sys.Fs } fails { uv.Error } {
     if !uv.file_exists(python)? {
         fail uv.Error { message: "virtual environment $root has no python executable at $python" }
     };
-    let rel: str = "lib/python"
-    rel.push_u64(major)
-    rel.push(".")
-    rel.push_u64(minor)
-    rel.push("/site-packages")
+    let os_name: str = if std.os.windows() {
+        "windows"
+    } else if std.os.macos() {
+        "macos"
+    } else {
+        "linux"
+    }
+    let rel: str = site_packages_relpath(os_name, major, minor)
     let site_packages: str = std.path.join(root, rel)
     Venv {
         root: root.clone(),
