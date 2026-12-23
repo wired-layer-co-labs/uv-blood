@@ -1,0 +1,954 @@
+/// PEP 440 versions and version specifiers.
+namespace uv.pep440
+
+/// The kind of a pre-release suffix in a PEP 440 version.
+@derive(Copy, std.Eq, std.Show)
+pub enum PrereleaseKind {
+    Alpha,
+    Beta,
+    Rc,
+}
+
+/// A pre-release suffix (kind plus number).
+@derive(Copy, std.Eq, std.Show)
+pub struct Prerelease {
+    pub kind: PrereleaseKind,
+    pub number: u64,
+}
+
+/// One dot-separated segment of a local version label.
+@derive(std.Eq, std.Show)
+pub enum LocalSegment {
+    Number(u64),
+    Text(str),
+}
+
+/// A parsed PEP 440 version. Equality and ordering follow PEP 440 (release segments
+/// are zero-padded for comparison, local versions compare after the public version).
+pub struct Version {
+    pub epoch: u64,
+    pub release: Vec<u64>,
+    pub pre: Option<Prerelease>,
+    pub post: Option<u64>,
+    pub dev: Option<u64>,
+    pub local: Vec<LocalSegment>,
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_separator(b: u8) -> bool {
+    b == '-' || b == '_' || b == '.'
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\u{b}' || b == '\u{c}'
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn parse_uint(bytes: [u8], start: u64, reject_max: bool) -> (u64, u64) fails { uv.Error } {
+    let n = bytes.len()
+    if start >= n || !is_digit(bytes[start]) {
+        fail uv.Error { message: "invalid version: expected a number" }
+    }
+    let i = start
+    let val: u64 = 0
+    while i < n && is_digit(bytes[i]) {
+        let d: u64 = (bytes[i] - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10u64 {
+            fail uv.Error { message: "invalid version: number is too large" }
+        }
+        val = val * 10u64 + d
+        i += 1
+    }
+    if reject_max && val == std.u64.MAX {
+        fail uv.Error { message: "invalid version: number is too large" }
+    }
+    (val, i)
+}
+
+priv fn is_all_digits(bytes: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        if !is_digit(bytes[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn lower_ascii_slice(bytes: [u8], start: u64, end: u64) -> str {
+    let out: str = ""
+    let i = start
+    while i < end {
+        out.push_byte(ascii_lower(bytes[i]))
+        i += 1
+    }
+    out
+}
+
+priv fn matches_word_ci(bytes: [u8], pos: u64, word: str) -> bool {
+    let wb: [u8] = word
+    let wlen = wb.len()
+    let n = bytes.len()
+    if pos > n || wlen > n - pos {
+        return false
+    }
+    let i: u64 = 0
+    while i < wlen {
+        if ascii_lower(bytes[pos + i]) != wb[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn match_pre_tag(bytes: [u8], pos: u64) -> Option<(PrereleaseKind, u64)> {
+    if matches_word_ci(bytes, pos, "alpha") {
+        .Some((PrereleaseKind.Alpha, 5u64))
+    } else if matches_word_ci(bytes, pos, "beta") {
+        .Some((PrereleaseKind.Beta, 4u64))
+    } else if matches_word_ci(bytes, pos, "preview") {
+        .Some((PrereleaseKind.Rc, 7u64))
+    } else if matches_word_ci(bytes, pos, "pre") {
+        .Some((PrereleaseKind.Rc, 3u64))
+    } else if matches_word_ci(bytes, pos, "rc") {
+        .Some((PrereleaseKind.Rc, 2u64))
+    } else if matches_word_ci(bytes, pos, "a") {
+        .Some((PrereleaseKind.Alpha, 1u64))
+    } else if matches_word_ci(bytes, pos, "b") {
+        .Some((PrereleaseKind.Beta, 1u64))
+    } else if matches_word_ci(bytes, pos, "c") {
+        .Some((PrereleaseKind.Rc, 1u64))
+    } else {
+        .None
+    }
+}
+
+priv fn match_post_tag(bytes: [u8], pos: u64) -> Option<u64> {
+    if matches_word_ci(bytes, pos, "post") {
+        .Some(4u64)
+    } else if matches_word_ci(bytes, pos, "rev") {
+        .Some(3u64)
+    } else if matches_word_ci(bytes, pos, "r") {
+        .Some(1u64)
+    } else {
+        .None
+    }
+}
+
+/// Parses `text` into a PEP 440 version.
+pub fn Version.parse(text: str) -> Version fails { uv.Error } {
+    let s = text.trim()
+    let n = s.len()
+    if n == 0 {
+        fail uv.Error { message: "invalid version: empty" }
+    }
+    let bytes: [u8] = s
+    let i: u64 = 0
+    if bytes[i] == 'v' || bytes[i] == 'V' {
+        i = 1
+    }
+    if i >= n {
+        fail uv.Error { message: "invalid version: missing release" }
+    }
+
+    let (first, j1) = parse_uint(bytes, i, true)?
+    let epoch: u64 = 0
+    let release: Vec<u64> = []
+    let pos: u64 = 0
+    if j1 < n && bytes[j1] == '!' {
+        epoch = first
+        let (r0, j2) = parse_uint(bytes, j1 + 1u64, true)?
+        release.push(r0)
+        pos = j2
+    } else {
+        release.push(first)
+        pos = j1
+    }
+
+    while pos + 1u64 < n && bytes[pos] == '.' && is_digit(bytes[pos + 1u64]) {
+        let (r, next) = parse_uint(bytes, pos + 1u64, true)?
+        release.push(r)
+        pos = next
+    }
+
+    let pre: Option<Prerelease> = .None
+    let pre_sep: u64 = pos
+    let pre_pos: u64 = if pos < n && is_separator(bytes[pos]) { pos + 1u64 } else { pos }
+    if match_pre_tag(bytes, pre_pos) is .Some(found) {
+        let (kind, wlen) = found
+        let after = pre_pos + wlen
+        let num_sep = if after < n && is_separator(bytes[after]) { after + 1u64 } else { after }
+        let num: u64 = 0
+        let end: u64 = num_sep
+        if num_sep < n && is_digit(bytes[num_sep]) {
+            let (value, next) = parse_uint(bytes, num_sep, true)?
+            num = value
+            end = next
+        }
+        pre = .Some(Prerelease { kind, number: num })
+        pos = end
+    } else {
+        pos = pre_sep
+    }
+
+    let post: Option<u64> = .None
+    if pos + 1u64 < n && bytes[pos] == '-' && is_digit(bytes[pos + 1u64]) {
+        let (value, next) = parse_uint(bytes, pos + 1u64, true)?
+        post = .Some(value)
+        pos = next
+    } else {
+        let post_sep = pos
+        let post_pos: u64 = if pos < n && is_separator(bytes[pos]) { pos + 1u64 } else { pos }
+        if match_post_tag(bytes, post_pos) is .Some(wlen) {
+            let after = post_pos + wlen
+            let num_sep = if after < n && is_separator(bytes[after]) { after + 1u64 } else { after }
+            let num: u64 = 0
+            let end: u64 = num_sep
+            if num_sep < n && is_digit(bytes[num_sep]) {
+                let (value, next) = parse_uint(bytes, num_sep, true)?
+                num = value
+                end = next
+            }
+            post = .Some(num)
+            pos = end
+        } else {
+            pos = post_sep
+        }
+    }
+
+    let dev: Option<u64> = .None
+    let dev_sep = pos
+    let dev_pos: u64 = if pos < n && is_separator(bytes[pos]) { pos + 1u64 } else { pos }
+    if matches_word_ci(bytes, dev_pos, "dev") {
+        let after = dev_pos + 3u64
+        let num_sep = if after < n && is_separator(bytes[after]) { after + 1u64 } else { after }
+        let num: u64 = 0
+        let end: u64 = num_sep
+        if num_sep < n && is_digit(bytes[num_sep]) {
+            let (value, next) = parse_uint(bytes, num_sep, true)?
+            num = value
+            end = next
+        }
+        dev = .Some(num)
+        pos = end
+    } else {
+        pos = dev_sep
+    }
+
+    let local: Vec<LocalSegment> = []
+    if pos < n && bytes[pos] == '+' {
+        pos += 1u64
+        if pos >= n {
+            fail uv.Error { message: "invalid version: empty local version" }
+        }
+        let scanning = true
+        while scanning {
+            let start = pos
+            while pos < n && is_alnum(bytes[pos]) {
+                pos += 1u64
+            }
+            if pos == start {
+                fail uv.Error { message: "invalid version: empty local segment" }
+            }
+            if is_all_digits(bytes, start, pos) {
+                let (num, next) = parse_uint(bytes, start, false)?
+                local.push(LocalSegment.Number(num))
+                pos = next
+            } else {
+                local.push(LocalSegment.Text(lower_ascii_slice(bytes, start, pos)))
+            }
+            if pos < n && is_separator(bytes[pos]) {
+                pos += 1u64
+                if pos >= n {
+                    fail uv.Error { message: "invalid version: trailing local separator" }
+                }
+            } else {
+                scanning = false
+            }
+        }
+    }
+
+    if pos != n {
+        fail uv.Error { message: "invalid version: trailing characters" }
+    }
+
+    Version { epoch, release, pre, post, dev, local }
+}
+
+/// Whether the release segments of `a` and `b` are equal after zero-padding.
+priv fn compare_release(a: Vec<u64>, b: Vec<u64>) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let m = if al > bl { al } else { bl }
+    let i: u64 = 0
+    while i < m {
+        let av: u64 = if i < al { a[i] } else { 0u64 }
+        let bv: u64 = if i < bl { b[i] } else { 0u64 }
+        if av != bv {
+            return if av < bv { .Less } else { .Greater }
+        }
+        i += 1
+    }
+    .Equal
+}
+
+priv fn prerelease_rank(v: Version) -> i64 {
+    if v.pre is .Some(p) {
+        match p.kind {
+            .Alpha => 0i64,
+            .Beta => 1i64,
+            .Rc => 2i64,
+        }
+    } else if v.post.is_none() && v.dev.is_some() {
+        -1i64
+    } else {
+        3i64
+    }
+}
+
+priv fn prerelease_number(v: Version) -> u64 {
+    if v.pre is .Some(p) { p.number } else { 0u64 }
+}
+
+priv fn compare_ascii_text(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let al = ab.len()
+    let bl = bb.len()
+    let m = if al < bl { al } else { bl }
+    let i: u64 = 0
+    while i < m {
+        if ab[i] != bb[i] {
+            return if ab[i] < bb[i] { .Less } else { .Greater }
+        }
+        i += 1
+    }
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_local_segment(a: LocalSegment, b: LocalSegment) -> Ordering {
+    match a {
+        .Number(x) => match b {
+            .Number(y) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+            .Text(_) => .Greater,
+        },
+        .Text(x) => match b {
+            .Number(_) => .Less,
+            .Text(y) => compare_ascii_text(x, y),
+        },
+    }
+}
+
+priv fn compare_local(a: Vec<LocalSegment>, b: Vec<LocalSegment>) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let m = if al < bl { al } else { bl }
+    let i: u64 = 0
+    while i < m {
+        let c = compare_local_segment(a[i], b[i])
+        if c != .Equal {
+            return c
+        }
+        i += 1
+    }
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_versions(a: Version, b: Version) -> Ordering {
+    if a.epoch != b.epoch {
+        return if a.epoch < b.epoch { .Less } else { .Greater }
+    }
+    let rc = compare_release(a.release, b.release)
+    if rc != .Equal {
+        return rc
+    }
+
+    let ar = prerelease_rank(a)
+    let br = prerelease_rank(b)
+    if ar != br {
+        return if ar < br { .Less } else { .Greater }
+    }
+    let an = prerelease_number(a)
+    let bn = prerelease_number(b)
+    if an != bn {
+        return if an < bn { .Less } else { .Greater }
+    }
+
+    let ap: u64 = if a.post.is_some() { 1u64 } else { 0u64 }
+    let bp: u64 = if b.post.is_some() { 1u64 } else { 0u64 }
+    if ap != bp {
+        return if ap < bp { .Less } else { .Greater }
+    }
+    let anp: u64 = if a.post is .Some(n) { n } else { 0u64 }
+    let bnp: u64 = if b.post is .Some(n) { n } else { 0u64 }
+    if anp != bnp {
+        return if anp < bnp { .Less } else { .Greater }
+    }
+
+    let ad: u64 = if a.dev.is_some() { 0u64 } else { 1u64 }
+    let bd: u64 = if b.dev.is_some() { 0u64 } else { 1u64 }
+    if ad != bd {
+        return if ad < bd { .Less } else { .Greater }
+    }
+    let and: u64 = if a.dev is .Some(n) { n } else { 0u64 }
+    let bnd: u64 = if b.dev is .Some(n) { n } else { 0u64 }
+    if and != bnd {
+        return if and < bnd { .Less } else { .Greater }
+    }
+
+    compare_local(a.local, b.local)
+}
+
+/// Whether `v` is a pre-release (alpha/beta/rc or dev release).
+pub fn Version.is_prerelease(v: Version) -> bool {
+    v.pre.is_some() || v.dev.is_some()
+}
+
+/// Whether `v` carries a development release segment.
+pub fn Version.is_devrelease(v: Version) -> bool {
+    v.dev.is_some()
+}
+
+/// Whether `v` carries a post-release segment.
+pub fn Version.is_postrelease(v: Version) -> bool {
+    v.post.is_some()
+}
+
+/// Returns `v` with its local version label removed.
+pub fn Version.without_local(v: Version) -> Version {
+    Version {
+        epoch: v.epoch,
+        release: v.release.clone(),
+        pre: v.pre,
+        post: v.post,
+        dev: v.dev,
+        local: [],
+    }
+}
+
+priv fn push_version(v: Version, mut s: str) {
+    if v.epoch != 0 {
+        std.text.push_u64(mut s, v.epoch)
+        s.push_byte('!')
+    }
+    let i: u64 = 0
+    while i < v.release.len() {
+        if i > 0 {
+            s.push_byte('.')
+        }
+        std.text.push_u64(mut s, v.release[i])
+        i += 1
+    }
+    if v.pre is .Some(p) {
+        match p.kind {
+            .Alpha => s.push_byte('a'),
+            .Beta => s.push_byte('b'),
+            .Rc => {
+                s.push_byte('r')
+                s.push_byte('c')
+            },
+        }
+        std.text.push_u64(mut s, p.number)
+    }
+    if v.post is .Some(n) {
+        s.push(".post")
+        std.text.push_u64(mut s, n)
+    }
+    if v.dev is .Some(n) {
+        s.push(".dev")
+        std.text.push_u64(mut s, n)
+    }
+    if v.local.len() > 0 {
+        s.push_byte('+')
+        let first = true
+        for seg in v.local {
+            if !first {
+                s.push_byte('.')
+            }
+            match seg {
+                .Number(n) => std.text.push_u64(mut s, n),
+                .Text(t) => s.push(t.clone()),
+            }
+            first = false
+        }
+    }
+}
+
+/// Renders the canonical PEP 440 text of `v`.
+pub fn Version.to_str(v: Version) -> str {
+    let s: str = ""
+    push_version(v, mut s)
+    s
+}
+
+impl std.Eq for Version {
+    fn eq(a: Self, b: Self) -> bool {
+        compare_versions(a, b) == .Equal
+    }
+}
+
+impl std.Ord for Version {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        compare_versions(a, b)
+    }
+
+    fn unordered(_v: Self) -> bool {
+        false
+    }
+}
+
+impl std.Show for Version {
+    fn show(v: Self, mut s: str) {
+        push_version(v, mut s)
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum Operator {
+    Equal,
+    EqualStar,
+    ExactEqual,
+    NotEqual,
+    NotEqualStar,
+    TildeEqual,
+    LessThan,
+    LessThanEqual,
+    GreaterThan,
+    GreaterThanEqual,
+}
+
+/// One parsed specifier: an operator plus either a PEP 440 version or an arbitrary `===` string.
+priv struct Specifier {
+    op: Operator,
+    version: Option<Version>,
+    raw: str,
+}
+
+/// A comma-separated set of PEP 440 version specifiers.
+pub struct Specifiers {
+    priv items: Vec<Specifier>,
+}
+
+/// An empty specifier set (matches every release).
+pub fn Specifiers.empty() -> Specifiers {
+    Specifiers { items: [] }
+}
+
+priv fn operator_rank(op: Operator) -> u64 {
+    match op {
+        .Equal => 0u64,
+        .EqualStar => 1u64,
+        .ExactEqual => 2u64,
+        .NotEqual => 3u64,
+        .NotEqualStar => 4u64,
+        .TildeEqual => 5u64,
+        .LessThan => 6u64,
+        .LessThanEqual => 7u64,
+        .GreaterThan => 8u64,
+        .GreaterThanEqual => 9u64,
+    }
+}
+
+priv fn compare_operators(a: Operator, b: Operator) -> Ordering {
+    let ar = operator_rank(a)
+    let br = operator_rank(b)
+    if ar < br {
+        .Less
+    } else if ar > br {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_specifiers(a: Specifier, b: Specifier) -> Ordering {
+    match a.version {
+        .Some(va) => match b.version {
+            .Some(vb) => {
+                let c = compare_versions(va, vb)
+                if c != .Equal {
+                    c
+                } else {
+                    compare_operators(a.op, b.op)
+                }
+            },
+            .None => .Less,
+        },
+        .None => match b.version {
+            .Some(_) => .Greater,
+            .None => compare_operators(a.op, b.op),
+        },
+    }
+}
+
+priv fn parse_operator(text: str) -> Operator fails { uv.Error } {
+    if text == "==" {
+        .Equal
+    } else if text == "===" {
+        .ExactEqual
+    } else if text == "!=" {
+        .NotEqual
+    } else if text == "~=" {
+        .TildeEqual
+    } else if text == "<" {
+        .LessThan
+    } else if text == "<=" {
+        .LessThanEqual
+    } else if text == ">" {
+        .GreaterThan
+    } else if text == ">=" {
+        .GreaterThanEqual
+    } else {
+        fail uv.Error { message: "invalid specifier operator: $text" }
+    }
+}
+
+priv fn is_operator_char(b: u8) -> bool {
+    b == '=' || b == '!' || b == '~' || b == '<' || b == '>'
+}
+
+priv fn try_parse_version(text: str) -> Option<Version> {
+    try {
+        .Some(Version.parse(text)?)
+    } catch {
+        uv.Error { .. } => .None,
+    }
+}
+
+priv fn parse_single_specifier(spec_text: str) -> Specifier fails { uv.Error } {
+    let s = spec_text.trim()
+    let bytes: [u8] = s
+    let n = s.len()
+    if n == 0 {
+        fail uv.Error { message: "invalid specifier: missing operator" }
+    }
+    let i: u64 = 0
+    while i < n && is_operator_char(bytes[i]) {
+        i += 1u64
+    }
+    if i == 0 {
+        fail uv.Error { message: "invalid specifier: missing operator" }
+    }
+    let op_text = s[0..i].clone()
+    let op = parse_operator(op_text)?
+    while i < n && is_ascii_space(bytes[i]) {
+        i += 1u64
+    }
+    let vstart = i
+    while i < n && !is_ascii_space(bytes[i]) {
+        i += 1u64
+    }
+    if i == vstart {
+        fail uv.Error { message: "invalid specifier: missing version" }
+    }
+    let vraw = s[vstart..i].clone()
+    while i < n && is_ascii_space(bytes[i]) {
+        i += 1u64
+    }
+    if i != n {
+        fail uv.Error { message: "invalid specifier: trailing characters" }
+    }
+
+    if op == .ExactEqual {
+        let parsed = try_parse_version(vraw)
+        return Specifier { op, version: parsed, raw: vraw }
+    }
+
+    let wildcard = vraw.ends_with(".*")
+    let base_text = if wildcard {
+        vraw[0..vraw.len() - 2u64].clone()
+    } else {
+        vraw.clone()
+    }
+    let base = Version.parse(base_text)?
+    let final_op = if wildcard {
+        if base.pre.is_some() || base.post.is_some() || base.dev.is_some() || base.local.len() > 0 {
+            fail uv.Error { message: "invalid specifier: wildcard version has extra components" }
+        }
+        match op {
+            .Equal => Operator.EqualStar,
+            .NotEqual => Operator.NotEqualStar,
+            _ => fail uv.Error { message: "invalid specifier: operator does not allow a wildcard" },
+        }
+    } else {
+        op
+    }
+
+    if base.local.len() > 0 {
+        if final_op != .Equal && final_op != .NotEqual && final_op != .ExactEqual {
+            fail uv.Error { message: "invalid specifier: local version not allowed for operator" }
+        }
+    }
+    if final_op == .TildeEqual && base.release.len() < 2 {
+        fail uv.Error { message: "invalid specifier: ~= requires at least two release segments" }
+    }
+
+    Specifier { op: final_op, version: .Some(base), raw: "" }
+}
+
+priv fn split_commas(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || bytes[i] == ',' {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parses a comma-separated specifier set. The empty string matches every release.
+pub fn Specifiers.parse(text: str) -> Specifiers fails { uv.Error } {
+    if text.len() == 0 {
+        return Specifiers { items: [] }
+    }
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        fail uv.Error { message: "invalid specifier: empty" }
+    }
+    let parts = split_commas(trimmed)
+    let total = parts.len()
+    let limit = if trimmed.ends_with(",") && total > 0 { total - 1u64 } else { total }
+    let items: Vec<Specifier> = []
+    let idx: u64 = 0
+    while idx < limit {
+        let spec = parse_single_specifier(parts[idx])?
+        items.push(spec)
+        idx += 1u64
+    }
+    items.sort_by { (a, b) -> Ordering => compare_specifiers(a, b) }
+    Specifiers { items }
+}
+
+priv fn release_prefix_matches(prefix: Vec<u64>, release: Vec<u64>) -> bool {
+    let i: u64 = 0
+    while i < prefix.len() {
+        let rv: u64 = if i < release.len() { release[i] } else { 0u64 }
+        if rv != prefix[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn matches_tilde(other: Version, spec_v: Version) -> bool {
+    if spec_v.release.len() < 2 {
+        return false
+    }
+    if other.epoch != spec_v.epoch {
+        return false
+    }
+    let prefix_len = spec_v.release.len() - 1u64
+    let i: u64 = 0
+    while i < prefix_len {
+        let ov: u64 = if i < other.release.len() { other.release[i] } else { 0u64 }
+        if ov != spec_v.release[i] {
+            return false
+        }
+        i += 1u64
+    }
+    compare_versions(other, spec_v) != .Less
+}
+
+priv fn matches_greater(other: Version, spec_v: Version) -> bool {
+    if other.epoch > spec_v.epoch {
+        return true
+    }
+    if spec_v.post.is_none() && other.post.is_some() {
+        let stripped = other.clone()
+        stripped.post = .None
+        stripped.dev = .None
+        if compare_versions(stripped, spec_v) == .Equal {
+            return false
+        }
+    }
+    compare_versions(other, spec_v) == .Greater
+}
+
+priv fn matches_less(other: Version, spec_v: Version) -> bool {
+    if other.epoch < spec_v.epoch {
+        return true
+    }
+    if !Version.is_prerelease(spec_v) && Version.is_prerelease(other) {
+        let bound = spec_v.clone()
+        bound.dev = .Some(0u64)
+        if compare_versions(other, bound) != .Less {
+            return false
+        }
+    }
+    compare_versions(other, spec_v) == .Less
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let al = ab.len()
+    let bl = bb.len()
+    if al != bl {
+        return false
+    }
+    let i: u64 = 0
+    while i < al {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn specifier_matches(spec: Specifier, version: Version) -> bool {
+    if spec.op == .ExactEqual {
+        let rendered = Version.to_str(version)
+        return ascii_eq_ci(rendered, spec.raw)
+    }
+    match spec.version {
+        .Some(spec_v) => {
+            let other = if spec_v.local.len() == 0 {
+                Version.without_local(version)
+            } else {
+                version.clone()
+            }
+            match spec.op {
+                .Equal => compare_versions(other, spec_v) == .Equal,
+                .NotEqual => compare_versions(other, spec_v) != .Equal,
+                .EqualStar => other.epoch == spec_v.epoch && release_prefix_matches(spec_v.release, other.release),
+                .NotEqualStar => other.epoch != spec_v.epoch || !release_prefix_matches(spec_v.release, other.release),
+                .TildeEqual => matches_tilde(other, spec_v),
+                .GreaterThan => matches_greater(other, spec_v),
+                .GreaterThanEqual => compare_versions(other, spec_v) != .Less,
+                .LessThan => matches_less(other, spec_v),
+                .LessThanEqual => compare_versions(other, spec_v) != .Greater,
+                .ExactEqual => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn all_match(specs: Specifiers, v: Version) -> bool {
+    for spec in specs.items {
+        if !specifier_matches(spec, v) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `v` satisfies every specifier in `specs`. Pre-releases are excluded unless a
+/// specifier explicitly names one.
+pub fn Specifiers.contains(specs: Specifiers, v: Version) -> bool {
+    if Version.is_prerelease(v) && !Specifiers.allows_prerelease(specs) {
+        return false
+    }
+    all_match(specs, v)
+}
+
+/// Whether `v` satisfies `specs`, with `allow` forcing pre-releases to be considered
+/// (resolver policy). When `allow` is false this is the same as `contains`.
+pub fn Specifiers.contains_with_prereleases(specs: Specifiers, v: Version, allow: bool) -> bool {
+    if Version.is_prerelease(v) && !allow && !Specifiers.allows_prerelease(specs) {
+        return false
+    }
+    all_match(specs, v)
+}
+
+/// Whether any specifier names a pre-release (or dev release) version.
+pub fn Specifiers.allows_prerelease(specs: Specifiers) -> bool {
+    for spec in specs.items {
+        if spec.version is .Some(v) {
+            if Version.is_prerelease(v) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether the specifier set is empty (matches every release).
+pub fn Specifiers.is_empty(specs: Specifiers) -> bool {
+    specs.items.len() == 0
+}
+
+priv fn operator_text(op: Operator) -> str {
+    match op {
+        .Equal => "==".clone(),
+        .EqualStar => "==".clone(),
+        .ExactEqual => "===".clone(),
+        .NotEqual => "!=".clone(),
+        .NotEqualStar => "!=".clone(),
+        .TildeEqual => "~=".clone(),
+        .LessThan => "<".clone(),
+        .LessThanEqual => "<=".clone(),
+        .GreaterThan => ">".clone(),
+        .GreaterThanEqual => ">=".clone(),
+    }
+}
+
+priv fn specifier_text(spec: Specifier) -> str {
+    let out = operator_text(spec.op)
+    if spec.op == .ExactEqual {
+        out.push(spec.raw.clone())
+        return out
+    }
+    match spec.version {
+        .Some(v) => {
+            push_version(v, mut out)
+            if spec.op == .EqualStar || spec.op == .NotEqualStar {
+                out.push(".*")
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Renders the sorted, canonical text of `specs` (uv style, e.g. `>=1.0,<2.0`).
+pub fn Specifiers.to_str(specs: Specifiers) -> str {
+    let out: str = ""
+    let first = true
+    for spec in specs.items {
+        if !first {
+            out.push(",")
+        }
+        out.push(specifier_text(spec))
+        first = false
+    }
+    out
+}
+
+/// Parses and normalizes a specifier string, returning the sorted canonical text.
+pub fn Specifiers.normalize(text: str) -> str fails { uv.Error } {
+    let specs = Specifiers.parse(text)?
+    Specifiers.to_str(specs)
+}

@@ -1,0 +1,523 @@
+/// Unit tests for uv.pep440.
+namespace uv.pep440_tests
+
+priv fn dummy_version() -> uv.pep440.Version {
+    uv.pep440.Version {
+        epoch: 0u64,
+        release: [],
+        pre: .None,
+        post: .None,
+        dev: .None,
+        local: [],
+    }
+}
+
+priv fn ver(text: str) -> uv.pep440.Version {
+    let .Ok(v) = try uv.pep440.Version.parse(text) else {
+        assert false
+        return dummy_version()
+    }
+    v
+}
+
+priv fn spec(text: str) -> uv.pep440.Specifiers {
+    let .Ok(s) = try uv.pep440.Specifiers.parse(text) else {
+        assert false
+        return uv.pep440.Specifiers.empty()
+    }
+    s
+}
+
+priv fn version_fails(text: str) -> bool {
+    try {
+        let _ = uv.pep440.Version.parse(text)?
+        false
+    } catch {
+        uv.Error { .. } => true,
+    }
+}
+
+priv fn spec_fails(text: str) -> bool {
+    try {
+        let _ = uv.pep440.Specifiers.parse(text)?
+        false
+    } catch {
+        uv.Error { .. } => true,
+    }
+}
+
+priv fn show_version(v: uv.pep440.Version) -> str {
+    let s: str = ""
+    std.Show.show(v, mut s)
+    s
+}
+
+priv fn contains(s: uv.pep440.Specifiers, text: str) -> bool {
+    s.contains(ver(text))
+}
+
+priv fn contains_allow(s: uv.pep440.Specifiers, text: str) -> bool {
+    s.contains_with_prereleases(ver(text), true)
+}
+
+priv fn norm(text: str) -> str {
+    try {
+        uv.pep440.Specifiers.normalize(text)?
+    } catch {
+        uv.Error { .. } => {
+            assert false
+            ""
+        },
+    }
+}
+
+test "version parsing and canonical rendering" {
+    let cases: [str; 27] = [
+        "1.0",
+        "1.0.0",
+        "0.0.1",
+        "1",
+        "01!01.02",
+        "v1.0",
+        " 1.0 ",
+        "1.1a",
+        "1.0a0",
+        "1.0alpha",
+        "1.0beta1",
+        "1.0c1",
+        "1.0pre",
+        "1.0preview2",
+        "1.0rc1",
+        "1.0.dev",
+        "1.0.dev0",
+        "1.0dev5",
+        "1.0-1",
+        "1.0.post",
+        "1.0.post1",
+        "1.0rev1",
+        "1.0r2",
+        "1.0+ABC-1.0",
+        "1!2.3.post4.dev5+Local-7",
+        "1.0a1.post2.dev3",
+        "1.0_alpha_1",
+    ]
+    let expected: [str; 27] = [
+        "1.0",
+        "1.0.0",
+        "0.0.1",
+        "1",
+        "1!1.2",
+        "1.0",
+        "1.0",
+        "1.1a0",
+        "1.0a0",
+        "1.0a0",
+        "1.0b1",
+        "1.0rc1",
+        "1.0rc0",
+        "1.0rc2",
+        "1.0rc1",
+        "1.0.dev0",
+        "1.0.dev0",
+        "1.0.dev5",
+        "1.0.post1",
+        "1.0.post0",
+        "1.0.post1",
+        "1.0.post1",
+        "1.0.post2",
+        "1.0+abc.1.0",
+        "1!2.3.post4.dev5+local.7",
+        "1.0a1.post2.dev3",
+        "1.0a1",
+    ]
+    let i: u64 = 0
+    while i < 27u64 {
+        let v = ver(cases[i])
+        assert v.to_str() == expected[i]
+        assert show_version(v) == expected[i]
+        assert "${v}" == expected[i]
+        i += 1u64
+    }
+    assert ver("1.0+01").to_str() == "1.0+1"
+    assert ver("1.0+a-b").to_str() == "1.0+a.b"
+    assert ver("1.0-dev1").to_str() == "1.0.dev1"
+    assert ver("1.0_post2").to_str() == "1.0.post2"
+    assert ver("1.0.alpha.1").to_str() == "1.0a1"
+}
+
+test "version parsing errors" {
+    let bad: [str; 23] = [
+        "",
+        "   ",
+        "abc",
+        "v",
+        "1..2",
+        "1.2.",
+        "1.0a1a2",
+        "1.0+",
+        "1.0+a..b",
+        "1.0+abc_",
+        "1.0-",
+        "1.0!1",
+        "1!",
+        "1.0post1a",
+        "1.0 1",
+        "-1.0",
+        "1.0 a1",
+        "1.0+abc+def",
+        "1.0.*",
+        "1.0.dev1.2",
+        "1.0+_a",
+        "1.0+ab__cd",
+        "1.0.2.3a1b2",
+    ]
+    for text in bad {
+        assert version_fails(text)
+    }
+}
+
+test "version ordering and equality" {
+    let ordered: [str; 16] = [
+        "1.0.dev456",
+        "1.0a1",
+        "1.0a2.dev456",
+        "1.0a12",
+        "1.0b1",
+        "1.0b2.dev1",
+        "1.0b2",
+        "1.0b2.post345.dev456",
+        "1.0b2.post345",
+        "1.0b2.post346",
+        "1.0rc1",
+        "1.0",
+        "1.0.post456.dev34",
+        "1.0.post456",
+        "1.1.dev1",
+        "2!0.1",
+    ]
+    let i: u64 = 1
+    while i < 16u64 {
+        let a = ver(ordered[i - 1u64])
+        let b = ver(ordered[i])
+        assert a < b
+        assert b > a
+        assert a != b
+        assert !(a == b)
+        assert std.Ord.cmp(a, b) == .Less
+        i += 1u64
+    }
+    assert ver("1.0") == ver("1.0.0")
+    assert ver("1.0") == ver("1.0.0.0")
+    assert std.Ord.cmp(ver("1.0"), ver("1.0.0")) == .Equal
+    assert ver("1.0") != ver("1.0.post0")
+    assert ver("1.0.dev0") < ver("1.0a0")
+    assert ver("1.0a0") < ver("1.0b0")
+    assert ver("1.0b0") < ver("1.0rc0")
+    assert ver("1.0rc0") < ver("1.0")
+    assert ver("1.0") < ver("1.0.post0")
+    assert ver("1.0.post0.dev0") > ver("1.0")
+    assert ver("1.0.post0.dev0") < ver("1.0.post0")
+    assert ver("2!0.1") > ver("1!9.9")
+    assert ver("1!0.1") > ver("999.999")
+
+    let locals: [str; 8] = [
+        "1.0",
+        "1.0+abc",
+        "1.0+abc.1",
+        "1.0+abc.2",
+        "1.0+b",
+        "1.0+0",
+        "1.0+1",
+        "1.0+2",
+    ]
+    let j: u64 = 1
+    while j < 8u64 {
+        assert ver(locals[j - 1u64]) < ver(locals[j])
+        j += 1u64
+    }
+    assert ver("1.0+a") < ver("1.0+1")
+    assert ver("1.0+1") > ver("1.0+abc")
+    assert std.Ord.unordered(ver("1.0")) == false
+    assert std.Ord.cmp(ver("1.0"), ver("1.0")) == .Equal
+}
+
+test "version predicates and without_local" {
+    let dev = ver("1.0.dev0")
+    assert dev.is_prerelease()
+    assert dev.is_devrelease()
+    assert !dev.is_postrelease()
+    let a = ver("1.0a1.post2")
+    assert a.is_prerelease()
+    assert !a.is_devrelease()
+    assert a.is_postrelease()
+    let rel = ver("1.0")
+    assert !rel.is_prerelease()
+    assert !rel.is_devrelease()
+    assert !rel.is_postrelease()
+    let post = ver("1.0.post1")
+    assert !post.is_prerelease()
+    assert post.is_postrelease()
+    let local = ver("1.0+abc.1")
+    let no_local = local.without_local()
+    assert no_local.to_str() == "1.0"
+    assert !no_local.is_prerelease()
+    assert no_local == ver("1.0")
+    assert local != no_local
+    assert ver("1.0").to_str() == "1.0"
+}
+
+test "specifiers parsing, normalization and empty set" {
+    let empty = spec("")
+    assert empty.is_empty()
+    assert empty.to_str() == ""
+    assert empty.allows_prerelease() == false
+    assert contains(empty, "1.0")
+    assert !contains(empty, "1.0a1")
+    assert contains_allow(empty, "1.0a1")
+
+    assert norm(">=1.0,<2.0") == ">=1.0,<2.0"
+    assert norm(" <2.0 , >=1.0 ") == ">=1.0,<2.0"
+    assert norm(">=02.0, <03") == ">=2.0,<3"
+    assert norm("<=2,!=1.5,>=1") == ">=1,!=1.5,<=2"
+    assert norm("==1.0,!=1.0,<=1.0,>=1.0") == "==1.0,!=1.0,<=1.0,>=1.0"
+    assert norm("==1.0+ABC-1") == "==1.0+abc.1"
+    assert norm("==01.02.*") == "==1.2.*"
+    assert norm("~=1.4.5.0") == "~=1.4.5.0"
+    assert norm(">=1.0a,<2") == ">=1.0a0,<2"
+    assert norm(">=3.6, ") == ">=3.6"
+    assert norm(">=1.0,>=1.0") == ">=1.0,>=1.0"
+    assert norm("==1.2.*,!=1.2.5") == "==1.2.*,!=1.2.5"
+    assert norm("!=1.0,==1.0") == "==1.0,!=1.0"
+
+    assert spec_fails(" ")
+    assert spec_fails(",")
+    assert spec_fails(">=3.6,,")
+    assert spec_fails(">=1.0,") == false
+    assert spec_fails("1.0")
+    assert spec_fails("%=1.0")
+    assert spec_fails("=>1.0")
+    assert spec_fails(">=")
+    assert spec_fails(">= 1.0 junk")
+    assert spec_fails(">= 0.9.1.*")
+    assert spec_fails("== 0.9.*.1")
+    assert spec_fails("==1.2a1.*")
+    assert spec_fails("~=1")
+    assert spec_fails("~=1.0+local")
+    assert spec_fails(">=1.0+local")
+    assert spec_fails("<=1.0+local")
+    assert spec_fails("==1.2.*+local")
+    assert spec_fails("==abc")
+}
+
+test "equal and not-equal operators" {
+    let eq = spec("==1.0")
+    assert contains(eq, "1.0")
+    assert contains(eq, "1.0.0")
+    assert contains(eq, "1.0+local")
+    assert !contains(eq, "1.0.post0")
+    assert !contains(eq, "1.0a1")
+    assert !contains(eq, "1.1")
+    let eq_local = spec("==1.0+local")
+    assert contains(eq_local, "1.0+local")
+    assert contains(eq_local, "1.0.0+local")
+    assert !contains(eq_local, "1.0")
+    assert !contains(eq_local, "1.0+other")
+
+    let ne = spec("!=1.0")
+    assert !contains(ne, "1.0")
+    assert !contains(ne, "1.0+local")
+    assert !contains(ne, "1.0.0")
+    assert contains(ne, "1.0.post1")
+    assert contains(ne, "1.1")
+    let ne_local = spec("!=1.0+local")
+    assert !contains(ne_local, "1.0+local")
+    assert contains(ne_local, "1.0")
+    assert contains(ne_local, "1.0+other")
+}
+
+test "ordered comparison operators" {
+    let le = spec("<=1.0")
+    assert contains(le, "1.0")
+    assert !contains(le, "1.0a1")
+    assert contains_allow(le, "1.0a1")
+    assert contains(le, "1.0+abc")
+    assert contains(le, "0.9")
+    assert !contains(le, "1.0.post1")
+    assert !contains(le, "1.1")
+    assert contains_allow(le, "1.0a1")
+
+    let ge = spec(">=1.0")
+    assert contains(ge, "1.0")
+    assert contains(ge, "1.0+abc")
+    assert contains(ge, "1.0.post1")
+    assert contains(ge, "1.1")
+    assert !contains(ge, "1.0a1")
+    assert !contains(ge, "0.9")
+
+    let lt = spec("<1.0")
+    assert !contains_allow(lt, "1.0a1")
+    assert !contains_allow(lt, "1.0.dev0")
+    assert !contains(lt, "1.0")
+    assert !contains(lt, "1.0+abc")
+    assert !contains(lt, "1.0.post1")
+    assert contains(lt, "0.9")
+    assert !contains(spec("<1.1"), "1.0a1")
+    assert contains_allow(spec("<1.1"), "1.0a1")
+    assert contains_allow(spec("<1.0.post1"), "1.0a1")
+    assert contains(spec("<1.0.post1"), "1.0")
+    assert !contains_allow(spec("<1.0.post1"), "1.0.post1.dev0")
+    assert !contains(spec("<1.0.post1"), "1.0.post1")
+
+    let gt = spec(">1.0")
+    assert !contains(gt, "1.0")
+    assert !contains(gt, "1.0+local")
+    assert !contains(gt, "1.0.post0")
+    assert !contains(gt, "1.0a1")
+    assert contains(gt, "1.1")
+    assert contains(gt, "1.0.1.post1")
+
+    let gt_pre = spec(">1.0a1")
+    assert gt_pre.allows_prerelease()
+    assert contains(gt_pre, "1.0a2")
+    assert contains(gt_pre, "1.0b1")
+    assert contains(gt_pre, "1.0")
+    assert contains(gt_pre, "1.0.post1")
+    assert !contains(gt_pre, "1.0a1")
+    assert !contains(gt_pre, "1.0a1.post1")
+    assert !contains(gt_pre, "1.0a1+local")
+
+    let gt_dev = spec(">1.0.dev0")
+    assert contains(gt_dev, "1.0.dev1")
+    assert contains(gt_dev, "1.0a0")
+    assert !contains(gt_dev, "1.0.dev0+local")
+
+    let gt_post = spec(">1.0.post1")
+    assert contains(gt_post, "1.0.post2")
+    assert !contains(gt_post, "1.0.post2.dev0")
+    assert contains_allow(gt_post, "1.0.post2.dev0")
+    assert !contains(gt_post, "1.0.post1")
+    assert !contains(gt_post, "1.0.post1.dev0")
+}
+
+test "wildcard operators" {
+    let eq = spec("==1.2.*")
+    assert contains(eq, "1.2")
+    assert contains(eq, "1.2.0")
+    assert contains(eq, "1.2.3")
+    assert contains(eq, "1.2.post1")
+    assert contains(eq, "1.2.3+local")
+    assert !contains(eq, "1")
+    assert contains(eq, "1.2.0.post1")
+    assert !contains(eq, "1.3")
+    assert !contains(eq, "1.20")
+    assert !contains(eq, "2.0")
+    assert eq.allows_prerelease() == false
+    assert !contains(eq, "1.2a1")
+    assert !contains(eq, "1.2.dev0")
+    assert contains_allow(eq, "1.2a1")
+    assert contains_allow(eq, "1.2.dev0")
+
+    let eq_zero = spec("==1.2.0.*")
+    assert contains(eq_zero, "1.2")
+    assert contains(eq_zero, "1.2.0")
+    assert contains(eq_zero, "1.2.0.1")
+    assert !contains(eq_zero, "1.2.1")
+    assert !contains(eq_zero, "1.3")
+
+    let eq_major = spec("==1.*")
+    assert contains(eq_major, "1")
+    assert contains(eq_major, "1.0")
+    assert contains(eq_major, "1.9.9")
+    assert contains(eq_major, "1.post1")
+    assert !contains(eq_major, "2.0")
+    assert !contains(eq_major, "10.0")
+
+    let ne = spec("!=1.2.*")
+    assert !contains(ne, "1.2")
+    assert !contains(ne, "1.2.3")
+    assert !contains(ne, "1.2.post1")
+    assert !contains(ne, "1.2.3+local")
+    assert contains(ne, "1.3")
+    assert contains(ne, "2.0")
+    assert contains(ne, "1")
+
+    let epoch = spec("==2!1.*")
+    assert contains(epoch, "2!1.5")
+    assert !contains(epoch, "1.5")
+    assert !contains(spec("==1.*"), "2!1.5")
+    assert !contains(spec("!=2!1.0"), "2!1.0")
+}
+
+test "compatible release operator" {
+    let s = spec("~=1.4.5")
+    assert contains(s, "1.4.5")
+    assert contains(s, "1.4.6")
+    assert contains(s, "1.4.10")
+    assert contains(s, "1.4.5.post1")
+    assert contains_allow(s, "1.4.9a1")
+    assert !contains(s, "1.4.4")
+    assert !contains(s, "1.5.0")
+    assert !contains(s, "2.0")
+
+    let s2 = spec("~=1.4")
+    assert contains(s2, "1.4")
+    assert contains(s2, "1.5")
+    assert contains(s2, "1.9")
+    assert !contains(s2, "1.4a1")
+    assert !contains(s2, "2.0")
+    assert !contains(spec("~=1.4.0"), "1.5.0")
+    assert contains(spec("~=1.4.0"), "1.4.9")
+
+    let pre = spec("~=1.4.5a4")
+    assert pre.allows_prerelease()
+    assert contains(pre, "1.4.5a4")
+    assert contains(pre, "1.4.5a5")
+    assert contains(pre, "1.4.5")
+    assert contains(pre, "1.4.6a1")
+    assert !contains(pre, "1.4.5.dev0")
+    assert !contains(pre, "1.5")
+
+    let epoch = spec("~=1!1.4")
+    assert contains(epoch, "1!1.9")
+    assert !contains(epoch, "1.9")
+    assert !contains(epoch, "2!1.4")
+}
+
+test "arbitrary equality and prerelease policy" {
+    let exact = spec("===1.2a1")
+    assert contains(exact, "1.2a1")
+    assert !contains(exact, "1.2a2")
+    assert !contains(exact, "1.2a1+local")
+    assert contains(spec("===1.0"), "1.0")
+    assert !contains(spec("===1.0"), "1.0.0")
+    assert contains(spec("===1.0.0"), "1.0.0")
+    assert !contains(spec("===1.0"), "1.0.post1")
+    assert norm("===1.2a1") == "===1.2a1"
+    assert exact.allows_prerelease()
+
+    let plain = spec(">=1.0,<2")
+    assert plain.allows_prerelease() == false
+    assert contains(plain, "1.0")
+    assert contains(plain, "1.5")
+    assert contains(plain, "1.0.post1")
+    assert !contains(plain, "1.5a1")
+    assert !contains(plain, "2.0a1")
+    assert contains_allow(plain, "1.5a1")
+    assert !contains_allow(plain, "2.0a1")
+
+    let explicit = spec(">=1.0a1,<2")
+    assert explicit.allows_prerelease()
+    assert contains(explicit, "1.0a1")
+    assert contains(explicit, "1.0a2")
+    assert contains(explicit, "1.0b1")
+    assert contains(explicit, "1.0")
+    assert contains(explicit, "1.5a1")
+    assert !contains(explicit, "0.9a1")
+    assert !contains(explicit, "2.0a1")
+
+    assert spec(">=1.0.dev1").allows_prerelease()
+    assert contains(spec(">=1.0.dev1"), "1.0.dev2")
+    assert spec("!=1.0a1").allows_prerelease()
+    assert spec("==1.0").allows_prerelease() == false
+    assert spec("==1.0.*").allows_prerelease() == false
+}
