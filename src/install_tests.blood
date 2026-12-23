@@ -1,0 +1,247 @@
+namespace uv.install_tests
+
+priv fn make_fake_venv(root: str) -> uv.venv.Venv {
+    let bin_dir: str = std.path.join(root, "bin")
+    uv.venv.Venv {
+        root: root.clone(),
+        python: std.path.join(bin_dir, "python"),
+        bin_dir,
+        site_packages: std.path.join(root, "lib/python3.14/site-packages"),
+        python_version: "3.14.10",
+        python_major: 3u64,
+        python_minor: 14u64,
+    }
+}
+
+priv fn build_sample_wheel() -> Vec<u8> fails { zip.Error } {
+    let archive: zip.Archive = zip.Archive.new()
+    archive.put("demo_pkg/", b"", .Stored)?
+    archive.put("demo_pkg/__init__.py", b"VALUE = 42\n", .Deflated)?
+    archive.put("demo_pkg/mod.py", b"def hello():\n    return 'hi'\n", .Stored)?
+    archive.put("demo_pkg-1.2.3.data/purelib/pure_mod.py", b"PURE = True\n", .Deflated)?
+    archive.put("demo_pkg-1.2.3.data/platlib/plat_mod.py", b"PLAT = True\n", .Stored)?
+    archive.put("demo_pkg-1.2.3.data/scripts/demo-cli", b"#!python\nprint('ok')\n", .Deflated)?
+    archive.put("demo_pkg-1.2.3.data/scripts/demo-args", b"#!python -u\nprint('u')\n", .Stored)?
+    archive.put("demo_pkg-1.2.3.data/scripts/demo-sh", b"#!/bin/sh\necho hi\n", .Stored)?
+    archive.put("demo_pkg-1.2.3.data/headers/demo.h", b"#define DEMO 1\n", .Stored)?
+    archive.put("demo_pkg-1.2.3.data/data/share/demo/README.txt", b"hello data\n", .Stored)?
+    archive.put(
+        "demo_pkg-1.2.3.dist-info/METADATA",
+        b"Metadata-Version: 2.1\nName: Demo_Pkg\nVersion: 1.2.3\nRequires-Dist: requests>=2.0;\n python_version >= \"3.9\"\nRequires-Dist: click>=8.0\n\nBody text ignored\n",
+        .Deflated,
+    )?
+    archive.put("demo_pkg-1.2.3.dist-info/INSTALLER", b"pip\n", .Stored)?
+    archive.put("demo_pkg-1.2.3.dist-info/RECORD", b"stale/file.py,,\n", .Stored)?
+    zip.Archive.to_bytes(archive)
+}
+
+priv fn build_bad_wheel(bad_entry: str) -> Vec<u8> fails { zip.Error } {
+    let archive: zip.Archive = zip.Archive.new()
+    archive.put(
+        "bad-1.0.0.dist-info/METADATA",
+        b"Metadata-Version: 2.1\nName: bad\nVersion: 1.0.0\n",
+        .Stored,
+    )?
+    archive.put(bad_entry, b"evil\n", .Stored)?
+    zip.Archive.to_bytes(archive)
+}
+
+priv fn install_fails(venv: uv.venv.Venv, wheel_path: str) -> bool needs { std.sys.Fs } {
+    let res = try uv.install.install_wheel(venv, wheel_path, true)
+    res.is_err()
+}
+
+priv fn validate_fails(path: str) -> bool {
+    let res = try uv.install.validate_entry_path(path)
+    res.is_err()
+}
+
+test "install_wheel extracts files, maps .data dirs, rewrites shebang, sets mode, records, lists, and uninstalls" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-install-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let venv_root: str = td.join("venv")?
+        let wheel_path: str = td.join("demo_pkg-1.2.3-py3-none-any.whl")?
+        let wheel_bytes: Vec<u8> = build_sample_wheel()?
+        uv.write_bytes_file(wheel_path, wheel_bytes)?
+
+        let venv: uv.venv.Venv = make_fake_venv(venv_root)
+        uv.install.install_wheel(venv, wheel_path, true)?
+
+        // Regular module files
+        assert uv.read_text_file(std.path.join(venv.site_packages, "demo_pkg/__init__.py"))? == "VALUE = 42\n"
+        assert uv.read_text_file(std.path.join(venv.site_packages, "demo_pkg/mod.py"))? == "def hello():\n    return 'hi'\n"
+
+        // .data mappings
+        assert uv.read_text_file(std.path.join(venv.site_packages, "pure_mod.py"))? == "PURE = True\n"
+        assert uv.read_text_file(std.path.join(venv.site_packages, "plat_mod.py"))? == "PLAT = True\n"
+        assert uv.read_text_file(std.path.join(venv.root, "include/demo.h"))? == "#define DEMO 1\n"
+        assert uv.read_text_file(std.path.join(venv.root, "share/demo/README.txt"))? == "hello data\n"
+
+        // Script shebang rewrites and executable mode (0o755 = 493)
+        let cli_path: str = std.path.join(venv.bin_dir, "demo-cli")
+        let args_path: str = std.path.join(venv.bin_dir, "demo-args")
+        let sh_path: str = std.path.join(venv.bin_dir, "demo-sh")
+        assert uv.read_text_file(cli_path)? == "#!${venv.python}\nprint('ok')\n"
+        assert uv.read_text_file(args_path)? == "#!${venv.python} -u\nprint('u')\n"
+        assert uv.read_text_file(sh_path)? == "#!/bin/sh\necho hi\n"
+        assert (std.sys.Fs.stat(cli_path)?.mode & 4095u16) == 493u16
+        assert (std.sys.Fs.stat(args_path)?.mode & 4095u16) == 493u16
+        assert (std.sys.Fs.stat(sh_path)?.mode & 4095u16) == 493u16
+
+        // dist-info control files
+        let dist_info: str = std.path.join(venv.site_packages, "demo_pkg-1.2.3.dist-info")
+        assert uv.read_text_file(std.path.join(dist_info, "INSTALLER"))? == "uv\n"
+        assert uv.file_exists(std.path.join(dist_info, "REQUESTED"))?
+        let record: str = uv.read_text_file(std.path.join(dist_info, "RECORD"))?
+        assert !record.contains("stale/file.py")
+        assert record.contains("demo_pkg/__init__.py,,\n")
+        assert record.contains("pure_mod.py,,\n")
+        assert record.contains("plat_mod.py,,\n")
+        assert record.contains("../../../bin/demo-cli,,\n")
+        assert record.contains("../../../include/demo.h,,\n")
+        assert record.contains("../../../share/demo/README.txt,,\n")
+        assert record.contains("demo_pkg-1.2.3.dist-info/INSTALLER,,\n")
+        assert record.contains("demo_pkg-1.2.3.dist-info/REQUESTED,,\n")
+        assert record.contains("demo_pkg-1.2.3.dist-info/RECORD,,\n")
+
+        // installed_dists
+        let dists: Vec<uv.install.InstalledDist> = uv.install.installed_dists(venv)?
+        assert dists.len() == 1u64
+        assert dists[0u64].name == "demo-pkg"
+        assert dists[0u64].version == "1.2.3"
+        assert dists[0u64].direct
+        assert dists[0u64].requires_dist.len() == 2u64
+        assert dists[0u64].requires_dist[0u64] == "requests>=2.0; python_version >= \"3.9\""
+        assert dists[0u64].requires_dist[1u64] == "click>=8.0"
+
+        // uninstall_dist using normalized name alias
+        uv.install.uninstall_dist(venv, "Demo.Pkg")?
+        assert !uv.file_exists(std.path.join(venv.site_packages, "demo_pkg/__init__.py"))?
+        assert !uv.file_exists(std.path.join(venv.site_packages, "pure_mod.py"))?
+        assert !uv.file_exists(std.path.join(venv.site_packages, "plat_mod.py"))?
+        assert !uv.file_exists(cli_path)?
+        assert !uv.file_exists(std.path.join(venv.root, "include/demo.h"))?
+        assert !uv.file_exists(std.path.join(venv.root, "share/demo/README.txt"))?
+        assert !uv.file_exists(dist_info)?
+        assert uv.install.installed_dists(venv)?.len() == 0u64
+
+        // uninstall absent is a no-op
+        uv.install.uninstall_dist(venv, "does-not-exist")?
+    }
+}
+
+test "install_wheel indirect omits REQUESTED and clears stale REQUESTED on reinstall" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-install-ind-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let venv: uv.venv.Venv = make_fake_venv(td.join("venv")?)
+        let wheel_path: str = td.join("demo_pkg-1.2.3-py3-none-any.whl")?
+        uv.write_bytes_file(wheel_path, build_sample_wheel()?)?
+
+        uv.install.install_wheel(venv, wheel_path, true)?
+        let req_path: str = std.path.join(venv.site_packages, "demo_pkg-1.2.3.dist-info/REQUESTED")
+        assert uv.file_exists(req_path)?
+
+        uv.install.install_wheel(venv, wheel_path, false)?
+        assert !uv.file_exists(req_path)?
+        let dists: Vec<uv.install.InstalledDist> = uv.install.installed_dists(venv)?
+        assert dists.len() == 1u64
+        assert !dists[0u64].direct
+    }
+}
+
+test "validate_entry_path and install_wheel reject unsafe paths" {
+    assert uv.install.validate_entry_path("pkg/mod.py")? == "pkg/mod.py"
+    assert uv.install.validate_entry_path("pkg/./mod.py")? == "pkg/mod.py"
+    assert validate_fails("")
+    assert validate_fails("/etc/passwd")
+    assert validate_fails("/abs/")
+    assert validate_fails("../escape.py")
+    assert validate_fails("../")
+    assert validate_fails("pkg/../../escape.py")
+    assert validate_fails("pkg\\evil.py")
+    assert validate_fails("C:/Windows/win.ini")
+    assert validate_fails("pkg/bad\0name.py")
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-install-bad-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let venv: uv.venv.Venv = make_fake_venv(td.join("venv")?)
+        let cases: [str; 5] = ["../escape.py", "/etc/evil", "dir\\file.py", "pkg/../x.py", "../"]
+        for i in 0u64..5u64 {
+            let wp: str = td.join("bad-$i.whl")?
+            uv.write_bytes_file(wp, build_bad_wheel(cases[i])?)?
+            assert install_fails(venv, wp)
+        }
+        assert !uv.file_exists(td.join("escape.py")?)?
+
+        // Wheel with no dist-info fails
+        let no_di: zip.Archive = zip.Archive.new()
+        no_di.put("only_mod.py", b"x = 1\n", .Stored)?
+        let no_di_path: str = td.join("nodi.whl")?
+        uv.write_bytes_file(no_di_path, zip.Archive.to_bytes(no_di))?
+        assert install_fails(venv, no_di_path)
+
+        // Wheel with multiple dist-info dirs fails
+        let multi_di: zip.Archive = zip.Archive.new()
+        multi_di.put("a-1.0.dist-info/METADATA", b"Name: a\nVersion: 1.0\n", .Stored)?
+        multi_di.put("b-1.0.dist-info/METADATA", b"Name: b\nVersion: 1.0\n", .Stored)?
+        let multi_di_path: str = td.join("multidi.whl")?
+        uv.write_bytes_file(multi_di_path, zip.Archive.to_bytes(multi_di))?
+        assert install_fails(venv, multi_di_path)
+    }
+}
+
+test "uninstall_dist refuses to delete paths outside venv root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-install-safe-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let outside: str = td.join("outside.txt")?
+        uv.write_text_file(outside, "keep me")?
+
+        let venv: uv.venv.Venv = make_fake_venv(td.join("venv")?)
+        let dist_info: str = std.path.join(venv.site_packages, "evil-1.0.0.dist-info")
+        uv.make_dir_all(dist_info)?
+        let inside: str = std.path.join(venv.site_packages, "inside.py")
+        uv.write_text_file(inside, "remove me")?
+        uv.write_text_file(
+            std.path.join(dist_info, "METADATA"),
+            "Metadata-Version: 2.1\nName: evil\nVersion: 1.0.0\n",
+        )?
+        uv.write_text_file(
+            std.path.join(dist_info, "RECORD"),
+            "inside.py,,\n../../../../outside.txt,,\n${outside},,\n",
+        )?
+
+        uv.install.uninstall_dist(venv, "evil")?
+        assert !uv.file_exists(inside)?
+        assert !uv.file_exists(dist_info)?
+        assert uv.read_text_file(outside)? == "keep me"
+    }
+}
+
+test "rewrite_shebang handles PEP 427 forms and leaves others unchanged" {
+    let py: str = "/opt/venv/bin/python"
+    assert uv.install.rewrite_shebang(b"#!python\nprint(1)\n", py) == std.bytes.of_str("#!/opt/venv/bin/python\nprint(1)\n")
+    assert uv.install.rewrite_shebang(b"#!python\r\nprint(1)\r\n", py) == std.bytes.of_str("#!/opt/venv/bin/python\r\nprint(1)\r\n")
+    assert uv.install.rewrite_shebang(b"#!python -s\nprint(1)\n", py) == std.bytes.of_str("#!/opt/venv/bin/python -s\nprint(1)\n")
+    assert uv.install.rewrite_shebang(b"#!python", py) == std.bytes.of_str("#!/opt/venv/bin/python")
+    assert uv.install.rewrite_shebang(b"#!pythonic\nprint(1)\n", py) == std.bytes.of_str("#!pythonic\nprint(1)\n")
+    assert uv.install.rewrite_shebang(b"#!/bin/sh\necho hi\n", py) == std.bytes.of_str("#!/bin/sh\necho hi\n")
+}
+
+test "install_wheel works under MemFs where set_file_mode returns ENOTSUP" {
+    provide { std.sys.MemFs } {
+        let venv: uv.venv.Venv = make_fake_venv("/memvenv")
+        let wheel_path: str = "/demo.whl"
+        uv.write_bytes_file(wheel_path, build_sample_wheel()?)?
+        uv.install.install_wheel(venv, wheel_path, true)?
+        assert uv.read_text_file("/memvenv/bin/demo-cli")? == "#!/memvenv/bin/python\nprint('ok')\n"
+        let dists: Vec<uv.install.InstalledDist> = uv.install.installed_dists(venv)?
+        assert dists.len() == 1u64
+        assert dists[0u64].name == "demo-pkg"
+        uv.install.uninstall_dist(venv, "demo-pkg")?
+        assert uv.install.installed_dists(venv)?.len() == 0u64
+    }
+}
