@@ -262,3 +262,280 @@ test "download_metadata fetches PEP 658 metadata and caches offline" {
         assert offline_miss
     }
 }
+
+test "resolve_url edge cases: query-only, fragments, base query, and dot segments" {
+    let base: str = "http://index.test/simple/demo/"
+    assert uv.index.resolve_url(base, "?token=1") == "http://index.test/simple/demo/?token=1"
+    assert uv.index.resolve_url(base, "#frag") == "http://index.test/simple/demo/"
+    assert uv.index.resolve_url(base, "../x.whl?q=1#frag") == "http://index.test/simple/x.whl?q=1"
+    assert uv.index.resolve_url(base, "../../../../escape.whl") == "http://index.test/escape.whl"
+    assert uv.index.resolve_url("http://index.test/a/b?old=1", "c.whl") == "http://index.test/a/c.whl"
+    assert uv.index.resolve_url("http://index.test/a/b?old=1", "?new=2") == "http://index.test/a/b?new=2"
+    assert uv.index.resolve_url(base, "/root/?x=1") == "http://index.test/root/?x=1"
+    assert uv.index.resolve_url("http://index.test/simple/demo", "x.whl") == "http://index.test/simple/x.whl"
+}
+
+test "fetch_package parses PEP 503 HTML simple index and caches offline" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let mhash: str = uv.index.sha256_hex("metadata-body")
+        let html = ""
+        html.push("<!DOCTYPE html>\n<html><body>\n")
+        html.push("<A class=\"pkg\" DATA-REQUIRES-PYTHON=\"&gt;=3.9\" HREF=\"../../packages/demo_pkg-1.0.0-py3-none-any.whl#sha256=abcd\" data-yanked=\"broken\" data-dist-info-metadata=\"sha256=$mhash\">  demo_pkg-1.0.0-py3-none-any.whl\n</A>\n")
+        html.push("<a href=/direct/tool-2.0.0.tar.gz data-requires-python='&lt;4' data-core-metadata=\"sha256=corehash\" data-dist-info-metadata=\"sha256=legacy\">tool-2.0.0.tar.gz</a>\n")
+        html.push("<a href=\"https://cdn.test/pkg_3-3.0.0-py3-none-any.whl?token=1&amp;x=2#sha256=cafe\" data-yanked data-core-metadata=\"true\">pkg_3-3.0.0-py3-none-any.whl</a>\n")
+        html.push("<a href=\"./tool-4.0.0.tar.gz\" data-core-metadata>   </a>\n")
+        html.push("</body></html>")
+        http.ClientStubCtrl.on_get("/simple/demo-pkg/", 200u16, html)
+
+        let idx: uv.index.PackageIndex = uv.index.fetch_package("http://index.test/simple", "Demo_Pkg", "/cache", false)?
+        assert idx.name == "demo-pkg"
+        assert idx.api_version is Option.None
+        assert idx.files.len() == 4u64
+
+        let f0 = idx.files[0]
+        assert f0.filename == "demo_pkg-1.0.0-py3-none-any.whl"
+        assert f0.url == "http://index.test/packages/demo_pkg-1.0.0-py3-none-any.whl"
+        assert f0.hashes.len() == 1u64
+        assert f0.hashes[0].algorithm == "sha256"
+        assert f0.hashes[0].value == "abcd"
+        assert f0.requires_python == Option.Some(">=3.9")
+        assert f0.yanked
+        assert f0.size is Option.None
+        assert f0.metadata_url == Option.Some("http://index.test/packages/demo_pkg-1.0.0-py3-none-any.whl.metadata")
+        assert f0.metadata_hashes.len() == 1u64
+        assert f0.metadata_hashes[0].algorithm == "sha256"
+        assert f0.metadata_hashes[0].value == mhash
+
+        let f1 = idx.files[1]
+        assert f1.filename == "tool-2.0.0.tar.gz"
+        assert f1.url == "http://index.test/direct/tool-2.0.0.tar.gz"
+        assert f1.requires_python == Option.Some("<4")
+        assert f1.metadata_url == Option.Some("http://index.test/direct/tool-2.0.0.tar.gz.metadata")
+        assert f1.metadata_hashes.len() == 1u64
+        assert f1.metadata_hashes[0].value == "corehash"
+
+        let f2 = idx.files[2]
+        assert f2.filename == "pkg_3-3.0.0-py3-none-any.whl"
+        assert f2.url == "https://cdn.test/pkg_3-3.0.0-py3-none-any.whl?token=1&x=2"
+        assert f2.yanked
+        assert f2.hashes.len() == 1u64
+        assert f2.hashes[0].value == "cafe"
+        assert f2.metadata_url == Option.Some("https://cdn.test/pkg_3-3.0.0-py3-none-any.whl.metadata?token=1&x=2")
+
+        let f3 = idx.files[3]
+        assert f3.filename == "tool-4.0.0.tar.gz"
+        assert f3.url == "http://index.test/simple/demo-pkg/tool-4.0.0.tar.gz"
+        assert f3.metadata_url == Option.Some("http://index.test/simple/demo-pkg/tool-4.0.0.tar.gz.metadata")
+        assert f3.metadata_hashes.len() == 0u64
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("Accept") == Option.Some("application/vnd.pypi.simple.v1+json")
+        assert uv.read_text_file("/cache/simple/demo-pkg.json")? == html
+
+        http.ClientStubCtrl.clear_routes()
+        let offline_idx: uv.index.PackageIndex = uv.index.fetch_package("http://index.test/simple", "Demo_Pkg", "/cache", true)?
+        assert offline_idx == idx
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "fetch_package handles JSON metadata hashes, missing hashes, arrays, and API version" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let json = ""
+        json.push("{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"demo\",\"files\":[")
+        json.push("{\"filename\":\"demo-1.0.0.tar.gz\",\"url\":\"https://files.test/demo-1.0.0.tar.gz\",\"core-metadata\":{\"sha256\":\"mh\",\"md5\":\"mm\"},\"metadata-size\":42,\"dist-info-metadata\":true},")
+        json.push("{\"filename\":\"demo-2.0.0-py3-none-any.whl\",\"url\":\"/direct/demo-2.0.0-py3-none-any.whl\"}")
+        json.push("]}")
+        http.ClientStubCtrl.on_get("/simple/demo/", 200u16, json)
+        let idx = uv.index.fetch_package("http://index.test/simple", "demo", "/cache", false)?
+        assert idx.api_version == Option.Some("1.1")
+        assert idx.files.len() == 2u64
+        let f0 = idx.files[0]
+        assert f0.hashes.len() == 0u64
+        assert f0.metadata_url == Option.Some("https://files.test/demo-1.0.0.tar.gz.metadata")
+        assert f0.metadata_hashes.len() == 2u64
+        assert f0.metadata_hashes[0].algorithm == "sha256"
+        assert f0.metadata_hashes[0].value == "mh"
+        assert f0.metadata_size == Option.Some(42u64)
+        let f1 = idx.files[1]
+        assert f1.hashes.len() == 0u64
+        assert f1.metadata_url is Option.None
+
+        let array_json: str = "[{\"filename\":\"arr-1.0.0.tar.gz\",\"url\":\"arr-1.0.0.tar.gz\",\"hashes\":[{\"algorithm\":\"sha256\",\"value\":\"ff\"}]}]"
+        http.ClientStubCtrl.on_get("/simple/arr/", 200u16, array_json)
+        let arr = uv.index.fetch_package("http://index.test/simple", "arr", "/cache", false)?
+        assert arr.files.len() == 1u64
+        assert arr.files[0].url == "http://index.test/simple/arr/arr-1.0.0.tar.gz"
+        assert arr.files[0].hashes[0].value == "ff"
+    }
+}
+
+test "fetch_package retries with HTML Accept on 406 and fails cleanly" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/simple/html-only/", 406u16, "<html><body>not acceptable</body></html>")
+        let failed: bool = try {
+            let _ = uv.index.fetch_package("http://index.test/simple", "html-only", "/cache", false)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert failed
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("Accept") == Option.Some("application/vnd.pypi.simple.v1+json")
+        assert reqs[1].headers.get("Accept") == Option.Some("application/vnd.pypi.simple.v1+html, text/html")
+        assert !std.sys.Fs.exists("/cache/simple/html-only.json")?
+    }
+}
+
+test "fetch_package_with_cache reuses cached index without network and falls back when corrupt" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let json = "{\"meta\":{\"api-version\":\"1.0\"},\"name\":\"cached\",\"files\":[]}"
+        http.ClientStubCtrl.on_get("/simple/cached/", 200u16, json)
+        let first = uv.index.fetch_package("http://index.test/simple", "cached", "/cache", false)?
+        assert http.ClientStubCtrl.request_count() == 1u64
+        http.ClientStubCtrl.clear_routes()
+        let reused = uv.index.fetch_package_with_cache("http://index.test/simple", "cached", "/cache", false, true)?
+        assert reused == first
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        uv.write_text_file("/cache/simple/cached.json", "{bad")?
+        http.ClientStubCtrl.on_get("/simple/cached/", 200u16, json)
+        let refreshed = uv.index.fetch_package_with_cache("http://index.test/simple", "cached", "/cache", false, true)?
+        assert refreshed == first
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert uv.read_text_file("/cache/simple/cached.json")? == json
+    }
+}
+
+test "download_metadata verifies sha256 and size, and rejects cache corruption offline" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let metadata: str = "Metadata-Version: 2.1\nName: demo-pkg\nVersion: 1.0.0\n"
+        let digest: str = uv.index.sha256_hex(metadata)
+        let meta_hashes: Vec<uv.index.FileHash> = []
+        meta_hashes.push(uv.index.FileHash { algorithm: "sha256", value: digest })
+        let empty_hashes: Vec<uv.index.FileHash> = []
+        let entry: uv.index.FileEntry = uv.index.FileEntry {
+            filename: "demo_pkg-1.0.0-py3-none-any.whl",
+            url: "http://index.test/files/demo_pkg-1.0.0-py3-none-any.whl",
+            hashes: empty_hashes,
+            requires_python: Option.None,
+            size: Option.None,
+            yanked: false,
+            metadata_url: Option.Some("http://index.test/files/demo_pkg-1.0.0-py3-none-any.whl.metadata"),
+            metadata_hashes: meta_hashes,
+            metadata_size: Option.Some(metadata.len()),
+        }
+        http.ClientStubCtrl.on_get("/files/demo_pkg-1.0.0-py3-none-any.whl.metadata", 200u16, metadata)
+        let path = uv.index.download_metadata("demo-pkg", "1.0.0", entry.clone(), "/cache", false)?
+        assert path == "/cache/metadata/demo-pkg/1.0.0.metadata"
+        assert uv.read_text_file(path)? == metadata
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        uv.write_text_file(path, "corrupt")?
+        let corrupt_offline: bool = try {
+            let _ = uv.index.download_metadata("demo-pkg", "1.0.0", entry.clone(), "/cache", true)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert corrupt_offline
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        uv.remove_tree(path)?
+        let bad_hashes: Vec<uv.index.FileHash> = []
+        bad_hashes.push(uv.index.FileHash {
+            algorithm: "sha256",
+            value: "0000000000000000000000000000000000000000000000000000000000000000",
+        })
+        let bad_entry: uv.index.FileEntry = uv.index.FileEntry {
+            filename: "demo_pkg-1.0.0-py3-none-any.whl",
+            url: "http://index.test/files/demo_pkg-1.0.0-py3-none-any.whl",
+            hashes: [],
+            requires_python: Option.None,
+            size: Option.None,
+            yanked: false,
+            metadata_url: Option.Some("http://index.test/files/demo_pkg-1.0.0-py3-none-any.whl.metadata"),
+            metadata_hashes: bad_hashes,
+            metadata_size: Option.None,
+        }
+        let hash_failure: bool = try {
+            let _ = uv.index.download_metadata("demo-pkg", "1.0.0", bad_entry, "/cache", false)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert hash_failure
+        assert !std.sys.Fs.exists("/cache/metadata/demo-pkg/1.0.0.metadata")?
+
+        let small_entry: uv.index.FileEntry = uv.index.FileEntry {
+            filename: "demo_pkg-1.0.0-py3-none-any.whl",
+            url: "http://index.test/files/demo_pkg-1.0.0-py3-none-any.whl",
+            hashes: [],
+            requires_python: Option.None,
+            size: Option.None,
+            yanked: false,
+            metadata_url: Option.Some("http://index.test/files/demo_pkg-1.0.0-py3-none-any.whl.metadata"),
+            metadata_size: Option.Some(3u64),
+        }
+        let size_failure: bool = try {
+            let _ = uv.index.download_metadata("demo-pkg", "1.0.0", small_entry, "/cache", false)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert size_failure
+        assert !std.sys.Fs.exists("/cache/metadata/demo-pkg/1.0.0.metadata")?
+    }
+}
+
+test "download_file verifies advertised size and guards metadata traversal" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let entry: uv.index.FileEntry = uv.index.FileEntry {
+            filename: "demo_pkg-1.0.0-py3-none-any.whl",
+            url: "http://index.test/files/demo_pkg-1.0.0-py3-none-any.whl",
+            hashes: [],
+            requires_python: Option.None,
+            size: Option.Some(3u64),
+            yanked: false,
+            metadata_url: Option.None,
+        }
+        http.ClientStubCtrl.on_get("/files/demo_pkg-1.0.0-py3-none-any.whl", 200u16, "wheel-bytes")
+        let size_mismatch: bool = try {
+            let _ = uv.index.download_file(entry, "/cache", false)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert size_mismatch
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert !std.sys.Fs.exists("/cache/wheels/demo-pkg/demo_pkg-1.0.0-py3-none-any.whl")?
+
+        let meta_entry: uv.index.FileEntry = uv.index.FileEntry {
+            filename: "demo_pkg-1.0.0-py3-none-any.whl",
+            url: "http://index.test/files/demo_pkg-1.0.0-py3-none-any.whl",
+            hashes: [],
+            requires_python: Option.None,
+            size: Option.None,
+            yanked: false,
+            metadata_url: Option.Some("http://index.test/files/demo_pkg-1.0.0-py3-none-any.whl.metadata"),
+        }
+        let bad_version: bool = try {
+            let _ = uv.index.download_metadata("demo-pkg", "../../escape", meta_entry.clone(), "/cache", false)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert bad_version
+        let bad_name: bool = try {
+            let _ = uv.index.fetch_package("http://index.test/simple", "../evil", "/cache", false)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert bad_name
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert !std.sys.Fs.exists("/cache/simple/-evil.json")?
+    }
+}

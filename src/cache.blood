@@ -44,6 +44,45 @@ pub fn Cache.path(c: Cache, rel: str) -> str {
     std.path.join(c.root, rel)
 }
 
+/// Joins `rel` under the cache root after refusing absolute paths, empty segments, `.` and `..`.
+pub fn Cache.safe_path(c: Cache, rel: str) -> str fails { uv.Error } {
+    validate_relative_path(rel)?
+    std.path.join(c.root, rel)
+}
+
+/// Removes a cache entry by validated relative path. Returns `false` when it does not exist.
+pub fn Cache.remove_entry(c: Cache, rel: str) -> bool needs { std.sys.Fs } fails { uv.Error } {
+    validate_relative_path(rel)?
+    let target: str = std.path.join(c.root, rel)
+    if !uv.file_exists(target)? {
+        return false
+    }
+    uv.remove_tree(target)?
+    true
+}
+
+/// Removes every cached artifact for a package; returns `(files removed, bytes removed)`.
+pub fn Cache.clear_package(c: Cache, name: str) -> (u64, u64) needs { std.sys.Fs } fails { uv.Error } {
+    let normalized: str = normalize_package_name(name)
+    check_component("package name", normalized)?
+    let targets: Vec<str> = []
+    targets.push(std.path.join(c.root, "simple/$normalized.json"))
+    targets.push(std.path.join(c.root, "wheels/$normalized"))
+    targets.push(std.path.join(c.root, "metadata/$normalized"))
+    targets.push(std.path.join(c.root, "sdists/$normalized"))
+    let files: u64 = 0
+    let bytes: u64 = 0
+    for target in targets {
+        if uv.file_exists(target)? {
+            let stats: (u64, u64) = cache_path_stats(target)?
+            files += stats.0
+            bytes += stats.1
+            uv.remove_tree(target)?
+        }
+    }
+    (files, bytes)
+}
+
 /// Removes every cached entry, leaving an empty cache root directory.
 pub fn Cache.clean(c: Cache) needs { std.sys.Fs } fails { uv.Error } {
     uv.remove_tree(c.root)?
@@ -63,13 +102,93 @@ pub fn Cache.size(c: Cache) -> u64 needs { std.sys.Fs } fails { uv.Error } {
     cache_path_size(c.root)?
 }
 
-priv fn cache_path_size(path: str) -> u64 needs { std.sys.Fs } fails { uv.Error } {
-    let exists: bool = try {
+priv fn normalize_package_name(name: str) -> str {
+    let lowered: str = std.text.lower(name).replace("_", "-").replace(".", "-")
+    loop (s = lowered) {
+        let next: str = s.replace("--", "-")
+        if next.len() == s.len() {
+            break s
+        }
+        continue(next)
+    }
+}
+
+priv fn check_component(label: str, value: str) fails { uv.Error } {
+    if value.len() == 0 || value == "." || value == ".." {
+        fail uv.Error { message: "$label is empty or invalid" }
+    }
+    let b: [u8] = value
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '/' || c == '\\' || c == 0 {
+            fail uv.Error { message: "$label contains a path separator" }
+        }
+    }
+}
+
+priv fn validate_relative_path(rel: str) fails { uv.Error } {
+    if rel.len() == 0 {
+        fail uv.Error { message: "cache path is empty" }
+    }
+    let b: [u8] = rel
+    if b[0] == '/' {
+        fail uv.Error { message: "cache path must be relative" }
+    }
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '\\' || c == 0 {
+            fail uv.Error { message: "cache path contains an invalid character" }
+        }
+    }
+    let segments: Vec<str> = rel.split("/")
+    for seg in segments {
+        if seg.len() == 0 || seg == "." || seg == ".." {
+            fail uv.Error { message: "cache path contains an unsafe segment" }
+        }
+    }
+}
+
+priv fn checked_exists(path: str) -> bool needs { std.sys.Fs } fails { uv.Error } {
+    try {
         std.sys.Fs.exists(path)?
     } catch {
         std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot stat $p: ${kind.message()}" },
     }
-    if !exists {
+}
+
+priv fn cache_path_stats(path: str) -> (u64, u64) needs { std.sys.Fs } fails { uv.Error } {
+    if !checked_exists(path)? {
+        return (0, 0)
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot stat $p: ${kind.message()}" },
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(path)?
+        } catch {
+            std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot list $p: ${kind.message()}" },
+        }
+        let files: u64 = 0
+        let bytes: u64 = 0
+        for e in entries {
+            let child: str = std.path.join(path, e.name)
+            let sub: (u64, u64) = cache_path_stats(child)?
+            files += sub.0
+            bytes += sub.1
+        }
+        (files, bytes)
+    } else if st.kind is std.sys.FileKind.File {
+        (1, st.len)
+    } else {
+        (0, 0)
+    }
+}
+
+priv fn cache_path_size(path: str) -> u64 needs { std.sys.Fs } fails { uv.Error } {
+    if !checked_exists(path)? {
         return 0
     }
     let st: std.sys.Stat = try {
