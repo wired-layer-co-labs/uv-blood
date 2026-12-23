@@ -287,31 +287,17 @@ priv fn install_resolution_into_venv(
     res: uv.resolver.Resolution,
     venv_dir: str,
     py_path: str,
-) -> uv.venv.Venv needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } fails { uv.Error } {
+) -> uv.venv.Venv needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     uv.venv.create_venv(venv_dir, py_path)?
     let venv = uv.venv.open_venv(venv_dir)?
-    let supported = uv.tags.supported_tags_host(venv.python_version)
     for rp in res.packages {
-        let best_idx: Option<u64> = .None
-        let best_rank: u64 = 0
-        for fi in 0..rp.files.len() {
-            let f = rp.files[fi].clone()
-            if !uv.tags.is_wheel_filename(f.filename) {
-                continue
-            }
-            if uv.tags.wheel_rank(f.filename, supported) is .Some(rank) {
-                if best_idx.is_none() || rank < best_rank {
-                    best_idx = .Some(fi)
-                    best_rank = rank
-                }
-            }
-        }
-        let .Some(idx) = best_idx else {
-            fail uv.Error { message: "no compatible wheel found for ${rp.name}==${rp.version}" }
-        }
-        let entry = rp.files[idx].clone()
-        let wheel_path = uv.index.download_file(entry, ctx.settings.cache_dir, ctx.settings.offline)?
-        uv.install.install_wheel(venv, wheel_path, true)?
+        let _ = uv.install.install_resolved_package_with_index(
+            venv,
+            rp,
+            ctx.settings.cache_dir.clone(),
+            ctx.settings.offline,
+            ctx.index_url.clone(),
+        )?
     }
     venv
 }

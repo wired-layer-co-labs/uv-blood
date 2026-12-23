@@ -536,19 +536,36 @@ priv fn cmd_install(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, 
                     }
                 }
             }
-            let .Some(wheel_entry) = select_best_wheel(rp.files, venv.python_version) else {
-                fail uv.Error { message: "no compatible wheel found for ${rp.name}==${rp.version}" }
-            }
             let is_direct = direct_names.contains(rp.name)
             if !dry_run {
-                let wheel_path = uv.index.download_file(wheel_entry, cache_root, ctx.settings.offline)?
                 if existing.lookup(rp.name) is .Some(old_ver) {
                     uv.install.uninstall_dist(venv, rp.name)?
                     removed_lines.push(" - ${rp.name}==$old_ver")
                 }
-                uv.install.install_wheel(venv, wheel_path, is_direct)?
-            } else if existing.lookup(rp.name) is .Some(old_ver) {
-                removed_lines.push(" - ${rp.name}==$old_ver")
+                let _ = uv.install.install_resolved_package_with_direct(
+                    venv,
+                    rp,
+                    cache_root,
+                    ctx.settings.offline,
+                    is_direct,
+                    ctx.index_url.clone(),
+                )?
+            } else {
+                if uv.install.select_best_wheel_entry(rp.files.clone(), venv.python_version.clone()).is_none() {
+                    let has_sdist = false
+                    for f in rp.files {
+                        if uv.tags.is_sdist_filename(f.filename) {
+                            has_sdist = true
+                            break
+                        }
+                    }
+                    if !has_sdist {
+                        fail uv.Error { message: "no compatible wheel or sdist found for ${rp.name}==${rp.version}" }
+                    }
+                }
+                if existing.lookup(rp.name) is .Some(old_ver) {
+                    removed_lines.push(" - ${rp.name}==$old_ver")
+                }
             }
             installed_lines.push(" + ${rp.name}==${rp.version}")
         }
@@ -662,12 +679,26 @@ priv fn cmd_sync(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
         if keep_existing {
             continue
         }
-        let .Some(wheel_entry) = select_best_wheel(rp.files, venv.python_version) else {
-            fail uv.Error { message: "no compatible wheel found for ${rp.name}==${rp.version}" }
-        }
         if !dry_run {
-            let wheel_path = uv.index.download_file(wheel_entry, cache_root, ctx.settings.offline)?
-            uv.install.install_wheel(venv, wheel_path, direct_names.contains(rp.name))?
+            let _ = uv.install.install_resolved_package_with_direct(
+                venv,
+                rp,
+                cache_root,
+                ctx.settings.offline,
+                direct_names.contains(rp.name),
+                ctx.index_url.clone(),
+            )?
+        } else if uv.install.select_best_wheel_entry(rp.files.clone(), venv.python_version.clone()).is_none() {
+            let has_sdist = false
+            for f in rp.files {
+                if uv.tags.is_sdist_filename(f.filename) {
+                    has_sdist = true
+                    break
+                }
+            }
+            if !has_sdist {
+                fail uv.Error { message: "no compatible wheel or sdist found for ${rp.name}==${rp.version}" }
+            }
         }
         installed_lines.push(" + ${rp.name}==${rp.version}")
     }

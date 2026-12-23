@@ -867,13 +867,12 @@ priv fn cmd_sync(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
     }
 
     let venv = ensure_project_venv(ctx, proj.root)?
-    let supported = uv.tags.supported_tags_host(venv.python_version)
     let installed = uv.install.installed_dists(venv)?
 
     let installed_count: u64 = 0
     let removed_count: u64 = 0
 
-    // Install missing or mismatched version packages from lockfile.
+    // Install missing or mismatched version packages from lockfile (wheels or PEP 517 sdist builds).
     for pkg in lock.packages {
         if pkg.source.is_empty() {
             continue
@@ -888,23 +887,9 @@ priv fn cmd_sync(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
         if already {
             continue
         }
-        let best_idx: Option<u64> = .None
-        let best_rank: u64 = 0
-        for wi in 0..pkg.wheels.len() {
-            let fname = url_filename(pkg.wheels[wi].url)
-            if uv.tags.wheel_rank(fname, supported) is .Some(rank) {
-                if best_idx.is_none() || rank < best_rank {
-                    best_idx = .Some(wi)
-                    best_rank = rank
-                }
-            }
-        }
-        let .Some(widx) = best_idx else {
-            fail uv.Error { message: "no compatible wheel in uv.lock for ${pkg.name}==${pkg.version}" }
-        }
-        let w = pkg.wheels[widx].clone()
-        if !dry_run {
-            let entry = uv.index.FileEntry {
+        let files: Vec<uv.index.FileEntry> = []
+        for w in pkg.wheels {
+            files.push(uv.index.FileEntry {
                 filename: url_filename(w.url),
                 url: w.url.clone(),
                 hashes: parse_lock_hash(w.hash),
@@ -912,9 +897,34 @@ priv fn cmd_sync(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
                 size: w.size,
                 yanked: false,
                 metadata_url: .None,
-            }
-            let wheel_path = uv.index.download_file(entry, ctx.settings.cache_dir, ctx.settings.offline)?
-            uv.install.install_wheel(venv, wheel_path, true)?
+            })
+        }
+        if pkg.sdist is .Some(sd) {
+            files.push(uv.index.FileEntry {
+                filename: url_filename(sd.url),
+                url: sd.url.clone(),
+                hashes: parse_lock_hash(sd.hash),
+                requires_python: pkg.requires_python.clone(),
+                size: sd.size,
+                yanked: false,
+                metadata_url: .None,
+            })
+        }
+        if files.is_empty() {
+            fail uv.Error { message: "no compatible wheel or sdist in uv.lock for ${pkg.name}==${pkg.version}" }
+        }
+        if !dry_run {
+            let src_url = if pkg.source.is_empty() { ctx.index_url.clone() } else { pkg.source.clone() }
+            let _ = uv.install.install_package_files(
+                venv,
+                pkg.name.clone(),
+                pkg.version.clone(),
+                files,
+                true,
+                ctx.settings.cache_dir.clone(),
+                ctx.settings.offline,
+                src_url,
+            )?
         }
         installed_count += 1
     }
@@ -1551,27 +1561,14 @@ priv fn prepare_script_venv(
     uv.make_dir_all(envs_dir)?
     uv.venv.create_venv(env_root, py_path)?
     let venv = uv.venv.open_venv(env_root)?
-    let supported = uv.tags.supported_tags_host(venv.python_version)
     for rp in res.packages {
-        let best_idx: Option<u64> = .None
-        let best_rank: u64 = 0
-        for fi in 0..rp.files.len() {
-            let f = rp.files[fi].clone()
-            if !uv.tags.is_wheel_filename(f.filename) {
-                continue
-            }
-            if uv.tags.wheel_rank(f.filename, supported) is .Some(rank) {
-                if best_idx.is_none() || rank < best_rank {
-                    best_idx = .Some(fi)
-                    best_rank = rank
-                }
-            }
-        }
-        let .Some(idx) = best_idx else {
-            fail uv.Error { message: "no compatible wheel found for ${rp.name}==${rp.version}" }
-        }
-        let wheel_path = uv.index.download_file(rp.files[idx], ctx.settings.cache_dir, ctx.settings.offline)?
-        uv.install.install_wheel(venv, wheel_path, true)?
+        let _ = uv.install.install_resolved_package_with_index(
+            venv,
+            rp,
+            ctx.settings.cache_dir.clone(),
+            ctx.settings.offline,
+            ctx.index_url.clone(),
+        )?
     }
     uv.write_text_file(ready, "ok\n")?
     venv

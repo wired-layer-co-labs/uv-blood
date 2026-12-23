@@ -29,8 +29,9 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `src/project.blood` | `uv.project` | **Implemented** | `pyproject.toml` discovery, load, render, comment-preserving dependency/version edits. |
 | `src/lockfile.blood` | `uv.lockfile` | **Implemented** | `uv.lock` parser/renderer compatible with real `uv 0.13.6` lockfiles (revision 3–5, `source = { editable/registry/virtual/git/path }`, extras/markers/hashes). |
 | `src/venv.blood` | `uv.venv` | **Implemented** | Python discovery (`.python-version`, `UV_PYTHON`, `PATH`) and `python -m venv --without-pip`. |
-| `src/install.blood` | `uv.install` | **Implemented** | Wheel extraction (`.data/*`, shebang rewrite, `INSTALLER`/`REQUESTED`/`RECORD`), scan, safe uninstall with `__pycache__`/empty-dir cleanup. |
-| `src/resolver.blood` | `uv.resolver` | **Implemented** | Backtracking DFS dependency resolver with markers, extras, cycles, and topological ordering. |
+| `src/install.blood` | `uv.install` | **Implemented** | Wheel extraction (`.data/*`, shebang rewrite, `INSTALLER`/`REQUESTED`/`RECORD`), PEP 517 sdist-to-wheel fallback install, scan, safe uninstall with `__pycache__`/empty-dir cleanup. |
+| `src/source_build.blood` | `uv.source_build` | **Implemented** | Isolated PEP 517/518 sdist builder (tar.gz/zip extraction, `PKG-INFO`/static metadata, isolated build-backend venv, wheel caching). |
+| `src/resolver.blood` | `uv.resolver` | **Implemented** | Backtracking DFS dependency resolver with markers, extras, cycles, sdist-only candidate fallback, and topological ordering. |
 | `src/settings.blood` | `uv.settings` | **Implemented** | `UV_*` environment settings + flag overrides. |
 | `src/config.blood` | `uv.config` | **Implemented** | `uv.toml` / `[tool.uv]` config discovery (`--config-file`, `UV_CONFIG_FILE`, `--no-config`) with `CLI > env > config > defaults` precedence. |
 | `src/export_formats.blood` | `uv.export_formats` | **Implemented** | PEP 751 `pylock.toml` and CycloneDX 1.5 SBOM JSON lockfile exporters. |
@@ -87,7 +88,7 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | --- | --- | --- |
 | `uv pip compile` | **Partial** | Resolves input requirements (`-r`, positionals) via `uv.resolver`, emits pinned `requirements.txt` (`-o/--output-file`, `--no-header`, `--generate-hashes`, `--offline`). |
 | `uv pip sync` | **Partial** | Syncs target venv to match requirements file(s) (`-p/--python`, `--offline`, `--dry-run`). |
-| `uv pip install` | **Partial** | Resolves and installs wheels into target venv (`-r/--requirements`, `--no-deps`, `-p/--python`, `--offline`, `--dry-run`). Wheel-only. |
+| `uv pip install` | **Implemented** | Resolves and installs wheels and PEP 517 sdist-only packages into target venv (`-r/--requirements`, `--no-deps`, `-p/--python`, `--offline`, `--dry-run`). |
 | `uv pip uninstall` | **Implemented** | Removes installed distributions via `.dist-info/RECORD` (`-r/--requirements`, `-p/--python`, `--dry-run`); exits `0` with warning when absent. |
 | `uv pip freeze` | **Implemented** | Outputs `name==version` sorted list for target venv (`-p/--python`). |
 | `uv pip list` | **Implemented** | Outputs installed packages in `columns`, `freeze`, or `json` format (`--format`, `-p/--python`). |
@@ -171,7 +172,7 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 
 ## 4. Known Scope Boundaries & Behavioral Differences
 
-1. **Wheel-only resolution & installation:** `uv.resolver` selects only versions with a compatible prebuilt wheel; building C-extension source distributions via external PEP 517 backends is not supported (`uv build` builds pure-Python wheels and sdists natively).
+1. **Source distribution (PEP 517) builds:** `uv.resolver`, `uv.source_build`, and `uv.install` resolve and build sdist-only packages into cached wheels via isolated PEP 517/518 build environments across `add`, `lock`, `sync`, `pip install`, `pip sync`, `tool`, and PEP 723 `uv run`. Complex C/Rust extension sdists depend on host system compilers/headers being available.
 2. **Platform support:** `uv.tags` ranks Linux (`x86_64`, `aarch64`, `i686`, `manylinux*`, `musllinux*`), macOS (`arm64`, `x86_64`, `universal2`), and Windows (`win_amd64`, `win32`, `win_arm64`) wheel tags; venv execution and runtime paths target POSIX layouts primarily.
 3. **Index protocol:** `uv.index` supports PEP 691 JSON Simple API (`application/vnd.pypi.simple.v1+json`) with PEP 503 HTML fallback and PEP 658 `.metadata` sidecar verification; custom authenticated private index reads, `--find-links`, git/path/URL source builds, and `uv.toml` index configs are not yet fully wired.
 4. **Core METADATA subset:** `uv.metadata.DistMetadata` extracts dependency-resolution headers (`Name`, `Version`, `Requires-Python`, `Requires-Dist`, `Provides-Extra`); descriptive fields (`Summary`, `Author`, `License`, `Home-Page`, `Project-URL`) are not yet stored in `DistMetadata`.
