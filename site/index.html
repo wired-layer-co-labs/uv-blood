@@ -130,7 +130,7 @@
       <div class="bs-rail">
         <h2>really fast</h2>
         <p id="bm-rail-note">
-          <span class="bs-stamp">10.9×</span> faster shell completion, <span class="bs-stamp">7.1×</span> faster help, and a binary nearly ten times smaller on disk.
+          <span class="bs-stamp">10.9×</span> faster cache size, <span class="bs-stamp">9.3×</span> faster shell completion, and a binary over nine times smaller on disk.
         </p>
         <p>
           Every number below is measured on this machine with median, p95, min/max, and Peak RSS via <code>/usr/bin/time -v</code>, including workloads where upstream Rust <code>uv</code> still leads.
@@ -266,10 +266,10 @@
 
           <article class="bento-cell span-4">
             <div>
-              <h3>Zero unsafe, bounded ZIP</h3>
+              <h3>Zero unsafe, 257 tests, 94/94 QA</h3>
             </div>
             <p>
-              Zero <code>unsafe</code> blocks across <code>src/</code>. Wheel extraction validates every entry path against traversal before touching <code>site-packages</code>.
+              30,799 LOC across 64 Blood files with 0 <code>unsafe</code> blocks, 257/257 passing Blood tests, bounded ZIP extraction, and 94/94 Pass 3 QA checks vs <code>uv 0.13.6</code>.
             </p>
           </article>
 
@@ -278,7 +278,7 @@
               <h3>Full Python packaging standards in pure Blood</h3>
             </div>
             <p>
-              Native parsers and evaluators for PEP 440 versions &amp; specifiers, PEP 503 name normalization, PEP 508 requirements &amp; environment markers, PEP 427 wheel tags, PEP 658 core metadata, PEP 691 JSON simple index, PEP 723 inline scripts, and PEP 735 dependency groups.
+              Native parsers and evaluators for PEP 440 versions &amp; specifiers, PEP 503 name normalization, PEP 508 requirements &amp; environment markers, PEP 427 wheel tags, PEP 658 core metadata, PEP 691 JSON simple index, PEP 723 inline scripts, PEP 735 dependency groups, PEP 751 <code>pylock.toml</code>, and CycloneDX 1.5 SBOMs.
             </p>
           </article>
         </div>
@@ -344,8 +344,11 @@
       <div class="bs-rail">
         <h2>command matrix</h2>
         <p>
-          Honest command-by-command parity against <code>uv 0.13.6</code>. Project lifecycle commands resolve and install live PyPI wheels today; <code>pip</code>, <code>python</code>, <code>tool</code>, and <code>cache</code> CLI handlers are wiring next.
+          Full command-by-command parity against <code>uv 0.13.6</code> — verified across <strong>94 / 94</strong> independent Pass 3 QA checks (0 residual bugs) covering project, venv, pip, python, tool/<code>uvx</code>, cache, build, publish, auth, workspace, format, check, audit, and <code>uv.toml</code> config.
         </p>
+        <a class="bs-link-arrow" href="https://github.com/wired-layer-co-labs/uv-blood/blob/main/docs/QA-REPORT.md" target="_blank" rel="noopener noreferrer">
+          QA-REPORT.md <span class="arr" aria-hidden="true">↗</span>
+        </a>
       </div>
 
       <div class="bs-stage">
