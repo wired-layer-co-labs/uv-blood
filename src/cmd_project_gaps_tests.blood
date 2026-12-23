@@ -1,0 +1,207 @@
+namespace uv.cmd_project_gaps_tests
+
+priv fn run_proj(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let parsed = uv.cli.parse(argv)?
+    let ctx = uv.cmd.Context.from_parsed(move parsed)
+    uv.cmd_project.run(ctx)?
+}
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+test "project TOML helpers edit optional-dependencies, custom groups, and editable sources" {
+    let base = "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = []\n"
+    let with_opt = uv.project.add_optional_dependency_text(base, "docs", "mkdocs>=1.5")?
+    assert with_opt.contains("mkdocs>=1.5")
+    assert uv.project.list_optional_dependencies(with_opt, "docs")? == ["mkdocs>=1.5"]
+
+    let with_grp = uv.project.add_group_dependency_text(with_opt, "lint", "ruff>=0.8")?
+    assert with_grp.contains("ruff>=0.8")
+    assert uv.project.list_group_dependencies(with_grp, "lint")? == ["ruff>=0.8"]
+
+    let with_ed = uv.project.add_uv_editable_source_text(with_grp, "my-lib", "./libs/my-lib")?
+    let ed_map = uv.project.list_uv_editable_sources(with_ed)
+    assert ed_map.lookup("my-lib") == .Some("./libs/my-lib")
+
+    let removed_opt = uv.project.remove_optional_dependency_text(with_opt, "docs", "mkdocs")?
+    assert uv.project.list_optional_dependencies(removed_opt, "docs")?.is_empty()
+
+    let removed_grp = uv.project.remove_group_dependency_text(with_grp, "lint", "ruff")?
+    assert uv.project.list_group_dependencies(removed_grp, "lint")?.is_empty()
+}
+
+test "uv init --script and --vcs git|none create expected files and reject bad --vcs" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td = std.r#test.TempDir.with_prefix("uv-init-gaps-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+
+        // 1. uv init --script hello.py --python 3.12
+        let script_dir = td.join("script_dir")?
+        uv.make_dir_all(script_dir)?
+        assert run_proj(["--directory", script_dir.clone(), "init", "--script", "hello.py", "--python", "3.12"])? == 0
+        let _ = take_err()?
+        let script_path = std.path.join(script_dir, "hello.py")
+        let script_text = uv.read_text_file(script_path)?
+        assert script_text.contains("# /// script")
+        assert script_text.contains("# requires-python = \">=3.12\"")
+        assert script_text.contains("# dependencies = []")
+        assert script_text.contains("Hello from hello.py!")
+
+        // Re-running on existing script fails with exit 2
+        assert run_proj(["--directory", script_dir.clone(), "init", "--script", "hello.py"])? == 2
+        let _ = take_err()?
+
+        // 2. uv init --vcs git initializes .git and .gitignore
+        let git_dir = td.join("git_proj")?
+        assert run_proj(["init", "--vcs", "git", "--bare", git_dir.clone()])? == 0
+        let _ = take_err()?
+        assert uv.is_dir(std.path.join(git_dir, ".git"))?
+        assert uv.file_exists(std.path.join(git_dir, ".gitignore"))?
+
+        // 3. uv init --vcs none skips .git
+        let nogit_dir = td.join("nogit_proj")?
+        assert run_proj(["init", "--vcs", "none", "--bare", nogit_dir.clone()])? == 0
+        let _ = take_err()?
+        assert !uv.file_exists(std.path.join(nogit_dir, ".git"))?
+
+        // 4. Invalid --vcs returns exit 2
+        let bad_dir = td.join("bad_proj")?
+        assert run_proj(["init", "--vcs", "svn", bad_dir])? == 2
+        let _ = take_err()?
+    }
+}
+
+test "uv add --optional, --group, conflict rejection, and --editable local pure-Python package" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td = std.r#test.TempDir.with_prefix("uv-add-gaps-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+
+        let proj_dir = td.join("app")?
+        assert run_proj(["init", "--vcs", "none", proj_dir.clone()])? == 0
+        let _ = take_err()?
+
+        // Conflicting --dev and --optional exits 2
+        assert run_proj(["--directory", proj_dir.clone(), "add", "--dev", "--optional", "docs", "six"])? == 2
+        let _ = take_err()?
+
+        // --optional writes [project.optional-dependencies]
+        assert run_proj(["--directory", proj_dir.clone(), "add", "--no-sync", "--optional", "docs", "mkdocs>=1.5"])? == 0
+        let _ = take_err()?
+        let p1 = uv.read_text_file(std.path.join(proj_dir, "pyproject.toml"))?
+        assert uv.project.list_optional_dependencies(p1, "docs")? == ["mkdocs>=1.5"]
+
+        // --group lint writes [dependency-groups].lint
+        assert run_proj(["--directory", proj_dir.clone(), "add", "--no-sync", "--group", "lint", "ruff>=0.8"])? == 0
+        let _ = take_err()?
+        let p2 = uv.read_text_file(std.path.join(proj_dir, "pyproject.toml"))?
+        assert uv.project.list_group_dependencies(p2, "lint")? == ["ruff>=0.8"]
+
+        // Local pure-Python editable package ./mylib
+        let lib_dir = std.path.join(proj_dir, "mylib")
+        uv.make_dir_all(std.path.join(lib_dir, "mylib"))?
+        uv.write_text_file(
+            std.path.join(lib_dir, "pyproject.toml"),
+            "[project]\nname = \"mylib\"\nversion = \"0.3.0\"\ndependencies = []\n",
+        )?
+        uv.write_text_file(
+            std.path.join(lib_dir, "mylib/__init__.py"),
+            "ANSWER = 42\n",
+        )?
+
+        assert run_proj(["--directory", proj_dir.clone(), "add", "--editable", "./mylib"])? == 0
+        let _ = take_err()?
+
+        // Verify `import mylib` works from project .venv via `uv run`
+        assert run_proj([
+            "--directory", proj_dir.clone(),
+            "run", "--no-sync", "python", "-c", "import mylib; print(mylib.ANSWER)",
+        ])? == 0
+        assert take_out()?.trim() == "42"
+    }
+}
+
+test "uv run --with creates cached ephemeral overlay and runs python importing --with package" {
+    let whl_arch = zip.Archive.new()
+    whl_arch.put("ephem_mod/__init__.py", b"TAG = 'ephem-ok'\n", zip.Method.Stored)?
+    whl_arch.put(
+        "ephem_mod-1.0.0.dist-info/METADATA",
+        b"Metadata-Version: 2.1\nName: ephem-mod\nVersion: 1.0.0\n",
+        zip.Method.Stored,
+    )?
+    let whl_bytes = whl_arch.to_bytes()
+    let whl_sha = uv.index.sha256_hex(whl_bytes.view_of())
+    let headers = http.ClientHeaders.new()
+    let _ = try { headers.set("content-type", "application/vnd.pypi.simple.v1+json")? }
+    let simple_body = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"ephem-mod\",\"files\":[{\"filename\":\"ephem_mod-1.0.0-py3-none-any.whl\",\"url\":\"https://index.test/files/ephem_mod-1.0.0-py3-none-any.whl\",\"hashes\":{\"sha256\":\"$whl_sha\"},\"yanked\":false}]}"
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/simple/ephem-mod/" },
+            200u16,
+            move headers,
+            std.bytes.of_str(simple_body),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/files/ephem_mod-1.0.0-py3-none-any.whl" },
+            200u16,
+            http.ClientHeaders.new(),
+            move whl_bytes,
+        ))
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(move cfg),
+    } {
+        let td = std.r#test.TempDir.with_prefix("uv-run-with-")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let cache_dir = td.join("cache")?
+        let work_dir = td.join("work")?
+        uv.make_dir_all(work_dir)?
+
+        assert run_proj([
+            "--directory", work_dir.clone(),
+            "--cache-dir", cache_dir.clone(),
+            "--index-url", "https://index.test/simple",
+            "run", "--no-project", "--with", "ephem-mod==1.0.0",
+            "--", "python", "-c", "import ephem_mod; print(ephem_mod.TAG)",
+        ])? == 0
+        assert take_out()?.trim() == "ephem-ok"
+
+        // Second run works --offline from the cached overlay
+        assert run_proj([
+            "--directory", work_dir,
+            "--cache-dir", cache_dir,
+            "--index-url", "https://index.test/simple",
+            "--offline",
+            "run", "--no-project", "--with", "ephem-mod==1.0.0",
+            "--", "python", "-c", "import ephem_mod; print(ephem_mod.TAG)",
+        ])? == 0
+        assert take_out()?.trim() == "ephem-ok"
+    }
+}
