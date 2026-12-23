@@ -465,33 +465,23 @@ test "audit error paths: missing project/lock, offline, invalid format, no packa
             "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
         )?
         let no_lock_ctx = ctx_for(["--directory", "/work/nolock", "audit"])?
-        let no_lock_err: str = try {
-            let _ = uv.cmd_audit.run(no_lock_ctx)?
-            ""
-        } catch {
-            uv.Error { message } => message,
-        }
+        assert uv.cmd_audit.run(no_lock_ctx)? == 2u8
+        let no_lock_err = take_err()?
+        assert no_lock_err.contains("error: unable to find lockfile")
         assert no_lock_err.contains("uv.lock")
         assert no_lock_err.contains("uv lock")
 
         let frozen_ctx = ctx_for(["--directory", "/work/nolock", "audit", "--frozen"])?
-        let frozen_err: str = try {
-            let _ = uv.cmd_audit.run(frozen_ctx)?
-            ""
-        } catch {
-            uv.Error { message } => message,
-        }
+        assert uv.cmd_audit.run(frozen_ctx)? == 2u8
+        let frozen_err = take_err()?
+        assert frozen_err.contains("error: unable to find lockfile")
         assert frozen_err.contains("--frozen/--locked")
 
         write_project("/work/app", two_package_lock())?
         let offline_ctx = ctx_for(["--directory", "/work/app", "--offline", "audit"])?
-        let offline_err: str = try {
-            let _ = uv.cmd_audit.run(offline_ctx)?
-            ""
-        } catch {
-            uv.Error { message } => message,
-        }
-        assert offline_err.contains("offline mode")
+        assert uv.cmd_audit.run(offline_ctx)? == 2u8
+        let offline_err = take_err()?
+        assert offline_err.trim() == "error: Auditing requires network access and cannot be performed in offline mode"
         assert http.ClientStubCtrl.request_count() == 0u64
 
         let bad_format_ctx = ctx_for(["--directory", "/work/app", "audit", "--output-format", "xml"])?

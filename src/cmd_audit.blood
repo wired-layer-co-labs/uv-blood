@@ -826,16 +826,16 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         return uv.cmd.fail_usage("unsupported service format '$service_format' (expected `osv`)")
     }
     if ctx.settings.offline || ctx.args.has_option("--offline") {
-        fail uv.Error { message: "Auditing requires network access and cannot be performed in offline mode" }
+        return uv.cmd.fail_usage("Auditing requires network access and cannot be performed in offline mode")
     }
 
     let lock_path: str = std.path.join(proj.root, "uv.lock")
     let frozen = ctx.settings.frozen || ctx.args.has_option("--frozen") || ctx.args.has_option("--locked")
     if !uv.file_exists(lock_path.clone())? {
         if frozen {
-            fail uv.Error { message: "unable to find lockfile at `$lock_path` under --frozen/--locked" }
+            return uv.cmd.fail_usage("unable to find lockfile at `$lock_path` under --frozen/--locked")
         } else {
-            fail uv.Error { message: "unable to find lockfile at `$lock_path`; run `uv lock` first" }
+            return uv.cmd.fail_usage("unable to find lockfile at `$lock_path`; run `uv lock` first")
         }
     }
     let lock_text: str = uv.read_text_file(lock_path)?

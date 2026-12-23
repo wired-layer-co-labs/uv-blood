@@ -119,7 +119,53 @@ test "run discovers ty on PATH when the project has no venv" {
     }
 }
 
-test "run reports missing ty clearly and returns 1" {
+test "cached ty tool environment helpers compute paths and newest env" {
+    assert uv.cmd_check.ty_tools_root("/cache") == "/cache/tools-venvs"
+    assert uv.cmd_check.ty_env_root("/cache", "1.5.0") == "/cache/tools-venvs/ty-1.5.0"
+    assert uv.cmd_check.ty_bin_path("/cache/tools-venvs/ty-1.5.0") == "/cache/tools-venvs/ty-1.5.0/bin/ty"
+    assert uv.cmd_check.ty_ready_marker("/cache/tools-venvs/ty-1.5.0") == "/cache/tools-venvs/ty-1.5.0/.uv-check-ready"
+
+    let metadata = uv.metadata.DistMetadata {
+        name: "ty".clone(),
+        version: "1.5.0".clone(),
+        requires_python: Option.None,
+        requires_dist: [],
+        provides_extras: [],
+    }
+    let files: Vec<uv.index.FileEntry> = []
+    let deps: Vec<str> = []
+    let resolved = uv.resolver.ResolvedPackage {
+        name: "ty".clone(),
+        version: "1.5.0".clone(),
+        metadata,
+        dependencies: deps,
+        files,
+    }
+    let packages: Vec<uv.resolver.ResolvedPackage> = [resolved]
+    let res = uv.resolver.Resolution { packages }
+    assert uv.cmd_check.ty_version_from_resolution(res) == Option.Some("1.5.0")
+
+    let empty_packages: Vec<uv.resolver.ResolvedPackage> = []
+    let empty_res = uv.resolver.Resolution { packages: empty_packages }
+    assert uv.cmd_check.ty_version_from_resolution(empty_res) is Option.None
+
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv_check_cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache: str = std.r#test.TempDir.path(td)
+        let old_env = uv.cmd_check.ty_env_root(cache.clone(), "0.0.1")
+        let new_env = uv.cmd_check.ty_env_root(cache.clone(), "1.5.0")
+        uv.make_dir_all(std.path.join(old_env.clone(), "bin"))?
+        uv.write_text_file(uv.cmd_check.ty_ready_marker(old_env.clone()), "ok\n")?
+        uv.make_dir_all(std.path.join(new_env.clone(), "bin"))?
+        uv.write_text_file(uv.cmd_check.ty_ready_marker(new_env.clone()), "ok\n")?
+        std.sys.write_text(uv.cmd_check.ty_bin_path(old_env), "#!/bin/sh\n")?
+        std.sys.write_text(uv.cmd_check.ty_bin_path(new_env), "#!/bin/sh\n")?
+        assert uv.cmd_check.find_cached_ty_env(cache)? == Option.Some(new_env)
+    }
+}
+
+test "run fails clearly when ty is missing and offline without cached env" {
     provide {
         std.sys.Env.Test,
         std.sys.SystemFs,
@@ -132,20 +178,63 @@ test "run reports missing ty clearly and returns 1" {
         let root: str = std.r#test.TempDir.path(td)
         let project_root: str = std.path.join(root, "project")
         let empty_path: str = std.path.join(root, "empty")
-        std.sys.Fs.make_dir_all(project_root)?
-        std.sys.Fs.make_dir_all(empty_path)?
+        let cache_dir: str = std.path.join(root, "cache")
+        std.sys.Fs.make_dir_all(project_root.clone())?
+        std.sys.Fs.make_dir_all(empty_path.clone())?
         uv.write_text_file(
-            std.path.join(project_root, "pyproject.toml"),
+            std.path.join(project_root.clone(), "pyproject.toml"),
             "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
         )?
         std.sys.Env.Test.set("PATH", empty_path)
-
-        let ctx = ctx_for(["--directory", project_root, "check"])?
-        assert uv.cmd_check.run(ctx)? == 1u8
+        let ctx = ctx_for(["--directory", project_root, "--cache-dir", cache_dir, "--offline", "check"])?
+        let err_msg: str = try {
+            let _ = uv.cmd_check.run(ctx)?
+            ""
+        } catch {
+            uv.Error { message } => message,
+        }
+        assert err_msg.contains("`ty` is not available offline")
+        assert err_msg.contains("tools-venvs")
         assert take_out()?.is_empty()
-        let err = take_err()?
-        assert err.contains("`ty` is not installed")
-        assert err.contains("uv tool install ty")
+        let _ = take_err()?
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "run reuses cached ty tool environment when ty is not on PATH" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv_check_cached")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let project_root: str = std.path.join(root.clone(), "project")
+        let empty_path: str = std.path.join(root.clone(), "empty")
+        let cache_dir: str = std.path.join(root.clone(), "cache")
+        std.sys.Fs.make_dir_all(project_root.clone())?
+        std.sys.Fs.make_dir_all(empty_path.clone())?
+        uv.write_text_file(
+            std.path.join(project_root.clone(), "pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )?
+        let env_root = uv.cmd_check.ty_env_root(cache_dir.clone(), "9.9.9")
+        std.sys.Fs.make_dir_all(std.path.join(env_root.clone(), "bin"))?
+        uv.write_text_file(uv.cmd_check.ty_ready_marker(env_root.clone()), "ok\n")?
+        write_executable(
+            uv.cmd_check.ty_bin_path(env_root),
+            "#!/bin/sh\necho \"cached-ty:$@\"\nexit 0\n",
+        )?
+        std.sys.Env.Test.set("PATH", empty_path)
+
+        let ctx = ctx_for(["--directory", project_root, "--cache-dir", cache_dir, "--offline", "check"])?
+        assert uv.cmd_check.run(ctx)? == 0u8
+        assert take_out()? == "cached-ty:check\n"
+        let _ = take_err()?
+        assert http.ClientStubCtrl.request_count() == 0u64
     }
 }
 
