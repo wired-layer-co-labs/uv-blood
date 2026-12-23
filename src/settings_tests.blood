@@ -1,0 +1,106 @@
+namespace uv.settings_tests
+
+test "parse_bool accepts truthy values case-insensitively" {
+    assert uv.settings.parse_bool("1")
+    assert uv.settings.parse_bool("true")
+    assert uv.settings.parse_bool("TRUE")
+    assert uv.settings.parse_bool("Yes")
+    assert uv.settings.parse_bool("ON")
+    assert uv.settings.parse_bool("  true  ")
+}
+
+test "parse_bool rejects other values" {
+    assert !uv.settings.parse_bool("")
+    assert !uv.settings.parse_bool("0")
+    assert !uv.settings.parse_bool("false")
+    assert !uv.settings.parse_bool("no")
+    assert !uv.settings.parse_bool("off")
+    assert !uv.settings.parse_bool("maybe")
+}
+
+test "default_settings reads UV_* environment variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("UV_CACHE_DIR", "/tmp/uv-cache")
+        std.sys.Env.Test.set("UV_OFFLINE", "yes")
+        std.sys.Env.Test.set("UV_NO_CACHE", "1")
+        std.sys.Env.Test.set("UV_PROJECT", "/tmp/project")
+        std.sys.Env.Test.set("UV_WORKING_DIR", "/tmp/work")
+        std.sys.Env.Test.set("UV_PYTHON", "3.12")
+        std.sys.Env.Test.set("UV_FROZEN", "TRUE")
+        std.sys.Env.Test.set("UV_NO_CONFIG", "on")
+        let s = uv.settings.default_settings()
+        assert s.cache_dir == "/tmp/uv-cache"
+        assert s.offline
+        assert s.no_cache
+        assert !s.quiet
+        assert !s.verbose
+        assert s.project is .Some("/tmp/project")
+        assert s.directory is .Some("/tmp/work")
+        assert s.python is .Some("3.12")
+        assert s.frozen
+        assert s.no_config
+    }
+}
+
+test "default_settings treats unset and falsy variables as defaults" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("UV_OFFLINE", "off")
+        std.sys.Env.Test.set("UV_NO_CACHE", "0")
+        std.sys.Env.Test.set("UV_PROJECT", "")
+        std.sys.Env.Test.set("UV_PYTHON", "")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let s = uv.settings.default_settings()
+        assert !s.offline
+        assert !s.no_cache
+        assert !s.frozen
+        assert !s.no_config
+        assert s.project is .None
+        assert s.python is .None
+        assert s.directory is .None
+        assert s.cache_dir == "/home/tester/.cache/uv"
+    }
+}
+
+test "default_settings cache dir honors XDG_CACHE_HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/home/tester/.cache")
+        let s = uv.settings.default_settings()
+        assert s.cache_dir == "/home/tester/.cache/uv"
+    }
+}
+
+test "with_flag helpers override fields" {
+    let base = uv.settings.Settings {
+        cache_dir: "/cache",
+        offline: false,
+        no_cache: false,
+        quiet: false,
+        verbose: false,
+        project: .None,
+        directory: .None,
+        python: .None,
+        frozen: false,
+        no_config: false,
+    }
+    let s = base
+        .with_flag_cache_dir("/other")
+        .with_flag_offline(true)
+        .with_flag_no_cache(true)
+        .with_flag_quiet(true)
+        .with_flag_verbose(true)
+        .with_flag_project(.Some("/p"))
+        .with_flag_directory(.Some("/d"))
+        .with_flag_python(.Some("3.11"))
+        .with_flag_frozen(true)
+        .with_flag_no_config(true)
+    assert s.cache_dir == "/other"
+    assert s.offline
+    assert s.no_cache
+    assert s.quiet
+    assert s.verbose
+    assert s.project is .Some("/p")
+    assert s.directory is .Some("/d")
+    assert s.python is .Some("3.11")
+    assert s.frozen
+    assert s.no_config
+}

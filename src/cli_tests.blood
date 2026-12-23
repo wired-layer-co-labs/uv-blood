@@ -1,0 +1,397 @@
+namespace uv.cli_tests
+
+priv fn parse_fails(argv: Vec<str>) -> bool {
+    try { let p = uv.cli.parse(argv)?; false } catch { uv.Error { .. } => true }
+}
+
+test "global flags before and after the command" {
+    let p = uv.cli.parse(["--offline", "add", "requests", "--no-cache", "-q", "-v"])?
+    assert p.command == "add"
+    assert p.subcommand is .None
+    assert p.globals.offline
+    assert p.globals.no_cache
+    assert p.globals.quiet
+    assert p.globals.verbose
+    assert p.positionals.len() == 1
+    assert p.positionals[0] == "requests"
+    assert p.has_option("--offline")
+    assert p.has_option("--no-cache")
+    assert p.has_option("--quiet")
+    assert p.has_option("--verbose")
+    assert p.unknown.len() == 0
+    assert p.options.len() == 4
+}
+
+test "global flags with values before and after the subcommand" {
+    let p = uv.cli.parse([
+        "--cache-dir", "/tmp/c",
+        "--project=/p",
+        "--directory", "/d",
+        "-p", "3.12",
+        "--color=never",
+        "lock",
+        "--frozen",
+        "--no-config",
+        "--no-progress",
+    ])?
+    assert p.command == "lock"
+    assert p.globals.cache_dir is .Some("/tmp/c")
+    assert p.globals.project is .Some("/p")
+    assert p.globals.directory is .Some("/d")
+    assert p.globals.python is .Some("3.12")
+    assert p.globals.color is .Some("never")
+    assert p.globals.frozen
+    assert p.globals.no_config
+    assert p.globals.no_progress
+    assert p.unknown.len() == 0
+}
+
+test "managed python global flags" {
+    let p = uv.cli.parse([
+        "sync",
+        "--managed-python",
+        "--no-managed-python",
+        "--no-python-downloads",
+    ])?
+    assert p.command == "sync"
+    assert p.globals.managed_python
+    assert p.globals.no_managed_python
+    assert p.globals.no_python_downloads
+    assert !p.globals.offline
+    assert p.unknown.len() == 0
+}
+
+test "-- terminates flag parsing" {
+    let p = uv.cli.parse(["run", "script.py", "--", "--offline", "-v", "arg"])?
+    assert p.command == "run"
+    assert p.positionals.len() == 4
+    assert p.positionals[0] == "script.py"
+    assert p.positionals[1] == "--offline"
+    assert p.positionals[2] == "-v"
+    assert p.positionals[3] == "arg"
+    assert !p.globals.offline
+    assert !p.globals.verbose
+    assert p.options.len() == 0
+    assert p.unknown.len() == 0
+}
+
+test "equals form and separated value options" {
+    let p = uv.cli.parse([
+        "add",
+        "--group=dev",
+        "--bounds",
+        ">=1",
+        "--requirements=req.txt",
+        "requests",
+    ])?
+    assert p.command == "add"
+    assert p.option_value("--group") is .Some("dev")
+    assert p.option_value("--bounds") is .Some(">=1")
+    assert p.option_value("--requirements") is .Some("req.txt")
+    assert p.positionals.len() == 1
+    assert p.positionals[0] == "requests"
+    assert p.unknown.len() == 0
+}
+
+test "short boolean flags and help/version" {
+    let p = uv.cli.parse(["-v", "-q", "run", "x.py"])?
+    assert p.command == "run"
+    assert p.globals.verbose
+    assert p.globals.quiet
+    assert p.positionals[0] == "x.py"
+
+    let h = uv.cli.parse(["--help"])?
+    assert h.help
+    assert !h.version
+    assert h.command == "help"
+    assert h.positionals.len() == 0
+
+    let h2 = uv.cli.parse(["-h", "add"])?
+    assert h2.help
+    assert h2.command == "add"
+    assert h2.positionals.len() == 0
+
+    let v = uv.cli.parse(["--version"])?
+    assert v.version
+    assert !v.help
+    assert v.command == "version"
+
+    let v2 = uv.cli.parse(["-V"])?
+    assert v2.version
+    assert v2.command == "version"
+}
+
+test "short value flag -p" {
+    let p = uv.cli.parse(["-p", "3.11", "venv", ".venv"])?
+    assert p.command == "venv"
+    assert p.globals.python is .Some("3.11")
+    assert p.positionals.len() == 1
+    assert p.positionals[0] == ".venv"
+    assert p.unknown.len() == 0
+}
+
+test "missing command and missing values fail" {
+    assert parse_fails([])
+    assert parse_fails(["--offline"])
+    assert parse_fails(["--python"])
+    assert parse_fails(["--python", "--offline"])
+    assert parse_fails(["run", "--with"])
+    assert parse_fails(["tool", "run", "--from", "--verbose"])
+}
+
+test "pip compile with flags" {
+    let p = uv.cli.parse([
+        "pip",
+        "compile",
+        "requirements.in",
+        "--extra",
+        "foo",
+        "--output-file=out.txt",
+        "--generate-hashes",
+        "--python",
+        "3.12",
+        "-c",
+        "constraints.txt",
+        "-P",
+        "bar==1.0",
+    ])?
+    assert p.command == "pip"
+    assert p.subcommand is .Some("compile")
+    assert p.positionals.len() == 1
+    assert p.positionals[0] == "requirements.in"
+    assert p.globals.python is .Some("3.12")
+    assert p.option_value("--extra") is .Some("foo")
+    assert p.option_value("--output-file") is .Some("out.txt")
+    assert p.option_value("--constraints") is .Some("constraints.txt")
+    assert p.option_value("--upgrade-package") is .Some("bar==1.0")
+    assert p.has_option("--generate-hashes")
+    assert p.unknown.len() == 0
+}
+
+test "tool run with --from" {
+    let p = uv.cli.parse([
+        "tool",
+        "run",
+        "--from",
+        "ruff==0.5",
+        "ruff",
+        "check",
+        ".",
+    ])?
+    assert p.command == "tool"
+    assert p.subcommand is .Some("run")
+    assert p.option_value("--from") is .Some("ruff==0.5")
+    assert p.positionals.len() == 3
+    assert p.positionals[0] == "ruff"
+    assert p.positionals[1] == "check"
+    assert p.positionals[2] == "."
+    assert p.unknown.len() == 0
+}
+
+test "tool install flags after subcommand" {
+    let p = uv.cli.parse([
+        "tool",
+        "install",
+        "--python",
+        "3.12",
+        "--force",
+        "--with",
+        "rich",
+        "ruff",
+    ])?
+    assert p.command == "tool"
+    assert p.subcommand is .Some("install")
+    assert p.globals.python is .Some("3.12")
+    assert p.has_option("--force")
+    assert p.option_value("--with") is .Some("rich")
+    assert p.positionals.len() == 1
+    assert p.positionals[0] == "ruff"
+    assert p.unknown.len() == 0
+}
+
+test "python pin and find" {
+    let p = uv.cli.parse(["python", "pin", "3.12", "--global"])?
+    assert p.command == "python"
+    assert p.subcommand is .Some("pin")
+    assert p.positionals.len() == 1
+    assert p.positionals[0] == "3.12"
+    assert p.has_option("--global")
+    assert p.unknown.len() == 0
+
+    let f = uv.cli.parse(["python", "find", "--python", "3.12"])?
+    assert f.command == "python"
+    assert f.subcommand is .Some("find")
+    assert f.globals.python is .Some("3.12")
+    assert f.positionals.len() == 0
+    assert f.unknown.len() == 0
+}
+
+test "repeated flags keep every value in order" {
+    let p = uv.cli.parse(["run", "--with", "a", "--with=b", "--with", "c", "x.py"])?
+    let values = p.option_values("--with")
+    assert values.len() == 3
+    assert values[0] == "a"
+    assert values[1] == "b"
+    assert values[2] == "c"
+    assert p.option_value("--with") is .Some("c")
+    assert p.options.len() == 3
+    assert p.unknown.len() == 0
+}
+
+test "unknown options parse into options and unknown" {
+    let p = uv.cli.parse(["run", "--totally-unknown", "x", "--weird=val"])?
+    assert p.command == "run"
+    assert p.positionals.len() == 1
+    assert p.positionals[0] == "x"
+    assert p.options.len() == 2
+    assert p.unknown.len() == 2
+    assert p.unknown[0] == "--totally-unknown"
+    assert p.unknown[1] == "--weird"
+    assert p.option_value("--weird") is .Some("val")
+    assert p.has_option("--totally-unknown")
+}
+
+test "short value flags separated, attached, and with equals" {
+    let p = uv.cli.parse([
+        "pip",
+        "install",
+        "-r",
+        "reqs.txt",
+        "-e=./pkg",
+        "-r",
+        "more.txt",
+        "requests",
+    ])?
+    assert p.command == "pip"
+    assert p.subcommand is .Some("install")
+    assert p.option_value("--requirements") is .Some("more.txt")
+    let reqs = p.option_values("--requirements")
+    assert reqs.len() == 2
+    assert reqs[0] == "reqs.txt"
+    assert reqs[1] == "more.txt"
+    assert p.option_value("--editable") is .Some("./pkg")
+    assert p.has_option("-r")
+    assert p.has_option("--requirements")
+    assert p.positionals[0] == "requests"
+    assert p.unknown.len() == 0
+
+    let attached = uv.cli.parse(["pip", "install", "-rreqs.txt"])?
+    assert attached.option_value("--requirements") is .Some("reqs.txt")
+    assert attached.unknown.len() == 0
+}
+
+test "color flags" {
+    let p = uv.cli.parse(["run", "--color", "always", "x.py"])?
+    assert p.globals.color is .Some("always")
+    let q = uv.cli.parse(["run", "--no-color", "x.py"])?
+    assert q.globals.color is .Some("never")
+}
+
+test "venv positional and prompt" {
+    let p = uv.cli.parse(["venv", "-p", "3.11", "--prompt", ".venv", "--clear", ".venv"])?
+    assert p.command == "venv"
+    assert p.globals.python is .Some("3.11")
+    assert p.option_value("--prompt") is .Some(".venv")
+    assert p.has_option("--clear")
+    assert p.positionals.len() == 1
+    assert p.positionals[0] == ".venv"
+    assert p.unknown.len() == 0
+}
+
+test "single dash is a positional" {
+    let p = uv.cli.parse(["run", "-"])?
+    assert p.command == "run"
+    assert p.positionals.len() == 1
+    assert p.positionals[0] == "-"
+    assert p.unknown.len() == 0
+}
+
+test "command specs and value-option lookup" {
+    let specs = uv.cli.command_specs()
+    assert specs.len() == 24
+    let names = uv.cli.command_names()
+    assert names.len() == 24
+    assert names[0] == "auth"
+    assert names[23] == "help"
+    assert uv.cli.is_known_command("pip")
+    assert uv.cli.is_known_command("generate-shell-completion")
+    assert !uv.cli.is_known_command("bogus")
+    assert uv.cli.is_subcommand("python", "pin")
+    assert uv.cli.is_subcommand("tool", "run")
+    assert uv.cli.is_subcommand("pip", "compile")
+    assert uv.cli.is_subcommand("cache", "clean")
+    assert uv.cli.is_subcommand("self", "version")
+    assert uv.cli.is_subcommand("workspace", "metadata")
+    assert !uv.cli.is_subcommand("run", "pin")
+    assert uv.cli.is_value_option("run", .None, "--with")
+    assert uv.cli.is_value_option("run", .None, "--python")
+    assert uv.cli.is_value_option("run", .None, "-v") == false
+    assert uv.cli.is_value_option("pip", .Some("compile"), "--output-file")
+    assert uv.cli.is_value_option("pip", .Some("compile"), "-o")
+    assert uv.cli.is_value_option("pip", .Some("install"), "-r")
+    assert uv.cli.is_value_option("tool", .Some("run"), "--from")
+    assert uv.cli.is_value_option("add", .None, "--cache-dir")
+    assert !uv.cli.is_value_option("add", .None, "--offline")
+    assert !uv.cli.is_value_option("add", .None, "--no-cache")
+    assert !uv.cli.is_value_option("tool", .Some("run"), "--force")
+    assert !uv.cli.is_value_option("run", .None, "--totally-unknown")
+    assert uv.cli.is_known_flag("pip", .Some("compile"), "--generate-hashes")
+    assert !uv.cli.is_known_flag("run", .None, "--totally-unknown")
+    let spec = uv.cli.command_spec("tool")
+    match spec {
+        .Some(s) => {
+            assert s.name == "tool"
+            assert s.subcommands.len() == 7
+        },
+        .None => assert false,
+    }
+    assert uv.cli.command_spec("bogus") is .None
+}
+
+test "canonical flag names" {
+    assert uv.cli.canonical_flag_name("run", .None, "-q") == "--quiet"
+    assert uv.cli.canonical_flag_name("pip", .Some("compile"), "-o") == "--output-file"
+    assert uv.cli.canonical_flag_name("pip", .Some("compile"), "-c") == "--constraints"
+    assert uv.cli.canonical_flag_name("run", .None, "--weird") == "--weird"
+}
+
+test "help text for root and every command" {
+    let root = uv.cli.help_text(true, "")
+    assert root.contains("Usage: uv [OPTIONS] <COMMAND>")
+    assert root.contains("Global options:")
+    assert root.contains("pip")
+    for name in uv.cli.command_names() {
+        let h = uv.cli.help_text(false, name)
+        assert h.contains("Usage: uv ")
+    }
+    let pip_help = uv.cli.help_text(false, "pip")
+    assert pip_help.contains("compile")
+    assert pip_help.contains("install")
+    let python_help = uv.cli.help_text(false, "python")
+    assert python_help.contains("pin")
+    let tool_help = uv.cli.help_text(false, "tool")
+    assert tool_help.contains("run")
+    let bad = uv.cli.help_text(false, "bogus")
+    assert bad.contains("unrecognized")
+    let root_again = uv.cli.help_text(false, "")
+    assert root_again.contains("Usage: uv [OPTIONS] <COMMAND>")
+}
+
+test "default GlobalOptions is empty" {
+    let g = uv.cli.GlobalOptions.default()
+    assert g.cache_dir is .None
+    assert g.offline == false
+    assert g.no_cache == false
+    assert g.quiet == false
+    assert g.verbose == false
+    assert g.project is .None
+    assert g.directory is .None
+    assert g.python is .None
+    assert g.frozen == false
+    assert g.no_config == false
+    assert g.no_progress == false
+    assert g.color is .None
+    assert g.managed_python == false
+    assert g.no_managed_python == false
+    assert g.no_python_downloads == false
+}
