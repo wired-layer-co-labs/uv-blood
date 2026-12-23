@@ -1,0 +1,620 @@
+/// pyproject.toml discovery, PEP 621 parsing, and comment-preserving edits.
+namespace uv.project;
+
+pub struct Project {
+    pub root: str,
+    pub pyproject_path: str,
+    pub name: str,
+    pub version: str,
+    pub description: str,
+    pub requires_python: Option<str>,
+    pub dependencies: Vec<str>,
+    pub dev_dependencies: Vec<str>,
+}
+
+// ── Name normalization / requirement helpers ───────────────────────────────────────────────
+
+// Local PEP 503 name normalizer; kept private so this module builds while uv.pep508 lands.
+priv fn normalize_package_name(name: str) -> str {
+    let b: [u8] = name
+    let out: str = ""
+    let pending_sep: bool = false
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let lower: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lower == '-' || lower == '_' || lower == '.' {
+            if out.len() > 0 && !pending_sep { pending_sep = true }
+        } else {
+            if pending_sep {
+                out.push_byte('-')
+                pending_sep = false
+            }
+            out.push_byte(lower)
+        }
+    }
+    out
+}
+
+priv fn is_name_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_name_char(c: u8) -> bool {
+    is_name_start(c) || c == '-' || c == '_' || c == '.'
+}
+
+/// Extract and normalize the distribution name from a PEP 508-style requirement string.
+priv fn requirement_package_name(requirement: str) -> str fails { uv.Error } {
+    let b: [u8] = requirement
+    let i: u64 = 0u64
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+    if i >= b.len() {
+        fail uv.Error { message: "empty requirement" }
+    }
+    if !is_name_start(b[i]) {
+        fail uv.Error { message: "invalid requirement '$requirement': name must start with an alphanumeric character" }
+    }
+    let start: u64 = i
+    while i < b.len() && is_name_char(b[i]) { i += 1u64 }
+    let raw: str = requirement[start..i].clone()
+    normalize_package_name(raw)
+}
+
+priv fn dependency_matches(requirement: str, package: str) -> bool {
+    let found: str = requirement_package_name(requirement) ?? ""
+    found.len() > 0 && found == normalize_package_name(package)
+}
+
+priv fn find_dependency_index(deps: Vec<str>, package: str) -> Option<u64> {
+    let target: str = normalize_package_name(package)
+    for i in 0..deps.len() {
+        let name: str = requirement_package_name(deps[i]) ?? ""
+        if name.len() > 0 && name == target { return .Some(i) }
+    }
+    .None
+}
+
+// ── TOML parsing / error conversion helpers ─────────────────────────────────────────────────
+
+priv fn parse_toml(text: str) -> toml.Value fails { uv.Error } {
+    try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail uv.Error { message: "invalid TOML at line $line, column $col: $msg" },
+    }
+}
+
+priv fn try_parse_toml(text: str) -> Option<toml.Value> {
+    try {
+        .Some(toml.parse(text)?)
+    } catch {
+        toml.Error { .. } => .None,
+    }
+}
+
+priv fn parse_cst(text: str) -> toml.CstDoc fails { uv.Error } {
+    try {
+        toml.parse_cst_bytes_with(text, .V1_1)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail uv.Error { message: "invalid TOML at line $line, column $col: $msg" },
+    }
+}
+
+priv fn set_string_edit(text: str, path: str, value: str) -> str fails { uv.Error } {
+    try {
+        toml.set_string_with(text, path, value, .V1_1)?
+    } catch {
+        toml.EditError.Parse { error: e } => fail uv.Error { message: "invalid TOML edit: ${e.msg}" },
+        toml.EditError.Conflict { path: p, msg } => fail uv.Error { message: "cannot edit $p: $msg" },
+        toml.EditError.NotFound { path: p } => fail uv.Error { message: "cannot edit $p: key not found" },
+    }
+}
+
+priv fn set_value_edit(text: str, path: str, raw_value: str) -> str fails { uv.Error } {
+    try {
+        toml.set_value_with(text, path, raw_value, .V1_1)?
+    } catch {
+        toml.EditError.Parse { error: e } => fail uv.Error { message: "invalid TOML edit: ${e.msg}" },
+        toml.EditError.Conflict { path: p, msg } => fail uv.Error { message: "cannot edit $p: $msg" },
+        toml.EditError.NotFound { path: p } => fail uv.Error { message: "cannot edit $p: key not found" },
+    }
+}
+
+priv fn delete_path_edit(text: str, path: str) -> str fails { uv.Error } {
+    try {
+        toml.delete_path_with(text, path, false, .V1_1)?
+    } catch {
+        toml.EditError.Parse { error: e } => fail uv.Error { message: "invalid TOML edit: ${e.msg}" },
+        toml.EditError.Conflict { path: p, msg } => fail uv.Error { message: "cannot edit $p: $msg" },
+        toml.EditError.NotFound { path: p } => fail uv.Error { message: "cannot edit $p: key not found" },
+    }
+}
+
+// ── Project discovery / loading ─────────────────────────────────────────────────────────────
+
+pub fn find_project(start: str) -> Option<Project> needs { std.sys.Fs } fails { uv.Error } {
+    let cur: str = std.path.normalize(start)
+    loop {
+        let candidate: str = std.path.join(cur, "pyproject.toml")
+        if uv.file_exists(candidate)? {
+            return .Some(load_project(cur)?)
+        }
+        if cur == "/" || cur == "." { return .None }
+        let parent: str = std.path.parent(cur) ?? ""
+        if parent.len() > 0 {
+            cur = parent
+        } else {
+            cur = "."
+        }
+    }
+}
+
+pub fn load_project(root: str) -> Project needs { std.sys.Fs } fails { uv.Error } {
+    let pyproject_path: str = std.path.join(root, "pyproject.toml")
+    let text: str = uv.read_text_file(pyproject_path.clone())?
+    let doc: toml.Value = parse_toml(text)?
+    let project: toml.Value = match doc.get_table("project") {
+        .Some(t) => t,
+        .None => fail uv.Error { message: "missing [project] table in $pyproject_path" },
+    }
+    let name: str = match project.get_str("name") {
+        .Some(n) if n.len() > 0 => n,
+        _ => fail uv.Error { message: "missing [project].name in $pyproject_path" },
+    }
+    let version: str = project.get_str("version") ?? "0.0.0"
+    let description: str = project.get_str("description") ?? ""
+    let requires_python: Option<str> = project.get_str("requires-python")
+    let dependencies: Vec<str> = collect_dependency_values(project, "dependencies", "[project].dependencies")?
+    let dev_dependencies: Vec<str> = match doc.get_table("dependency-groups") {
+        .Some(groups) => collect_dependency_values(groups, "dev", "[dependency-groups].dev")?,
+        .None => [],
+    }
+    Project {
+        root: root.clone(),
+        pyproject_path,
+        name,
+        version,
+        description,
+        requires_python,
+        dependencies,
+        dev_dependencies,
+    }
+}
+
+priv fn collect_dependency_values(table: toml.Value, key: str, label: str) -> Vec<str> fails { uv.Error } {
+    match table.get_array(key) {
+        .None => [],
+        .Some(items) => {
+            let out: Vec<str> = []
+            for item in move items {
+                match move item {
+                    .Str { v } => out.push(v),
+                    _ => fail uv.Error { message: "$label entries must be strings" },
+                }
+            }
+            out
+        },
+    }
+}
+
+// ── Rendering a new project ─────────────────────────────────────────────────────────────────
+
+pub fn render_pyproject(name: str, folder_name: str, requires_python: str) -> str {
+    let trimmed_name: str = name.trim()
+    let pname: str = if trimmed_name.len() > 0 {
+        trimmed_name
+    } else {
+        normalize_package_name(folder_name.trim())
+    }
+    let out: str = ""
+    out.push("[project]\n")
+    out.push("name = ")
+    out.push(toml.format_toml_string(pname))
+    out.push("\n")
+    out.push("version = \"0.1.0\"\n")
+    out.push("description = \"Add your description here\"\n")
+    out.push("requires-python = ")
+    out.push(toml.format_toml_string(requires_python))
+    out.push("\n")
+    out.push("dependencies = []\n")
+    out
+}
+
+// ── Dependencies: textual append helpers ────────────────────────────────────────────────────
+
+priv fn splice_text(src: str, start: u64, end: u64, repl: str) -> str fails { uv.Error } {
+    let sb: [u8] = src
+    let rb: [u8] = repl
+    if start > end || end > sb.len() {
+        fail uv.Error { message: "internal edit range out of bounds" }
+    }
+    let out = std.bytes.Bytes.with_capacity(sb.len() - (end - start) + rb.len())
+    if start > 0u64 { out.push_bytes(sb[0..start]) }
+    if rb.len() > 0u64 { out.push_bytes(rb) }
+    if end < sb.len() { out.push_bytes(sb[end..sb.len()]) }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at } => fail uv.Error { message: "edited pyproject.toml is not valid UTF-8 at byte $at" },
+    }
+}
+
+priv fn line_start_at(sb: [u8], pos: u64) -> u64 {
+    let i: u64 = if pos <= sb.len() { pos } else { sb.len() }
+    while i > 0u64 {
+        if sb[i - 1u64] == '\n' { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+priv fn line_indent(sb: [u8], line_start: u64, pos: u64) -> str {
+    if pos <= line_start { return "  " }
+    for i in line_start..pos {
+        let b: u8 = sb[i]
+        if b != ' ' && b != '\t' { return "  " }
+    }
+    let out: str = ""
+    for i in line_start..pos {
+        out.push_byte(sb[i])
+    }
+    out
+}
+
+priv fn line_is_blank_before(sb: [u8], line_start: u64, pos: u64) -> bool {
+    if pos < line_start { return false }
+    for i in line_start..pos {
+        let b: u8 = sb[i]
+        if b != ' ' && b != '\t' { return false }
+    }
+    true
+}
+
+priv fn eol_before(sb: [u8], line_start: u64) -> str {
+    if line_start >= 2u64 && sb[line_start - 1u64] == '\n' && sb[line_start - 2u64] == '\r' {
+        "\r\n"
+    } else if line_start >= 1u64 && sb[line_start - 1u64] == '\n' {
+        "\n"
+    } else {
+        "\n"
+    }
+}
+
+priv fn find_key_array(text: str, table_key: str, key_name: str) -> Option<toml.CstArray> fails { uv.Error } {
+    let cst: toml.CstDoc = parse_cst(text)?
+    for section in cst.sections {
+        if section.addr.len() != 1u64 { continue }
+        if section.addr[0].key != table_key { continue }
+        if section.addr[0].aot_index is .Some(_) { continue }
+        for item in section.items {
+            if item is .Entry { entry } {
+                if entry.keys.len() == 1u64 && entry.keys[0].name == key_name {
+                    if entry.value is toml.CstValue.Array { arr } {
+                        return .Some(arr.clone())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn append_array_item(text: str, arr: toml.CstArray, quoted: str) -> str fails { uv.Error } {
+    let sb: [u8] = text
+    if arr.span.end <= arr.span.start || arr.span.end > sb.len() {
+        fail uv.Error { message: "internal error: invalid array span" }
+    }
+    let close: u64 = arr.span.end - 1u64
+    if sb[close] != ']' {
+        fail uv.Error { message: "internal error: array value does not end with ']'" }
+    }
+
+    if arr.items.len() == 0u64 {
+        // Empty array: keep brackets and comments; choose single-line or multiline insertion.
+        let has_newline: bool = false
+        for i in arr.span.start..close {
+            if sb[i] == '\n' {
+                has_newline = true
+                break
+            }
+        }
+        if !has_newline {
+            return validate_text(splice_text(text, close, close, quoted)?)?
+        }
+        let ls: u64 = line_start_at(sb, close)
+        if ls > arr.span.start && line_is_blank_before(sb, ls, close) {
+            let eol: str = eol_before(sb, ls)
+            let line: str = "  "
+            line.push(quoted)
+            line.push(",")
+            line.push(eol)
+            let step: str = splice_text(text, ls, ls, line)?
+            return validate_text(step)?
+        }
+        let step: str = splice_text(text, close, close, quoted)?
+        return validate_text(step)?
+    }
+
+    let last: toml.CstArrayItem = arr.items[arr.items.len() - 1u64]
+    let has_comma: bool = last.comma_span is .Some(_)
+
+    if arr.multiline {
+        let ls: u64 = line_start_at(sb, close)
+        let closing_alone: bool = ls > arr.span.start && line_is_blank_before(sb, ls, close)
+        if closing_alone {
+            let value_ls: u64 = line_start_at(sb, last.value_span.start)
+            let indent: str = line_indent(sb, value_ls, last.value_span.start)
+            let eol: str = eol_before(sb, ls)
+            let line: str = indent.clone()
+            line.push(quoted)
+            line.push(",")
+            line.push(eol)
+            if has_comma {
+                let step: str = splice_text(text, ls, ls, line)?
+                return validate_text(step)?
+            }
+            // Add the missing comma after the previous value, then append the new item line.
+            let step1: str = splice_text(text, ls, ls, line)?
+            let comma_at: u64 = last.value_span.end
+            let step2: str = splice_text(step1, comma_at, comma_at, ",")?
+            return validate_text(step2)?
+        }
+        // Closing bracket shares a line with the last item.
+        if has_comma {
+            match last.comma_span {
+                .Some(cs) => {
+                    let seq: str = " "
+                    seq.push(quoted)
+                    seq.push(",")
+                    let step: str = splice_text(text, cs.end, cs.end, seq)?
+                    return validate_text(step)?
+                },
+                .None => {},
+            }
+        }
+        let seq: str = ", "
+        seq.push(quoted)
+        let step: str = splice_text(text, last.value_span.end, last.value_span.end, seq)?
+        return validate_text(step)?
+    }
+
+    // Single-line array.
+    if has_comma {
+        match last.comma_span {
+            .Some(cs) => {
+                let seq: str = " "
+                seq.push(quoted)
+                seq.push(",")
+                let step: str = splice_text(text, cs.end, cs.end, seq)?
+                return validate_text(step)?
+            },
+            .None => {},
+        }
+    }
+    let seq: str = ", "
+    seq.push(quoted)
+    let step: str = splice_text(text, last.value_span.end, last.value_span.end, seq)?
+    validate_text(step)?
+}
+
+priv fn validate_text(text: str) -> str fails { uv.Error } {
+    let _ = parse_toml(text)?
+    text.clone()
+}
+
+// ── Dependency mutations ────────────────────────────────────────────────────────────────────
+
+pub fn add_dependency_text(text: str, requirement: str) -> str fails { uv.Error } {
+    let req: str = requirement.trim()
+    if req.len() == 0 { fail uv.Error { message: "empty requirement" } }
+    let pkg: str = requirement_package_name(req)?
+    let doc: toml.Value = parse_toml(text)?
+    let project: toml.Value = match doc.get_table("project") {
+        .Some(t) => t,
+        .None => fail uv.Error { message: "missing [project] table in pyproject.toml" },
+    }
+    let has_dependencies_key: bool = project.get("dependencies") is .Some(_)
+    let deps: Vec<str> = match project.get("dependencies") {
+        .None => [],
+        .Some(v) => if v is toml.Value.Array { items } {
+            let out: Vec<str> = []
+            for item in move items {
+                match move item {
+                    .Str { v } => out.push(v),
+                    _ => fail uv.Error { message: "[project].dependencies entries must be strings" },
+                }
+            }
+            out
+        } else {
+            fail uv.Error { message: "[project].dependencies must be an array" }
+        },
+    }
+    let found_idx: Option<u64> = find_dependency_index(deps, pkg)
+    if found_idx is .Some(i) {
+        return set_string_edit(text, "project.dependencies[$i]", req)?
+    }
+
+    // New dependency: append to an existing array or create the key.
+    let quoted: str = toml.format_toml_string(req)
+    match find_key_array(text, "project", "dependencies")? {
+        .Some(arr) => {
+            let out: str = append_array_item(text, arr, quoted)?
+            return out
+        },
+        .None => {
+            let raw: str = "["
+            if has_dependencies_key {
+                // Unsupported array layout (e.g. dotted root key): rebuild from parsed values.
+                for i in 0..deps.len() {
+                    if i > 0u64 { raw.push(", ") }
+                    raw.push(toml.format_toml_string(deps[i]))
+                }
+                if deps.len() > 0u64 { raw.push(", ") }
+            }
+            raw.push(quoted)
+            raw.push("]")
+            return set_value_edit(text, "project.dependencies", raw)?
+        },
+    }
+}
+
+pub fn remove_dependency_text(text: str, package: str) -> str fails { uv.Error } {
+    let target: str = requirement_package_name(package)?
+    let doc: toml.Value = parse_toml(text)?
+    let project: toml.Value = match doc.get_table("project") {
+        .Some(t) => t,
+        .None => fail uv.Error { message: "missing [project] table in pyproject.toml" },
+    }
+    let deps: Vec<str> = match project.get("dependencies") {
+        .None => [],
+        .Some(v) => if v is toml.Value.Array { items } {
+            let out: Vec<str> = []
+            for item in move items {
+                match move item {
+                    .Str { v } => out.push(v),
+                    _ => fail uv.Error { message: "[project].dependencies entries must be strings" },
+                }
+            }
+            out
+        } else {
+            fail uv.Error { message: "[project].dependencies must be an array" }
+        },
+    }
+    let indices: Vec<u64> = []
+    for i in 0..deps.len() {
+        let name: str = requirement_package_name(deps[i]) ?? ""
+        if name.len() > 0 && name == target {
+            indices.push(i)
+        }
+    }
+    if indices.len() == 0 {
+        fail uv.Error { message: "The dependency `$package` could not be found in `project.dependencies`" }
+    }
+    let out: str = text.clone()
+    for k in 0..indices.len() {
+        let idx: u64 = indices[indices.len() - 1u64 - k]
+        let path: str = "project.dependencies[$idx]"
+        out = delete_path_edit(out, path)?
+    }
+    out
+}
+
+// ── Development dependency mutations ────────────────────────────────────────────────────────
+
+pub fn add_dev_dependency_text(text: str, requirement: str) -> str fails { uv.Error } {
+    let req: str = requirement.trim()
+    if req.len() == 0 { fail uv.Error { message: "empty requirement" } }
+    let pkg: str = requirement_package_name(req)?
+    let doc: toml.Value = parse_toml(text)?
+    let has_dev_key: bool = match doc.get_table("dependency-groups") {
+        .Some(groups) => groups.get("dev") is .Some(_),
+        .None => false,
+    }
+    let dev_deps: Vec<str> = match doc.get_table("dependency-groups") {
+        .None => [],
+        .Some(groups) => match groups.get("dev") {
+            .None => [],
+            .Some(v) => if v is toml.Value.Array { items } {
+                let out: Vec<str> = []
+                for item in move items {
+                    match move item {
+                        .Str { v } => out.push(v),
+                        _ => fail uv.Error { message: "[dependency-groups].dev entries must be strings" },
+                    }
+                }
+                out
+            } else {
+                fail uv.Error { message: "[dependency-groups].dev must be an array" }
+            },
+        },
+    }
+    let found_idx: Option<u64> = find_dependency_index(dev_deps, pkg)
+    if found_idx is .Some(i) {
+        return set_string_edit(text, "dependency-groups.dev[$i]", req)?
+    }
+
+    let quoted: str = toml.format_toml_string(req)
+    match find_key_array(text, "dependency-groups", "dev")? {
+        .Some(arr) => {
+            let out: str = append_array_item(text, arr, quoted)?
+            return out
+        },
+        .None => {
+            let raw: str = "["
+            if has_dev_key {
+                for i in 0..dev_deps.len() {
+                    if i > 0u64 { raw.push(", ") }
+                    raw.push(toml.format_toml_string(dev_deps[i]))
+                }
+                if dev_deps.len() > 0u64 { raw.push(", ") }
+            }
+            raw.push(quoted)
+            raw.push("]")
+            return set_value_edit(text, "dependency-groups.dev", raw)?
+        },
+    }
+}
+
+pub fn remove_dev_dependency_text(text: str, package: str) -> str fails { uv.Error } {
+    let target: str = requirement_package_name(package)?
+    let doc: toml.Value = parse_toml(text)?
+    let groups: toml.Value = match doc.get_table("dependency-groups") {
+        .Some(g) => g,
+        .None => fail uv.Error { message: "missing [dependency-groups] table in pyproject.toml" },
+    }
+    let dev_deps: Vec<str> = match groups.get("dev") {
+        .None => [],
+        .Some(v) => if v is toml.Value.Array { items } {
+            let out: Vec<str> = []
+            for item in move items {
+                match move item {
+                    .Str { v } => out.push(v),
+                    _ => fail uv.Error { message: "[dependency-groups].dev entries must be strings" },
+                }
+            }
+            out
+        } else {
+            fail uv.Error { message: "[dependency-groups].dev must be an array" }
+        },
+    }
+    let indices: Vec<u64> = []
+    for i in 0..dev_deps.len() {
+        let name: str = requirement_package_name(dev_deps[i]) ?? ""
+        if name.len() > 0 && name == target {
+            indices.push(i)
+        }
+    }
+    if indices.len() == 0 {
+        fail uv.Error { message: "The dependency `$package` could not be found in `dependency-groups.dev`" }
+    }
+    let out: str = text.clone()
+    for k in 0..indices.len() {
+        let idx: u64 = indices[indices.len() - 1u64 - k]
+        let path: str = "dependency-groups.dev[$idx]"
+        out = delete_path_edit(out, path)?
+    }
+    out
+}
+
+// ── Version helpers ─────────────────────────────────────────────────────────────────────────
+
+pub fn set_version_text(text: str, new_version: str) -> str fails { uv.Error } {
+    let trimmed: str = new_version.trim()
+    if trimmed.len() == 0 { fail uv.Error { message: "version cannot be empty" } }
+    let doc: toml.Value = parse_toml(text)?
+    match doc.get_table("project") {
+        .None => fail uv.Error { message: "missing [project] table in pyproject.toml" },
+        .Some(_) => {},
+    }
+    set_string_edit(text, "project.version", trimmed)?
+}
+
+pub fn get_version_text(text: str) -> Option<str> {
+    match try_parse_toml(text) {
+        .None => .None,
+        .Some(doc) => match doc.get_table("project") {
+            .None => .None,
+            .Some(project) => project.get_str("version"),
+        },
+    }
+}
