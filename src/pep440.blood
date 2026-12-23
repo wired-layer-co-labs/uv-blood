@@ -726,12 +726,52 @@ priv fn split_commas(text: str) -> Vec<str> {
     out
 }
 
+priv fn unwrap_specifier_parens(text: str) -> str fails { uv.Error } {
+    let trimmed = text.trim()
+    let n = trimmed.len()
+    if n == 0 {
+        return "".clone()
+    }
+    let has_open = false
+    let has_close = false
+    let i: u64 = 0
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == 40u8 {
+            has_open = true
+        } else if b == 41u8 {
+            has_close = true
+        }
+        i += 1u64
+    }
+    if !has_open && !has_close {
+        return trimmed.clone()
+    }
+    if trimmed.byte(0u64) != 40u8 || trimmed.byte(n - 1u64) != 41u8 {
+        fail uv.Error { message: "invalid specifier: unbalanced parentheses" }
+    }
+    let j: u64 = 1u64
+    while j + 1u64 < n {
+        let b = trimmed.byte(j)
+        if b == 40u8 || b == 41u8 {
+            fail uv.Error { message: "invalid specifier: nested or extra parentheses" }
+        }
+        j += 1u64
+    }
+    let inner: view str = trimmed[1u64..n - 1u64]
+    let inner_trimmed = inner.trim()
+    if inner_trimmed.len() == 0 {
+        fail uv.Error { message: "invalid specifier: empty parentheses" }
+    }
+    inner_trimmed.clone()
+}
+
 /// Parses a comma-separated specifier set. The empty string matches every release.
 pub fn Specifiers.parse(text: str) -> Specifiers fails { uv.Error } {
     if text.len() == 0 {
         return Specifiers { items: [] }
     }
-    let trimmed = text.trim()
+    let trimmed = unwrap_specifier_parens(text)?
     if trimmed.len() == 0 {
         fail uv.Error { message: "invalid specifier: empty" }
     }
