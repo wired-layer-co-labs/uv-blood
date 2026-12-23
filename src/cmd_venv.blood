@@ -34,6 +34,25 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
 
     uv.venv.create_venv(target, py_path)?
 
+    // Match uv: write `.gitignore` inside the venv directory.
+    let gitignore_path = std.path.join(target, ".gitignore")
+    if !uv.file_exists(gitignore_path)? {
+        uv.write_text_file(gitignore_path, "*\n")?
+    }
+    if ctx.args.option_value("--prompt") is .Some(prompt) {
+        let cfg_path = std.path.join(target, "pyvenv.cfg")
+        if uv.file_exists(cfg_path)? {
+            let cfg = uv.read_text_file(cfg_path)?
+            if !cfg.contains("prompt =") {
+                if !cfg.ends_with("\n") {
+                    cfg.push("\n")
+                }
+                cfg.push("prompt = $prompt\n")
+                uv.write_text_file(cfg_path, cfg)?
+            }
+        }
+    }
+
     let activate = std.path.join(std.path.join(target, "bin"), "activate")
     ctx.status("Activate with: source $activate")
     0

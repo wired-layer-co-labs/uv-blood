@@ -1,12 +1,161 @@
-/// Placeholder handler for `uv cache` — owned by p3 (`luotasss`).
-/// See `docs/COMMANDS.md` for the calling convention.
+/// Handlers for `uv cache` (`dir`, `size`, `clean`, `prune`).
 namespace uv.cmd_cache
 
-pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
-    let sub = ctx.args.subcommand ?? ""
-    if sub.is_empty() {
-        uv.cmd.write_stdout(uv.cli.help_text(false, "cache"))?
-        return 2
+/// Recursively count regular files and total bytes under `path` (missing path -> `(0, 0)`).
+priv fn count_files_and_bytes(path: str) -> (u64, u64) needs { std.sys.Fs } fails { uv.Error } {
+    if !uv.file_exists(path)? {
+        return (0, 0)
     }
-    uv.cmd.fail_usage("`uv cache $sub` is not implemented yet")
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot stat $p: ${kind.message()}" },
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        let entries = try {
+            std.sys.Fs.list(path)?
+        } catch {
+            std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot list $p: ${kind.message()}" },
+        }
+        let files: u64 = 0
+        let bytes: u64 = 0
+        for e in entries {
+            let child = std.path.join(path, e.name)
+            let sub = count_files_and_bytes(child)?
+            files += sub.0
+            bytes += sub.1
+        }
+        (files, bytes)
+    } else if st.kind is std.sys.FileKind.File {
+        (1, st.len)
+    } else {
+        (0, 0)
+    }
+}
+
+priv fn cmd_dir(ctx: uv.cmd.Context) -> u8 needs { std.sys.Stdio } fails { uv.Error } {
+    uv.cmd.println_out(ctx.settings.cache_dir)?
+    0
+}
+
+priv fn cmd_size(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { uv.Error } {
+    let cache = uv.cache.Cache.open(ctx.settings.cache_dir)
+    let total = cache.size()?
+
+    let human_flag = ctx.args.has_option("--human")
+    let fmt = ctx.args.option_value("--output-format") ?? "auto"
+    if fmt != "auto" && fmt != "human" && fmt != "machine" {
+        return uv.cmd.fail_usage("invalid value '$fmt' for '--output-format <OUTPUT_FORMAT>' [possible values: auto, human, machine]")
+    }
+
+    if fmt == "machine" && !human_flag {
+        let raw = ""
+        std.text.push_u64(mut raw, total)
+        uv.cmd.println_out(raw)?
+    } else {
+        uv.cmd.println_out(uv.cmd.format_bytes(total))?
+    }
+    0
+}
+
+priv fn remove_package_cache(cache: uv.cache.Cache, pkg: str, dry_run: bool) -> (u64, u64) needs { std.sys.Fs } fails { uv.Error } {
+    let norm = uv.pep508.normalize_name(pkg)
+    let targets = [
+        cache.path("simple/$norm.json"),
+        cache.path("wheels/$norm"),
+        cache.path("metadata/$norm"),
+        cache.path("sdists/$norm"),
+    ]
+    let files: u64 = 0
+    let bytes: u64 = 0
+    for target in targets {
+        if uv.file_exists(target)? {
+            let stats = count_files_and_bytes(target)?
+            files += stats.0
+            bytes += stats.1
+            if !dry_run {
+                uv.remove_tree(target)?
+            }
+        }
+    }
+    (files, bytes)
+}
+
+priv fn cmd_clean(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { uv.Error } {
+    let cache = uv.cache.Cache.open(ctx.settings.cache_dir)
+    let dry_run = ctx.args.has_option("--dry-run")
+
+    if !ctx.args.positionals.is_empty() {
+        ctx.status("Clearing cache at: ${cache.root}")
+        let total_files: u64 = 0
+        let total_bytes: u64 = 0
+        for pkg in ctx.args.positionals {
+            let stats = remove_package_cache(cache, pkg, dry_run)?
+            total_files += stats.0
+            total_bytes += stats.1
+        }
+        if total_files == 0 {
+            ctx.status("No cache entries found")
+        } else {
+            let noun = if total_files == 1 { "file" } else { "files" }
+            let prefix = if dry_run { "Would remove" } else { "Removed" }
+            ctx.status("$prefix $total_files $noun (${uv.cmd.format_bytes(total_bytes)})")
+        }
+        return 0
+    }
+
+    ctx.status("Clearing cache at: ${cache.root}")
+    let stats = count_files_and_bytes(cache.root)?
+    if !dry_run {
+        cache.clean()?
+    }
+    if stats.0 == 0 {
+        ctx.status("No cache entries found")
+    } else {
+        let noun = if stats.0 == 1 { "file" } else { "files" }
+        let prefix = if dry_run { "Would remove" } else { "Removed" }
+        ctx.status("$prefix ${stats.0} $noun (${uv.cmd.format_bytes(stats.1)})")
+    }
+    0
+}
+
+priv fn cmd_prune(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { uv.Error } {
+    let cache = uv.cache.Cache.open(ctx.settings.cache_dir)
+    let dry_run = ctx.args.has_option("--dry-run")
+
+    ctx.status("Pruning cache at: ${cache.root}")
+    let w_stats = count_files_and_bytes(cache.path("wheels"))?
+    let s_stats = count_files_and_bytes(cache.path("sdists"))?
+    let total_files = w_stats.0 + s_stats.0
+    let total_bytes = w_stats.1 + s_stats.1
+
+    if !dry_run {
+        cache.prune()?
+    }
+    if total_files == 0 {
+        ctx.status("No unused entries found")
+    } else {
+        let noun = if total_files == 1 { "file" } else { "files" }
+        let prefix = if dry_run { "Would remove" } else { "Removed" }
+        ctx.status("$prefix $total_files $noun (${uv.cmd.format_bytes(total_bytes)})")
+    }
+    0
+}
+
+/// Dispatch `uv cache <dir|size|clean|prune>`.
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let sub = match ctx.args.subcommand {
+        .Some(s) => s,
+        .None => {
+            uv.cmd.write_stdout(uv.cli.help_text(false, "cache"))?
+            return 2
+        },
+    }
+    match sub {
+        "dir" => cmd_dir(ctx)?,
+        "size" => cmd_size(ctx)?,
+        "clean" => cmd_clean(ctx)?,
+        "prune" => cmd_prune(ctx)?,
+        _ => uv.cmd.fail_usage("unrecognized subcommand 'uv cache $sub'"),
+    }
 }

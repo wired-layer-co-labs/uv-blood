@@ -1,0 +1,87 @@
+namespace uv.cmd_tool_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+test "parse_entry_points_console_scripts parses console_scripts and ignores other sections" {
+    let ep = "# comment\n[gui_scripts]\napp-gui = pkg.gui:start\n\n[console_scripts]\n"
+    ep.push("my-cli = my_pkg.cli:main\n")
+    ep.push("helper = my_pkg.sub:Runner.exec [extra]\n")
+    ep.push("; semicolon comment\n")
+    ep.push("\n[pytest11]\nplugin = my_pkg.pytest_plugin\n")
+
+    let scripts = uv.cmd_tool.parse_entry_points_console_scripts(ep)
+    assert scripts.len() == 2
+    assert scripts[0].name == "my-cli"
+    assert scripts[0].module == "my_pkg.cli"
+    assert scripts[0].attr == "main"
+    assert scripts[1].name == "helper"
+    assert scripts[1].module == "my_pkg.sub"
+    assert scripts[1].attr == "Runner.exec"
+}
+
+test "render_console_script_wrapper emits shebang and importlib call" {
+    let sc = uv.cmd_tool.ConsoleScript {
+        name: "demo-cli",
+        module: "demo.cli",
+        attr: "App.run",
+    }
+    let body = uv.cmd_tool.render_console_script_wrapper("/opt/venv/bin/python", sc)
+    assert body.starts_with("#!/opt/venv/bin/python\n")
+    assert body.contains("importlib.import_module(\"demo.cli\")")
+    assert body.contains("\"App.run\".split(\".\")")
+}
+
+test "tool receipt roundtrips via render_tool_receipt and parse_tool_receipt" {
+    let orig = uv.cmd_tool.ToolReceipt {
+        name: "ruff",
+        version: "0.9.1",
+        entrypoints: ["ruff", "ruff-lsp"],
+    }
+    let text = uv.cmd_tool.render_tool_receipt(orig)
+    let parsed = uv.cmd_tool.parse_tool_receipt(text)?
+    assert parsed == orig
+}
+
+test "tool dir, list, and uninstall work in MemFs with UV_TOOL_DIR / UV_TOOL_BIN_DIR" {
+    let env_map = std.sys.EnvMap.from([
+        ("UV_TOOL_DIR", "/tools"),
+        ("UV_TOOL_BIN_DIR", "/bin"),
+    ])?
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env_map),
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        assert uv.dispatch(["tool", "dir"]) == 0
+        assert take_out()?.trim() == "/tools"
+
+        assert uv.dispatch(["tool", "dir", "--bin"]) == 0
+        assert take_out()?.trim() == "/bin"
+
+        // Seed a fake installed tool receipt + shim to test list & uninstall.
+        uv.make_dir_all("/tools/greet")?
+        uv.make_dir_all("/bin")?
+        let rec = uv.cmd_tool.ToolReceipt {
+            name: "greet",
+            version: "1.2.3",
+            entrypoints: ["greet-cli"],
+        }
+        uv.write_text_file("/tools/greet/uv-receipt.toml", uv.cmd_tool.render_tool_receipt(rec))?
+        uv.write_text_file("/bin/greet-cli", "#!/bin/sh\necho hi\n")?
+
+        assert uv.dispatch(["tool", "list"]) == 0
+        let list_out = take_out()?
+        assert list_out.contains("greet v1.2.3")
+        assert list_out.contains("- greet-cli")
+
+        assert uv.dispatch(["tool", "uninstall", "greet"]) == 0
+        assert !uv.file_exists("/tools/greet/uv-receipt.toml")?
+        assert !uv.file_exists("/bin/greet-cli")?
+    }
+}

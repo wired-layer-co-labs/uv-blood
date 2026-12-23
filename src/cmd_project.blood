@@ -2,6 +2,78 @@
 /// `init`, `add`, `remove`, `version`, `lock`, `sync`, `export`, `tree`, `run`.
 namespace uv.cmd_project
 
+/// Parsed PEP 723 inline script metadata (`# /// script` ... `# ///`).
+@derive(std.Eq, std.Show)
+pub struct ScriptMetadata {
+    pub requires_python: Option<str>,
+    pub dependencies: Vec<str>,
+}
+
+/// Parse PEP 723 inline script metadata from Python source text, returning `.None`
+/// if no `# /// script` block is present.
+pub fn parse_pep723_script(text: str) -> Option<ScriptMetadata> fails { uv.Error } {
+    let at: u64 = 0
+    let in_block = false
+    let found = false
+    let toml_buf = ""
+
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line_view: view str = text[start..end]
+        let trimmed_end = std.text.trim_end(line_view)
+
+        if !in_block {
+            if trimmed_end == "# /// script" {
+                in_block = true
+                found = true
+            }
+            continue
+        }
+
+        if trimmed_end == "# ///" {
+            in_block = false
+            break
+        }
+        if trimmed_end == "#" {
+            toml_buf.push("\n")
+        } else if line_view.starts_with("# ") {
+            let content: view str = line_view[2..line_view.len()]
+            toml_buf.push(content)
+            toml_buf.push("\n")
+        } else {
+            fail uv.Error { message: "invalid PEP 723 script metadata line: expected `# ` prefix" }
+        }
+    }
+
+    if !found {
+        return .None
+    }
+    if in_block {
+        fail uv.Error { message: "unterminated PEP 723 `# /// script` metadata block" }
+    }
+
+    let doc = try {
+        toml.parse(toml_buf)?
+    } catch {
+        e => fail uv.Error { message: "invalid PEP 723 script metadata TOML: $e" },
+    }
+    let requires_python = doc.get_str("requires-python")
+    let dependencies: Vec<str> = []
+    if doc.get_array("dependencies") is .Some(arr) {
+        for item in move arr {
+            match move item {
+                .Str { v } => dependencies.push(v),
+                _ => {},
+            }
+        }
+    }
+    .Some(ScriptMetadata {
+        requires_python: move requires_python,
+        dependencies: move dependencies,
+    })
+}
+
 priv fn basename_of(path: str) -> str {
     let trimmed = std.text.trim_matches(path, "/")
     if trimmed.is_empty() {
@@ -102,6 +174,11 @@ priv fn cmd_init(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
             if !uv.file_exists(readme_path)? {
                 uv.write_text_file(readme_path, "")?
             }
+        }
+        let gitignore_path = std.path.join(target, ".gitignore")
+        if !uv.file_exists(gitignore_path)? {
+            let gi = "# Python-generated files\n__pycache__/\n*.py[oc]\nbuild/\ndist/\nwheels/\n*.egg-info\n\n# Virtual environments\n.venv\n"
+            uv.write_text_file(gitignore_path, gi)?
         }
         if ctx.args.has_option("--lib") {
             let mod_name = python_module_name(proj_name)
@@ -298,6 +375,15 @@ priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool,
     })
 
     if !reqs.is_empty() {
+        // Honor --refresh (when online) by clearing cached simple index JSON for direct requirements.
+        if ctx.args.has_option("--refresh") && !ctx.settings.offline {
+            for r in reqs {
+                let simple_cache = std.path.join(std.path.join(ctx.settings.cache_dir, "simple"), "${r.name}.json")
+                if uv.file_exists(simple_cache)? {
+                    uv.remove_tree(simple_cache)?
+                }
+            }
+        }
         let py_full = detect_full_python_version(proj.root, ctx.settings.python)
         let allow_pre = ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow"
         let opts = uv.resolver.ResolveOptions {
@@ -367,8 +453,16 @@ priv fn cmd_add(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     }
 
     let reqs: Vec<str> = []
+    let marker_opt = ctx.args.option_value("--marker")
     for p in ctx.args.positionals {
-        reqs.push(p.clone())
+        let entry = p.clone()
+        if marker_opt is .Some(m) {
+            if !entry.contains(";") {
+                entry.push("; ")
+                entry.push(m)
+            }
+        }
+        reqs.push(move entry)
     }
     for rf in ctx.args.option_values("--requirements") {
         let path = uv.cmd.resolve_path(ctx.cwd, rf)
@@ -687,12 +781,7 @@ priv fn render_tree_node(
     }
 }
 
-priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { uv.Error } {
-    let maybe_proj = uv.project.find_project(ctx.project_start_dir())?
-    let .Some(proj) = maybe_proj else {
-        return uv.cmd.fail_missing_project(.None)
-    }
-
+priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
     let max_depth: u64 = match ctx.args.option_value("--depth") {
         .Some(d) => try {
             std.text.parse_u64(d)?
@@ -700,6 +789,28 @@ priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             _ => return uv.cmd.fail_usage("invalid value '$d' for '--depth <DEPTH>'"),
         },
         .None => 255u64,
+    }
+
+    if ctx.args.has_option("--no-project") {
+        let venv_opt = uv.venv.active_venv()
+        if venv_opt.is_none() {
+            venv_opt = uv.venv.detect_venv(ctx.cwd)
+        }
+        let .Some(venv) = venv_opt else {
+            fail uv.Error { message: "no virtual environment found for `uv tree --no-project`" }
+        }
+        let dists = uv.install.installed_dists(venv)?
+        let out = ""
+        for d in dists {
+            out.push("${d.name} v${d.version}\n")
+        }
+        uv.cmd.write_stdout(out)?
+        return 0
+    }
+
+    let maybe_proj = uv.project.find_project(ctx.project_start_dir())?
+    let .Some(proj) = maybe_proj else {
+        return uv.cmd.fail_missing_project(.None)
     }
 
     let lock_path = std.path.join(proj.root, "uv.lock")
@@ -738,31 +849,126 @@ priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     0
 }
 
+priv fn prepare_script_venv(
+    ctx: uv.cmd.Context,
+    script_meta: ScriptMetadata,
+) -> uv.venv.Venv needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let reqs: Vec<uv.pep508.Requirement> = []
+    for d in script_meta.dependencies {
+        let parsed = uv.pep508.Requirement.parse(d)?
+        reqs.push(move parsed)
+    }
+    let py_path = uv.venv.find_python(ctx.cwd, ctx.settings.python)?
+    let py_ver = uv.venv.interpreter_version(py_path)?
+    let opts = uv.resolver.ResolveOptions {
+        index_url: ctx.index_url.clone(),
+        cache_root: ctx.settings.cache_dir.clone(),
+        offline: ctx.settings.offline,
+        python_full_version: py_ver.clone(),
+        allow_prereleases: ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow",
+        root_extras: [],
+    }
+    let res = uv.resolver.resolve(reqs, opts)?
+
+    let sig = "py=$py_ver\n"
+    let lines: Vec<str> = []
+    for rp in res.packages {
+        lines.push("${rp.name}==${rp.version}")
+    }
+    lines.sort()
+    for l in lines {
+        sig.push(l)
+        sig.push("\n")
+    }
+    let hex = uv.index.sha256_hex(std.bytes.of_str(sig))
+    let key = if hex.len() > 16 { hex[0..16].clone() } else { hex }
+    let envs_dir = std.path.join(ctx.settings.cache_dir, "script-venvs")
+    let env_root = std.path.join(envs_dir, key)
+    let ready = std.path.join(env_root, ".uv-script-ready")
+
+    if !ctx.settings.no_cache && !ctx.args.has_option("--refresh") && uv.file_exists(ready)? {
+        return uv.venv.open_venv(env_root)?
+    }
+    if uv.file_exists(env_root)? {
+        uv.remove_tree(env_root)?
+    }
+    uv.make_dir_all(envs_dir)?
+    uv.venv.create_venv(env_root, py_path)?
+    let venv = uv.venv.open_venv(env_root)?
+    let supported = uv.tags.supported_tags_host(venv.python_version)
+    for rp in res.packages {
+        let best_idx: Option<u64> = .None
+        let best_rank: u64 = 0
+        for fi in 0..rp.files.len() {
+            let f = rp.files[fi].clone()
+            if !uv.tags.is_wheel_filename(f.filename) {
+                continue
+            }
+            if uv.tags.wheel_rank(f.filename, supported) is .Some(rank) {
+                if best_idx.is_none() || rank < best_rank {
+                    best_idx = .Some(fi)
+                    best_rank = rank
+                }
+            }
+        }
+        let .Some(idx) = best_idx else {
+            fail uv.Error { message: "no compatible wheel found for ${rp.name}==${rp.version}" }
+        }
+        let wheel_path = uv.index.download_file(rp.files[idx], ctx.settings.cache_dir, ctx.settings.offline)?
+        uv.install.install_wheel(venv, wheel_path, true)?
+    }
+    uv.write_text_file(ready, "ok\n")?
+    venv
+}
+
 priv fn cmd_run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     let as_module = ctx.args.has_option("--module")
     if ctx.args.positionals.is_empty() {
         return uv.cmd.fail_usage("provide a command or script to run (e.g., `uv run python ...`)")
     }
 
+    let first = ctx.args.positionals[0].clone()
     let no_project = ctx.args.has_option("--no-project")
+    let no_sync = ctx.args.has_option("--no-sync")
     let venv_opt: Option<uv.venv.Venv> = .None
-    if !no_project {
+
+    // PEP 723 inline script metadata takes precedence when running a `.py` script file with `# /// script`.
+    let used_pep723 = false
+    if !as_module && first.ends_with(".py") {
+        let script_path = uv.cmd.resolve_path(ctx.cwd, first)
+        if uv.file_exists(script_path)? {
+            let src_text = uv.read_text_file(script_path)?
+            if parse_pep723_script(src_text)? is .Some(smeta) {
+                used_pep723 = true
+                if !smeta.dependencies.is_empty() {
+                    venv_opt = .Some(prepare_script_venv(ctx, smeta)?)
+                }
+            }
+        }
+    }
+
+    if !used_pep723 && !no_project {
         if uv.project.find_project(ctx.project_start_dir())? is .Some(proj) {
+            if !no_sync {
+                let lock_path = std.path.join(proj.root, "uv.lock")
+                if uv.file_exists(lock_path)? || (!ctx.settings.frozen && (!proj.dependencies.is_empty() || !proj.dev_dependencies.is_empty())) {
+                    let _ = cmd_sync(ctx)?
+                }
+            }
             if uv.venv.detect_venv(proj.root) is .Some(v) {
                 venv_opt = .Some(v)
-            } else if !ctx.args.has_option("--no-sync") {
+            } else if !no_sync {
                 venv_opt = .Some(ensure_project_venv(ctx, proj.root)?)
             }
         }
     }
-    if venv_opt.is_none() {
+    if !used_pep723 && venv_opt.is_none() {
         venv_opt = uv.venv.active_venv()
     }
-    if venv_opt.is_none() {
+    if !used_pep723 && venv_opt.is_none() {
         venv_opt = uv.venv.detect_venv(ctx.cwd)
     }
 
-    let first = ctx.args.positionals[0].clone()
     let program: str = ""
     let cmd_args: Vec<str> = []
 

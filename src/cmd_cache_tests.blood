@@ -1,0 +1,88 @@
+namespace uv.cmd_cache_tests
+
+priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    s
+}
+
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+test "cache dir, size (human and machine), clean (targeted and full), and prune" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let root = "/tmp/uv-cache-test"
+
+        // dir prints configured --cache-dir
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "dir"]) == 0
+        assert take_out()?.trim() == root
+
+        // missing cache has size 0
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "size"]) == 0
+        assert take_out()?.trim() == "0B"
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "size", "--output-format", "machine"]) == 0
+        assert take_out()?.trim() == "0"
+
+        // populate simple, wheels, metadata, sdists
+        uv.make_dir_all("$root/simple")?
+        uv.make_dir_all("$root/wheels/foo")?
+        uv.make_dir_all("$root/wheels/bar")?
+        uv.make_dir_all("$root/sdists/foo")?
+        uv.make_dir_all("$root/metadata/foo")?
+        uv.write_text_file("$root/simple/foo.json", "{\"name\":\"foo\"}")?
+        uv.write_text_file("$root/simple/bar.json", "{\"name\":\"bar\"}")?
+        uv.write_text_file("$root/wheels/foo/foo-1.0.whl", "0123456789abcdef")?
+        uv.write_text_file("$root/wheels/bar/bar-1.0.whl", "0123456789")?
+        uv.write_text_file("$root/sdists/foo/foo-1.0.tar.gz", "abcd")?
+        uv.write_text_file("$root/metadata/foo/1.0.metadata", "Name: foo\nVersion: 1.0\n")?
+
+        // machine size equals sum of file lengths (14 + 14 + 16 + 10 + 4 + 23 = 81)
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "size", "--output-format", "machine"]) == 0
+        assert take_out()?.trim() == "81"
+
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "size", "-H"]) == 0
+        assert take_out()?.trim() == "81B"
+
+        // invalid --output-format exits 2
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "size", "--output-format", "xml"]) == 2
+        let _ = take_err()?
+
+        // targeted clean removes only Foo (normalized to foo)
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "clean", "Foo"]) == 0
+        let clean_msg = take_err()?
+        assert clean_msg.contains("Clearing cache at:")
+        assert clean_msg.contains("Removed 4 files")
+        assert !uv.file_exists("$root/simple/foo.json")?
+        assert !uv.file_exists("$root/wheels/foo/foo-1.0.whl")?
+        assert uv.file_exists("$root/simple/bar.json")?
+        assert uv.file_exists("$root/wheels/bar/bar-1.0.whl")?
+
+        // prune removes wheels/sdists while preserving simple/bar.json
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "prune"]) == 0
+        let prune_msg = take_err()?
+        assert prune_msg.contains("Pruning cache at:")
+        assert prune_msg.contains("Removed 1 file")
+        assert !uv.file_exists("$root/wheels/bar/bar-1.0.whl")?
+        assert uv.file_exists("$root/simple/bar.json")?
+
+        // second prune reports no unused entries
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "prune"]) == 0
+        assert take_err()?.contains("No unused entries found")
+
+        // full clean removes remaining simple/bar.json
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "clean"]) == 0
+        let full_msg = take_err()?
+        assert full_msg.contains("Removed 1 file")
+        assert uv.dispatch(["--cache-dir", root.clone(), "cache", "size", "--output-format", "machine"]) == 0
+        assert take_out()?.trim() == "0"
+    }
+}

@@ -24,6 +24,59 @@ priv fn run_uv(bin: str, args: Vec<str>, cwd: str) -> (u8, str, str) needs { std
     (uv.cmd.exit_code_from_status(out.status), out.stdout, out.stderr)
 }
 
+priv fn run_uv_with_env(
+    bin: str,
+    args: Vec<str>,
+    cwd: str,
+    extra_env: Vec<(str, str)>,
+) -> (u8, str, str) needs { std.sys.Process, std.sys.Env } fails { uv.Error } {
+    let cmd = std.sys.command(bin)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    if !extra_env.is_empty() {
+        let env_list: Vec<str> = []
+        for pair in std.sys.Env.vars() {
+            let overridden = false
+            for ov in extra_env {
+                if ov.0 == pair.0 {
+                    overridden = true
+                    break
+                }
+            }
+            if !overridden {
+                env_list.push("${pair.0}=${pair.1}")
+            }
+        }
+        for ov in extra_env {
+            env_list.push("${ov.0}=${ov.1}")
+        }
+        cmd.env = .Some(move env_list)
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "spawn $p failed: ${kind.message()}" },
+    }
+    (uv.cmd.exit_code_from_status(out.status), out.stdout, out.stderr)
+}
+
+priv fn build_tool_wheel(pkg_name: str, version: str, body_py: str, entry_points: str) -> Vec<u8> fails { uv.Error } {
+    let arch = zip.Archive.new()
+    let md = "Metadata-Version: 2.1\nName: $pkg_name\nVersion: $version\n"
+    let wheel_meta = "Wheel-Version: 1.0\nGenerator: uv-blood-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    try {
+        arch.put("$pkg_name/__init__.py", std.bytes.of_str(body_py), .Deflated)?
+        arch.put("$pkg_name-$version.dist-info/METADATA", std.bytes.of_str(md), .Stored)?
+        arch.put("$pkg_name-$version.dist-info/WHEEL", std.bytes.of_str(wheel_meta), .Stored)?
+        arch.put("$pkg_name-$version.dist-info/entry_points.txt", std.bytes.of_str(entry_points), .Stored)?
+    } catch {
+        e => fail uv.Error { message: "failed to construct tool wheel zip: $e" },
+    }
+    zip.Archive.to_bytes(arch)
+}
+
 priv fn build_sample_wheel(pkg_name: str, version: str, body_py: str) -> Vec<u8> fails { uv.Error } {
     let arch = zip.Archive.new()
     let md = "Metadata-Version: 2.1\nName: $pkg_name\nVersion: $version\n"
@@ -180,5 +233,113 @@ test "e2e: bin/uv init -> add -> lock -> sync -> run imports installed wheel -> 
             tmp.path(),
         )?
         assert r_gone.0 != 0
+    }
+}
+
+test "e2e: bin/uv cache dir/size/prune/clean, tool run/install/list/uninstall, and PEP 723 uv run script.py" {
+    provide { std.sys.Host } {
+        let bin = uv_bin_path()?
+        let tmp = std.r#test.TempDir.with_prefix("uv-blood-e2e-tool-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let cache_dir = tmp.join("cache")?
+        let tools_dir = tmp.join("tools")?
+        let tool_bin = tmp.join("bin")?
+
+        // Seed offline cache with a real console-script wheel `greeter==2.0.0`.
+        let py_body = "import sys\ndef main():\n    print('HI:' + ','.join(sys.argv[1:]))\n    return 0\n"
+        let ep = "[console_scripts]\ngreet-cli = greeter:main\n"
+        let wheel_bytes = build_tool_wheel("greeter", "2.0.0", py_body, ep)?
+        let sha = uv.index.sha256_hex(wheel_bytes)
+        let wheel_name = "greeter-2.0.0-py3-none-any.whl"
+
+        uv.make_dir_all(std.path.join(cache_dir, "simple"))?
+        uv.make_dir_all(std.path.join(cache_dir, "wheels/greeter"))?
+        uv.make_dir_all(std.path.join(cache_dir, "metadata/greeter"))?
+        uv.write_bytes_file(std.path.join(std.path.join(cache_dir, "wheels/greeter"), wheel_name), wheel_bytes)?
+        uv.write_text_file(
+            std.path.join(cache_dir, "metadata/greeter/2.0.0.metadata"),
+            "Metadata-Version: 2.1\nName: greeter\nVersion: 2.0.0\n",
+        )?
+        let simple_json = "{\"meta\":{\"api-version\":\"1.1\"},\"name\":\"greeter\",\"files\":[{"
+        simple_json.push("\"filename\":\"$wheel_name\",")
+        simple_json.push("\"url\":\"https://files.example.org/$wheel_name\",")
+        simple_json.push("\"hashes\":{\"sha256\":\"$sha\"},")
+        simple_json.push("\"core-metadata\":true")
+        simple_json.push("}]}")
+        uv.write_text_file(std.path.join(cache_dir, "simple/greeter.json"), simple_json)?
+
+        let env_ov: Vec<(str, str)> = [
+            ("UV_TOOL_DIR", tools_dir.clone()),
+            ("UV_TOOL_BIN_DIR", tool_bin.clone()),
+        ]
+
+        // 1. uv cache dir & size
+        let rc_dir = run_uv(bin, ["--cache-dir", cache_dir.clone(), "cache", "dir"], tmp.path())?
+        assert rc_dir.0 == 0
+        assert rc_dir.1.trim() == cache_dir
+
+        let rc_sz = run_uv(bin, ["--cache-dir", cache_dir.clone(), "cache", "size", "--output-format", "machine"], tmp.path())?
+        assert rc_sz.0 == 0
+        assert std.text.parse_u64(rc_sz.1.trim())? > 0
+
+        // 2. uv tool run --from greeter greet-cli --flag world
+        let rt_run = run_uv_with_env(
+            bin,
+            ["--cache-dir", cache_dir.clone(), "--offline", "tool", "run", "--from", "greeter", "greet-cli", "--flag", "world"],
+            tmp.path(),
+            env_ov,
+        )?
+        assert rt_run.0 == 0
+        assert rt_run.1.trim() == "HI:--flag,world"
+
+        // 3. uv tool install greeter -> creates shim in tool_bin -> execute shim directly!
+        let rt_inst = run_uv_with_env(
+            bin,
+            ["--cache-dir", cache_dir.clone(), "--offline", "tool", "install", "greeter"],
+            tmp.path(),
+            env_ov,
+        )?
+        assert rt_inst.0 == 0
+        assert rt_inst.2.contains("Installed 1 executable: greet-cli")
+
+        let shim_path = std.path.join(tool_bin, "greet-cli")
+        assert uv.file_exists(shim_path)?
+        let r_shim = run_uv(shim_path, ["from-shim"], tmp.path())?
+        assert r_shim.0 == 0
+        assert r_shim.1.trim() == "HI:from-shim"
+
+        // 4. uv tool list & uninstall
+        let rt_list = run_uv_with_env(bin, ["tool", "list"], tmp.path(), env_ov)?
+        assert rt_list.0 == 0
+        assert rt_list.1.contains("greeter v2.0.0")
+        assert rt_list.1.contains("- greet-cli")
+
+        let rt_un = run_uv_with_env(bin, ["tool", "uninstall", "greeter"], tmp.path(), env_ov)?
+        assert rt_un.0 == 0
+        assert !uv.file_exists(shim_path)?
+
+        // 5. PEP 723 inline script metadata via `uv run script.py`
+        let script_path = tmp.join("hello.py")?
+        let script_src = "# /// script\n# dependencies = [\"greeter>=2.0\"]\n# ///\n"
+        script_src.push("import greeter\nprint('PEP723:' + greeter.__name__)\n")
+        uv.write_text_file(script_path, script_src)?
+
+        let r_pep723 = run_uv(
+            bin,
+            ["--cache-dir", cache_dir.clone(), "--offline", "run", script_path],
+            tmp.path(),
+        )?
+        assert r_pep723.0 == 0
+        assert r_pep723.1.trim() == "PEP723:greeter"
+
+        // 6. uv cache prune & clean
+        let rc_prune = run_uv(bin, ["--cache-dir", cache_dir.clone(), "cache", "prune"], tmp.path())?
+        assert rc_prune.0 == 0
+        let rc_clean = run_uv(bin, ["--cache-dir", cache_dir.clone(), "cache", "clean"], tmp.path())?
+        assert rc_clean.0 == 0
+        let rc_sz0 = run_uv(bin, ["--cache-dir", cache_dir.clone(), "cache", "size", "--output-format", "machine"], tmp.path())?
+        assert rc_sz0.0 == 0
+        assert rc_sz0.1.trim() == "0"
     }
 }

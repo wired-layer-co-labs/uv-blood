@@ -33,7 +33,15 @@ pub fn run_self(ctx: uv.cmd.Context) -> u8 needs { std.sys.Stdio } fails { uv.Er
         return 0
     }
     if sub == "update" {
-        return uv.cmd.fail_usage("`uv self update` is not supported in uv-blood")
+        if ctx.args.has_option("--dry-run") {
+            ctx.status("Current version: uv ${uv.cmd.UV_VERSION} (uv-blood, source build)")
+            ctx.status("Self-update is not available for source-built uv-blood; rebuild with `git pull && blood build uv.main -o bin/uv`.")
+            return 0
+        }
+        uv.cmd.eprintln_err("error: Self-update is not available for uv-blood (built from source).")
+        uv.cmd.eprintln_err("")
+        uv.cmd.eprintln_err("hint: Pull the latest source and rebuild with `blood build uv.main -o bin/uv`.")
+        return 1
     }
     uv.cmd.fail_usage("unrecognized subcommand 'uv self $sub'")
 }

@@ -1,12 +1,639 @@
-/// Placeholder handler for `uv tool` — owned by p3 (`luotasss`).
-/// See `docs/COMMANDS.md` for the calling convention.
+/// Handlers for `uv tool` (`run`, `install`, `list`, `uninstall`, `dir`).
 namespace uv.cmd_tool
 
-pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
-    let sub = ctx.args.subcommand ?? ""
-    if sub.is_empty() {
-        uv.cmd.write_stdout(uv.cli.help_text(false, "tool"))?
-        return 2
+/// A parsed `[console_scripts]` entry (`name = module:attr`).
+@derive(std.Eq, std.Show)
+pub struct ConsoleScript {
+    pub name: str,
+    pub module: str,
+    pub attr: str,
+}
+
+/// Receipt persisted inside `<tools_dir>/<name>/uv-receipt.toml`.
+@derive(std.Eq, std.Show)
+pub struct ToolReceipt {
+    pub name: str,
+    pub version: str,
+    pub entrypoints: Vec<str>,
+}
+
+/// Default persistent tools directory (`UV_TOOL_DIR`, else `$XDG_DATA_HOME/uv/tools`, else `$HOME/.local/share/uv/tools`).
+pub fn default_tools_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("UV_TOOL_DIR") {
+        .Some(v) => if !v.is_empty() { return v },
+        .None => {},
     }
-    uv.cmd.fail_usage("`uv tool $sub` is not implemented yet")
+    match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(x) => if !x.is_empty() { return std.path.join(x, "uv/tools") },
+        .None => {},
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if !h.is_empty() { return std.path.join(h, ".local/share/uv/tools") },
+        .None => {},
+    }
+    ".local/share/uv/tools"
+}
+
+/// Default tool executable shim directory (`UV_TOOL_BIN_DIR`, else `$XDG_BIN_HOME`, else `$HOME/.local/bin`).
+pub fn default_tool_bin_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("UV_TOOL_BIN_DIR") {
+        .Some(v) => if !v.is_empty() { return v },
+        .None => {},
+    }
+    match std.sys.Env.var("XDG_BIN_HOME") {
+        .Some(x) => if !x.is_empty() { return x },
+        .None => {},
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if !h.is_empty() { return std.path.join(h, ".local/bin") },
+        .None => {},
+    }
+    ".local/bin"
+}
+
+/// Parse `[console_scripts]` entries from a wheel's `*.dist-info/entry_points.txt`.
+pub fn parse_entry_points_console_scripts(text: str) -> Vec<ConsoleScript> {
+    let out: Vec<ConsoleScript> = []
+    let in_console = false
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line_view: view str = text[start..end]
+        let line = std.text.trim(line_view)
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let section_view: view str = line[1..line.len() - 1]
+            let section = std.text.trim(section_view)
+            in_console = section == "console_scripts"
+            continue
+        }
+        if !in_console {
+            continue
+        }
+        try {
+            let eq = std.text.split_once(line, "=")?
+            let script_name = std.text.trim(eq.before)
+            let rhs_raw = std.text.trim(eq.after)
+            // Strip optional extras marker `[extra]` from entry point value.
+            let rhs = try {
+                let br = std.text.split_once(rhs_raw, "[")?
+                std.text.trim(br.before)
+            } catch {
+                NotFound => rhs_raw,
+            }
+            if script_name.is_empty() || rhs.is_empty() {
+                continue
+            }
+            let target = std.text.split_once(rhs, ":")?
+            let module = std.text.trim(target.before)
+            let attr = std.text.trim(target.after)
+            if !module.is_empty() && !attr.is_empty() {
+                out.push(ConsoleScript {
+                    name: move script_name,
+                    module: move module,
+                    attr: move attr,
+                })
+            }
+        } catch {
+            NotFound => {},
+        }
+    }
+    out
+}
+
+/// Render a standalone POSIX executable Python console-script wrapper bound to `python_path`.
+pub fn render_console_script_wrapper(python_path: str, script: ConsoleScript) -> str {
+    let out = "#!$python_path\n"
+    out.push("import importlib\n")
+    out.push("import sys\n\n")
+    out.push("if __name__ == \"__main__\":\n")
+    out.push("    _mod = importlib.import_module(\"${script.module}\")\n")
+    out.push("    _fn = _mod\n")
+    out.push("    for _part in \"${script.attr}\".split(\".\"):\n")
+    out.push("        _fn = getattr(_fn, _part)\n")
+    out.push("    sys.exit(_fn())\n")
+    out
+}
+
+/// Render a persistent tool receipt (`uv-receipt.toml`).
+pub fn render_tool_receipt(receipt: ToolReceipt) -> str {
+    let out = "[tool]\n"
+    out.push("name = \"${receipt.name}\"\n")
+    out.push("version = \"${receipt.version}\"\n")
+    out.push("entrypoints = [")
+    for i in 0..receipt.entrypoints.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push("\"${receipt.entrypoints[i]}\"")
+    }
+    out.push("]\n")
+    out
+}
+
+/// Parse a persistent tool receipt (`uv-receipt.toml`).
+pub fn parse_tool_receipt(text: str) -> ToolReceipt fails { uv.Error } {
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        e => fail uv.Error { message: "invalid tool receipt: $e" },
+    }
+    let tool_tbl = match doc.get_table("tool") {
+        .Some(t) => t,
+        .None => fail uv.Error { message: "tool receipt missing [tool] table" },
+    }
+    let name = match tool_tbl.get_str("name") {
+        .Some(n) => n,
+        .None => fail uv.Error { message: "tool receipt missing tool.name" },
+    }
+    let version = match tool_tbl.get_str("version") {
+        .Some(v) => v,
+        .None => "0.0.0",
+    }
+    let entrypoints: Vec<str> = []
+    if tool_tbl.get_array("entrypoints") is .Some(arr) {
+        for item in move arr {
+            match move item {
+                .Str { v } => entrypoints.push(v),
+                _ => {},
+            }
+        }
+    }
+    ToolReceipt {
+        name: move name,
+        version: move version,
+        entrypoints: move entrypoints,
+    }
+}
+
+priv fn write_executable_script(path: str, content: str) needs { std.sys.Fs } fails { uv.Error } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() {
+            uv.make_dir_all(parent)?
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot open $p: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, content)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot write $p: ${kind.message()}" },
+    }
+    try {
+        std.sys.set_file_mode(fd, 493u32)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            let is_notsup = match kind {
+                std.sys.IoKind.Other { code } => code == std.os.ENOTSUP,
+                _ => false,
+            }
+            if !is_notsup {
+                fail uv.Error { message: "cannot chmod $p: ${kind.message()}" }
+            }
+        },
+    }
+}
+
+priv fn dist_info_matches_package(dist_dir: str, entry_name: str, target_norm: str) -> bool needs { std.sys.Fs } fails { uv.Error } {
+    let md_path = std.path.join(dist_dir, "METADATA")
+    if uv.file_exists(md_path)? {
+        let raw = uv.read_text_file(md_path)?
+        let parsed = try uv.metadata.parse_metadata(raw)
+        if parsed is .Ok(m) {
+            return m.name == target_norm
+        }
+    }
+    let stem_view: view str = entry_name[0..entry_name.len() - 10]
+    let found = try std.text.split_once(stem_view, "-")
+    match found {
+        .Ok(p) => uv.pep508.normalize_name(p.before) == target_norm,
+        .Err(_) => false,
+    }
+}
+
+/// Materialize console script wrappers from `<venv>/site-packages/<pkg>-*.dist-info/entry_points.txt`
+/// into `venv.bin_dir`, returning the list of executable names belonging to `pkg_name`.
+priv fn materialize_console_scripts(venv: uv.venv.Venv, pkg_name: str) -> Vec<str> needs { std.sys.Fs } fails { uv.Error } {
+    let target = uv.pep508.normalize_name(pkg_name)
+    let created: Vec<str> = []
+    if !uv.is_dir(venv.site_packages)? {
+        return created
+    }
+    let entries = uv.list_dir_names(venv.site_packages)?
+    for entry in entries {
+        if !entry.ends_with(".dist-info") {
+            continue
+        }
+        let dist_dir = std.path.join(venv.site_packages, entry)
+        if !uv.is_dir(dist_dir)? {
+            continue
+        }
+        if !dist_info_matches_package(dist_dir, entry, target)? {
+            continue
+        }
+        let ep_path = std.path.join(dist_dir, "entry_points.txt")
+        if uv.file_exists(ep_path)? {
+            let ep_text = uv.read_text_file(ep_path)?
+            let scripts = parse_entry_points_console_scripts(ep_text)
+            for sc in scripts {
+                let wrapper = render_console_script_wrapper(venv.python, sc)
+                let dest = std.path.join(venv.bin_dir, sc.name)
+                write_executable_script(dest, wrapper)?
+                if !created.contains(sc.name) {
+                    created.push(sc.name.clone())
+                }
+            }
+        }
+        // Also collect any `.data/scripts/*` binaries recorded in RECORD under `../../bin/` or similar.
+        let rec_path = std.path.join(dist_dir, "RECORD")
+        if uv.file_exists(rec_path)? {
+            let rec = uv.read_text_file(rec_path)?
+            for line in rec.lines() {
+                let rel = try {
+                    let p = std.text.split_once(line, ",")?
+                    p.before
+                } catch {
+                    NotFound => line.clone(),
+                }
+                let candidate = std.path.normalize(std.path.join(venv.site_packages, rel))
+                let norm_bin = std.path.normalize(venv.bin_dir)
+                if std.path.is_under_in(std.path.PathFlavor.Posix, candidate, norm_bin) {
+                    try {
+                        let p = std.text.rsplit_once(candidate, "/")?
+                        let exe = p.after
+                        if !exe.is_empty() && !created.contains(exe) {
+                            created.push(exe)
+                        }
+                    } catch {
+                        NotFound => {},
+                    }
+                }
+            }
+        }
+    }
+    created
+}
+
+priv fn install_resolution_into_venv(
+    ctx: uv.cmd.Context,
+    res: uv.resolver.Resolution,
+    venv_dir: str,
+    py_path: str,
+) -> uv.venv.Venv needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } fails { uv.Error } {
+    uv.venv.create_venv(venv_dir, py_path)?
+    let venv = uv.venv.open_venv(venv_dir)?
+    let supported = uv.tags.supported_tags_host(venv.python_version)
+    for rp in res.packages {
+        let best_idx: Option<u64> = .None
+        let best_rank: u64 = 0
+        for fi in 0..rp.files.len() {
+            let f = rp.files[fi].clone()
+            if !uv.tags.is_wheel_filename(f.filename) {
+                continue
+            }
+            if uv.tags.wheel_rank(f.filename, supported) is .Some(rank) {
+                if best_idx.is_none() || rank < best_rank {
+                    best_idx = .Some(fi)
+                    best_rank = rank
+                }
+            }
+        }
+        let .Some(idx) = best_idx else {
+            fail uv.Error { message: "no compatible wheel found for ${rp.name}==${rp.version}" }
+        }
+        let entry = rp.files[idx].clone()
+        let wheel_path = uv.index.download_file(entry, ctx.settings.cache_dir, ctx.settings.offline)?
+        uv.install.install_wheel(venv, wheel_path, true)?
+    }
+    venv
+}
+
+priv fn resolution_env_key(res: uv.resolver.Resolution, py_ver: str) -> str {
+    let sig = "py=$py_ver\n"
+    let lines: Vec<str> = []
+    for rp in res.packages {
+        lines.push("${rp.name}==${rp.version}")
+    }
+    lines.sort()
+    for l in lines {
+        sig.push(l)
+        sig.push("\n")
+    }
+    let hex = uv.index.sha256_hex(std.bytes.of_str(sig))
+    if hex.len() > 16 {
+        hex[0..16].clone()
+    } else {
+        hex
+    }
+}
+
+priv fn build_tool_requirements(ctx: uv.cmd.Context, main_spec: str) -> (uv.pep508.Requirement, Vec<uv.pep508.Requirement>) fails { uv.Error } {
+    let primary = uv.pep508.Requirement.parse(main_spec)?
+    let reqs: Vec<uv.pep508.Requirement> = [primary.clone()]
+    for w in ctx.args.option_values("--with") {
+        let parsed = uv.pep508.Requirement.parse(w)?
+        reqs.push(move parsed)
+    }
+    (primary, reqs)
+}
+
+priv fn cmd_dir(ctx: uv.cmd.Context) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    if ctx.args.has_option("--bin") {
+        uv.cmd.println_out(default_tool_bin_dir())?
+    } else {
+        uv.cmd.println_out(default_tools_dir())?
+    }
+    0
+}
+
+priv fn cmd_run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    if ctx.args.positionals.is_empty() {
+        return uv.cmd.fail_usage("the following required arguments were not provided: <COMMAND>")
+    }
+
+    let raw_cmd = ctx.args.positionals[0].clone()
+    let main_spec = ctx.args.option_value("--from") ?? raw_cmd.clone()
+    let (primary, reqs) = build_tool_requirements(ctx, main_spec)?
+
+    // When --from is omitted and positional[0] had version specifiers (e.g. `ruff==0.5.0`),
+    // run the package's normalized name as the default executable.
+    let exe_name = if ctx.args.option_value("--from").is_some() {
+        raw_cmd.clone()
+    } else {
+        primary.name.clone()
+    }
+
+    let py_path = uv.venv.find_python(ctx.cwd, ctx.settings.python)?
+    let py_ver = uv.venv.interpreter_version(py_path)?
+
+    let opts = uv.resolver.ResolveOptions {
+        index_url: ctx.index_url.clone(),
+        cache_root: ctx.settings.cache_dir.clone(),
+        offline: ctx.settings.offline,
+        python_full_version: py_ver.clone(),
+        allow_prereleases: ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow",
+        root_extras: ctx.args.option_values("--extra"),
+    }
+    let res = uv.resolver.resolve(reqs, opts)?
+
+    let env_key = resolution_env_key(res, py_ver)
+    let env_root = std.path.join(
+        std.path.join(ctx.settings.cache_dir, "tools-venvs"),
+        "${primary.name}-$env_key",
+    )
+    let ready_marker = std.path.join(env_root, ".uv-tool-ready")
+    let isolated = ctx.args.has_option("--isolated") || ctx.args.has_option("--refresh") || ctx.settings.no_cache
+
+    let venv = if !isolated && uv.file_exists(ready_marker)? {
+        uv.venv.open_venv(env_root)?
+    } else {
+        if uv.file_exists(env_root)? {
+            uv.remove_tree(env_root)?
+        }
+        uv.make_dir_all(std.path.join(ctx.settings.cache_dir, "tools-venvs"))?
+        let v = install_resolution_into_venv(ctx, res, env_root, py_path)?
+        for rp in res.packages {
+            let _ = materialize_console_scripts(v, rp.name)?
+        }
+        uv.write_text_file(ready_marker, "ok\n")?
+        v
+    }
+
+    let script_path = std.path.join(venv.bin_dir, exe_name)
+    let cmd = if uv.file_exists(script_path)? {
+        std.sys.command(script_path)
+    } else {
+        // Fallback: try `python -m <exe_name>` with hyphens mapped to underscores.
+        let c = std.sys.command(venv.python)
+        std.sys.arg(mut c, "-m")
+        std.sys.arg(mut c, exe_name.replace("-", "_"))
+        c
+    }
+    for i in 1..ctx.args.positionals.len() {
+        std.sys.arg(mut cmd, ctx.args.positionals[i].clone())
+    }
+    std.sys.in_dir(mut cmd, ctx.cwd)
+    cmd.env = .Some(uv.cmd.build_venv_env(venv))
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "failed to run tool `$p`: ${kind.message()}" },
+    }
+    if !out.stdout.is_empty() {
+        uv.cmd.write_stdout(out.stdout)?
+    }
+    if !out.stderr.is_empty() {
+        try {
+            std.sys.Stdio.write_err_bytes(out.stderr)?
+        } catch {
+            std.sys.IoError { .. } => {},
+        }
+    }
+    uv.cmd.exit_code_from_status(out.status)
+}
+
+priv fn cmd_install(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    if ctx.args.positionals.is_empty() && ctx.args.option_value("--from").is_none() {
+        return uv.cmd.fail_usage("the following required arguments were not provided: <PACKAGE>")
+    }
+
+    let main_spec = match ctx.args.option_value("--from") {
+        .Some(f) => f,
+        .None => ctx.args.positionals[0].clone(),
+    }
+    let (primary, reqs) = build_tool_requirements(ctx, main_spec)?
+    let tool_name = primary.name.clone()
+
+    let tools_dir = default_tools_dir()
+    let bin_dir = default_tool_bin_dir()
+    let tool_env = std.path.join(tools_dir, tool_name)
+    let force = ctx.args.has_option("--force") || ctx.args.has_option("--reinstall")
+
+    if uv.file_exists(tool_env)? {
+        if force {
+            uv.remove_tree(tool_env)?
+        } else {
+            fail uv.Error { message: "`$tool_name` is already installed (use `--force` to reinstall)" }
+        }
+    }
+
+    let py_path = uv.venv.find_python(ctx.cwd, ctx.settings.python)?
+    let py_ver = uv.venv.interpreter_version(py_path)?
+    let opts = uv.resolver.ResolveOptions {
+        index_url: ctx.index_url.clone(),
+        cache_root: ctx.settings.cache_dir.clone(),
+        offline: ctx.settings.offline,
+        python_full_version: py_ver,
+        allow_prereleases: ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow",
+        root_extras: ctx.args.option_values("--extra"),
+    }
+    let res = uv.resolver.resolve(reqs, opts)?
+
+    let installed_version = "0.0.0"
+    for rp in res.packages {
+        if rp.name == tool_name {
+            installed_version = rp.version.clone()
+            break
+        }
+    }
+
+    uv.make_dir_all(tools_dir)?
+    uv.make_dir_all(bin_dir)?
+    let venv = install_resolution_into_venv(ctx, res, tool_env, py_path)?
+
+    let entrypoints = materialize_console_scripts(venv, tool_name)?
+    if entrypoints.is_empty() {
+        uv.remove_tree(tool_env)?
+        fail uv.Error { message: "no executables are provided by package `$tool_name`" }
+    }
+
+    // Install executable shims into `bin_dir` forwarding to the tool environment's script.
+    for ep in entrypoints {
+        let target_exe = std.path.join(venv.bin_dir, ep)
+        let shim_path = std.path.join(bin_dir, ep)
+        let shim = "#!/bin/sh\nexec \"$target_exe\" \"$$@\"\n"
+        write_executable_script(shim_path, shim)?
+    }
+
+    let receipt = ToolReceipt {
+        name: tool_name.clone(),
+        version: installed_version.clone(),
+        entrypoints: entrypoints.clone(),
+    }
+    uv.write_text_file(std.path.join(tool_env, "uv-receipt.toml"), render_tool_receipt(receipt))?
+
+    let exe_list = std.text.join(entrypoints, ", ")
+    let noun = if entrypoints.len() == 1 { "executable" } else { "executables" }
+    ctx.status("Installed ${entrypoints.len()} $noun: $exe_list")
+    0
+}
+
+priv fn cmd_list(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let tools_dir = default_tools_dir()
+    if !uv.is_dir(tools_dir)? {
+        return 0
+    }
+    let dirs = uv.list_dir_names(tools_dir)?
+    dirs.sort()
+    let show_paths = ctx.args.has_option("--show-paths")
+    let show_python = ctx.args.has_option("--show-python")
+
+    for name in dirs {
+        let env_dir = std.path.join(tools_dir, name)
+        if !uv.is_dir(env_dir)? {
+            continue
+        }
+        let receipt_path = std.path.join(env_dir, "uv-receipt.toml")
+        let receipt = if uv.file_exists(receipt_path)? {
+            parse_tool_receipt(uv.read_text_file(receipt_path)?)?
+        } else {
+            ToolReceipt { name: name.clone(), version: "0.0.0", entrypoints: [] }
+        }
+        let header = "${receipt.name} v${receipt.version}"
+        if show_python {
+            let v_res = try uv.venv.open_venv(env_dir)
+            if v_res is .Ok(v) {
+                header.push(" [python ${v.python_version}]")
+            }
+        }
+        if show_paths {
+            header.push(" ($env_dir)")
+        }
+        uv.cmd.println_out(header)?
+        for ep in receipt.entrypoints {
+            uv.cmd.println_out("- $ep")?
+        }
+    }
+    0
+}
+
+priv fn remove_file_if_exists(path: str) needs { std.sys.Fs } fails { uv.Error } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            if !(kind is std.sys.IoKind.NotFound) {
+                fail uv.Error { message: "cannot remove $p: ${kind.message()}" }
+            }
+        },
+    }
+}
+
+priv fn cmd_uninstall(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let tools_dir = default_tools_dir()
+    let bin_dir = default_tool_bin_dir()
+
+    let targets: Vec<str> = []
+    if ctx.args.has_option("--all") {
+        if uv.is_dir(tools_dir)? {
+            let dirs = uv.list_dir_names(tools_dir)?
+            for d in dirs {
+                if uv.is_dir(std.path.join(tools_dir, d))? {
+                    targets.push(d.clone())
+                }
+            }
+        }
+    } else {
+        if ctx.args.positionals.is_empty() {
+            return uv.cmd.fail_usage("the following required arguments were not provided: <NAME> (or --all)")
+        }
+        for p in ctx.args.positionals {
+            targets.push(uv.pep508.normalize_name(p))
+        }
+    }
+
+    let removed_exes: Vec<str> = []
+    for name in targets {
+        let env_dir = std.path.join(tools_dir, name)
+        if !uv.is_dir(env_dir)? {
+            fail uv.Error { message: "`$name` is not installed" }
+        }
+        let receipt_path = std.path.join(env_dir, "uv-receipt.toml")
+        if uv.file_exists(receipt_path)? {
+            let receipt = parse_tool_receipt(uv.read_text_file(receipt_path)?)?
+            for ep in receipt.entrypoints {
+                remove_file_if_exists(std.path.join(bin_dir, ep))?
+                removed_exes.push(ep.clone())
+            }
+        }
+        uv.remove_tree(env_dir)?
+    }
+
+    if removed_exes.is_empty() {
+        ctx.status("Uninstalled ${targets.len()} tool(s)")
+    } else {
+        let list = std.text.join(removed_exes, ", ")
+        let noun = if removed_exes.len() == 1 { "executable" } else { "executables" }
+        ctx.status("Uninstalled ${removed_exes.len()} $noun: $list")
+    }
+    0
+}
+
+/// Dispatch `uv tool <run|install|list|uninstall|dir>`.
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let sub = match ctx.args.subcommand {
+        .Some(s) => s,
+        .None => {
+            uv.cmd.write_stdout(uv.cli.help_text(false, "tool"))?
+            return 2
+        },
+    }
+    match sub {
+        "dir" => cmd_dir(ctx)?,
+        "run" => cmd_run(ctx)?,
+        "install" => cmd_install(ctx)?,
+        "list" => cmd_list(ctx)?,
+        "uninstall" => cmd_uninstall(ctx)?,
+        "upgrade" | "audit" | "update-shell" => uv.cmd.fail_usage("`uv tool $sub` is not supported in uv-blood yet"),
+        _ => uv.cmd.fail_usage("unrecognized subcommand 'uv tool $sub'"),
+    }
 }

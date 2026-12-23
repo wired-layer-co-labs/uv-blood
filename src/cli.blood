@@ -227,6 +227,8 @@ priv fn base_bool_flags() -> Vec<FlagSpec> {
         flag("--upgrade"),
         flag("--locked"),
         flag("--no-sync"),
+        flag("--no-install-project"),
+        flag("--no-install-workspace"),
         flag("--no-editable"),
         flag("--compile-bytecode"),
         flag("--no-compile-bytecode"),
@@ -351,7 +353,7 @@ priv fn tool_run_flags() -> Vec<FlagSpec> {
     flags_with(
         [
             vflag("--from"),
-            vflag("--with"),
+            svflag("--with", "-w"),
             vflag("--with-editable"),
             vflag("--with-requirements"),
             vflag("--env-file"),
@@ -367,7 +369,7 @@ priv fn tool_install_flags() -> Vec<FlagSpec> {
     flags_with(
         [
             vflag("--from"),
-            vflag("--with"),
+            svflag("--with", "-w"),
             vflag("--with-editable"),
             vflag("--with-requirements"),
             svflag("--constraints", "-c"),
@@ -525,6 +527,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
                 vflag("--group"),
                 vflag("--bounds"),
                 vflag("--package"),
+                svflag("--marker", "-m"),
                 svflag("--requirements", "-r"),
                 svflag("--editable", "-e"),
             ],
@@ -660,7 +663,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
                     ],
                 ),
             ),
-            sub("dir", flags_with([], [])),
+            sub("dir", flags_with([], [flag("--bin")])),
             sub("update-shell", flags_with([], [])),
             sub("upgrade", flags_with([vflag("--package")], [flag("--all")])),
         ],
@@ -769,7 +772,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
         flags_with([], []),
         [
             sub("metadata", flags_with([], [])),
-            sub("dir", flags_with([], [])),
+            sub("dir", flags_with([], [flag("--bin")])),
             sub("list", flags_with([], [])),
         ],
     ))
@@ -779,7 +782,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
         [
             sub("clean", flags_with([], [flag("--dry-run"), flag("--ci")])),
             sub("prune", flags_with([], [flag("--dry-run"), flag("--ci")])),
-            sub("dir", flags_with([], [])),
+            sub("dir", flags_with([], [flag("--bin")])),
             sub("size", flags_with([], [sflag("--human", "-H")])),
         ],
     ))

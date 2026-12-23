@@ -163,3 +163,27 @@ test "lock, tree, and export resolve real dependencies from cached simple index 
         assert exp_out.contains("--hash=sha256:abcdef0123456789")
     }
 }
+
+test "parse_pep723_script extracts requires-python and dependencies" {
+    let src = "#!/usr/bin/env -S uv run\n"
+    src.push("# /// script\n")
+    src.push("# requires-python = \">=3.11\"\n")
+    src.push("# dependencies = [\n")
+    src.push("#   \"requests>=2.31\",\n")
+    src.push("#   \"rich\",\n")
+    src.push("# ]\n")
+    src.push("# ///\n")
+    src.push("import requests\n")
+
+    let parsed = uv.cmd_project.parse_pep723_script(src)?
+    match parsed {
+        .Some(meta) => {
+            assert meta.requires_python == .Some(">=3.11")
+            assert meta.dependencies == ["requests>=2.31", "rich"]
+        },
+        .None => assert false,
+    }
+
+    let plain = "print('no metadata')\n"
+    assert uv.cmd_project.parse_pep723_script(plain)? == .None
+}
