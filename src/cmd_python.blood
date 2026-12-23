@@ -1,9 +1,32 @@
 /// `uv python` command handlers:
-/// `list`, `find`, `pin`, `dir`, plus explicit unsupported errors for `install`/`uninstall`/`update-shell`.
+/// `list`, `find`, `install`, `upgrade`, `uninstall`, `pin`, `dir`, `update-shell`.
 namespace uv.cmd_python
 
-pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
-    let sub = ctx.args.subcommand ?? ""
+priv const DEFAULT_RELEASES_URL: str = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
+priv const MAX_RELEASE_JSON_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_TARBALL_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const GZIP_STEP_BYTES: u64 = 65_536u64
+priv const MANAGED_SUFFIX: str = "-linux-x86_64-gnu"
+priv const ASSET_SUFFIX: str = "-x86_64-unknown-linux-gnu-install_only.tar.gz"
+
+@derive(std.Eq, std.Show)
+pub struct ReleaseAsset {
+    pub name: str,
+    pub version: str,
+    pub url: str,
+    pub size: Option<u64>,
+    pub sha256: Option<str>,
+}
+
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let sub = match ctx.args.subcommand {
+        .Some(s) => s,
+        .None => if !ctx.args.positionals.is_empty() && ctx.args.positionals[0] == "upgrade" {
+            "upgrade"
+        } else {
+            ""
+        },
+    }
     if sub.is_empty() {
         uv.cmd.write_stdout(uv.cli.help_text(false, "python"))?
         return 2
@@ -13,18 +36,10 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         "find" => cmd_find(ctx)?,
         "pin" => cmd_pin(ctx)?,
         "dir" => cmd_dir(ctx)?,
-        "install" => {
-            uv.cmd.eprintln_err("error: `uv python install` is not supported in uv-blood (managed Python downloads are unavailable; install Python via your system package manager)")
-            2
-        },
-        "uninstall" => {
-            uv.cmd.eprintln_err("error: `uv python uninstall` is not supported in uv-blood (managed Python installations are unavailable)")
-            2
-        },
-        "update-shell" => {
-            uv.cmd.eprintln_err("error: `uv python update-shell` is not supported in uv-blood")
-            2
-        },
+        "install" => cmd_install(ctx)?,
+        "upgrade" => cmd_upgrade(ctx)?,
+        "uninstall" => cmd_uninstall(ctx)?,
+        "update-shell" => cmd_update_shell(ctx)?,
         _ => uv.cmd.fail_usage("unrecognized subcommand 'python $sub'"),
     }
 }
@@ -38,6 +53,15 @@ pub fn is_valid_pin_request(raw: str) -> bool {
     if s.starts_with("/") || s.starts_with("./") || s.starts_with("../") {
         return true
     }
+    parse_python_request(s).is_some()
+}
+
+/// Parse a Python version request like `3.12`, `3.12.7`, `cpython-3.12`, `cpython@3.12`, or `python3.12`.
+pub fn parse_python_request(raw: str) -> Option<str> {
+    let s = std.text.trim(raw)
+    if s.is_empty() || s.contains("\n") || s.contains("\r") || s.contains(" ") || s.contains("\t") {
+        return .None
+    }
     let body = if s.starts_with("cpython-") {
         s[8..s.len()].clone()
     } else if s.starts_with("cpython@") {
@@ -48,15 +72,15 @@ pub fn is_valid_pin_request(raw: str) -> bool {
         s.clone()
     }
     if body.is_empty() {
-        return false
+        return .None
     }
     let parts = std.text.split(body, ".")
     if parts.is_empty() || parts.len() > 3 {
-        return false
+        return .None
     }
     for part in parts {
         if part.is_empty() {
-            return false
+            return .None
         }
         let ok = try {
             let _ = std.text.parse_u64(part)?
@@ -65,13 +89,406 @@ pub fn is_valid_pin_request(raw: str) -> bool {
             _ => false,
         }
         if !ok {
-            return false
+            return .None
         }
     }
-    true
+    .Some(body)
+}
+
+/// Canonical managed installation directory name for CPython on Linux x86_64.
+pub fn managed_dir_name(version: str) -> str {
+    "cpython-$version$MANAGED_SUFFIX"
+}
+
+/// Extract the CPython version from a managed directory name like `cpython-3.12.16-linux-x86_64-gnu`.
+pub fn parse_managed_dir_version(dir_name: str) -> Option<str> {
+    if !dir_name.starts_with("cpython-") || !dir_name.ends_with(MANAGED_SUFFIX) {
+        return .None
+    }
+    let start: u64 = 8u64
+    let end: u64 = dir_name.len() - MANAGED_SUFFIX.len()
+    if end <= start {
+        return .None
+    }
+    let ver = dir_name[start..end].clone()
+    if parse_python_request(ver).is_some() {
+        .Some(ver)
+    } else {
+        .None
+    }
+}
+
+priv fn major_minor_of(ver: str) -> str {
+    let parts = std.text.split(ver, ".")
+    if parts.len() >= 2 {
+        "${parts[0]}.${parts[1]}"
+    } else {
+        ver.clone()
+    }
+}
+
+priv fn parse_asset_version(asset_name: str) -> Option<str> {
+    if !asset_name.starts_with("cpython-") || !asset_name.ends_with(ASSET_SUFFIX) {
+        return .None
+    }
+    if asset_name.contains("freethreaded") || asset_name.contains("debug") {
+        return .None
+    }
+    let body = asset_name[8..(asset_name.len() - ASSET_SUFFIX.len())].clone()
+    let plus_pos: Option<u64> = try {
+        Option.Some(std.text.find(body, "+")?)
+    } catch {
+        NotFound => .None,
+    }
+    let .Some(idx) = plus_pos else {
+        return .None
+    }
+    let ver = body[0..idx].clone()
+    let parts = std.text.split(ver, ".")
+    if parts.len() != 3 {
+        return .None
+    }
+    if parse_python_request(ver).is_some() {
+        .Some(ver)
+    } else {
+        .None
+    }
+}
+
+priv fn cursor_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { uv.Error } {
+    try {
+        c.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail uv.Error { message: "invalid release metadata JSON" },
+    }
+}
+
+priv fn opt_str_field(c: std.json.Cursor, key: str) -> Option<str> fails { uv.Error } {
+    let .Some(v) = cursor_field(c, key)? else {
+        return .None
+    }
+    let k = try { v.kind()? } catch { std.json.Bad { .. } => fail uv.Error { message: "invalid release metadata JSON" } }
+    match k {
+        .Str => {
+            let s = try { v.as_str()? } catch { std.json.Bad { .. } => fail uv.Error { message: "invalid release metadata JSON" } }
+            .Some(s)
+        },
+        _ => .None,
+    }
+}
+
+priv fn opt_u64_field(c: std.json.Cursor, key: str) -> Option<u64> fails { uv.Error } {
+    let .Some(v) = cursor_field(c, key)? else {
+        return .None
+    }
+    let k = try { v.kind()? } catch { std.json.Bad { .. } => fail uv.Error { message: "invalid release metadata JSON" } }
+    match k {
+        .Number => {
+            let n = try { v.as_u64()? } catch { std.json.Bad { .. } => return .None }
+            .Some(n)
+        },
+        _ => .None,
+    }
+}
+
+/// Parse `python-build-standalone` GitHub Release JSON and extract Linux x86_64 `install_only.tar.gz` CPython assets.
+pub fn parse_release_assets(json_text: str) -> Vec<ReleaseAsset> fails { uv.Error } {
+    let src: [u8] = json_text
+    let root = std.json.Cursor.new(src)
+    let .Some(assets_c) = cursor_field(root, "assets")? else {
+        fail uv.Error { message: "release metadata JSON has no 'assets' array" }
+    }
+    let out: Vec<ReleaseAsset> = []
+    let it = assets_c
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail uv.Error { message: "invalid release assets JSON" },
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let name = opt_str_field(elem, "name")? ?? ""
+        let .Some(version) = parse_asset_version(name) else {
+            continue
+        }
+        let url = opt_str_field(elem, "browser_download_url")? ?? ""
+        if url.is_empty() {
+            continue
+        }
+        let size = opt_u64_field(elem, "size")?
+        let sha256: Option<str> = match opt_str_field(elem, "digest")? {
+            .Some(d) => if d.starts_with("sha256:") {
+                .Some(d[7..d.len()].clone())
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+        out.push(ReleaseAsset { name, version, url, size, sha256 })
+    }
+    out
+}
+
+priv fn compare_versions(a: str, b: str) -> Ordering {
+    let va = try { Option.Some(uv.pep440.Version.parse(a)?) } catch { _ => .None }
+    let vb = try { Option.Some(uv.pep440.Version.parse(b)?) } catch { _ => .None }
+    if va is .Some(pa) {
+        if vb is .Some(pb) {
+            return pa.cmp(pb)
+        }
+    }
+    std.text.cmp(a, b)
+}
+
+/// Select the highest-version matching `ReleaseAsset` for `request` (or latest overall when `.None`).
+pub fn select_release_asset(assets: Vec<ReleaseAsset>, request: Option<str>) -> Option<ReleaseAsset> {
+    let clean_req: Option<str> = match request {
+        .Some(r) => {
+            if r.trim().is_empty() {
+                .None
+            } else {
+                let .Some(parsed) = parse_python_request(r) else {
+                    return .None
+                }
+                .Some(parsed)
+            }
+        },
+        .None => .None,
+    }
+    let best: Option<ReleaseAsset> = .None
+    for a in assets {
+        let matches = match clean_req {
+            .None => true,
+            .Some(req) => a.version == req || a.version.starts_with("$req."),
+        }
+        if !matches {
+            continue
+        }
+        match best {
+            .None => {
+                best = .Some(a.clone())
+            },
+            .Some(cur) => {
+                if compare_versions(a.version, cur.version) is Ordering.Greater {
+                    best = .Some(a.clone())
+                }
+            },
+        }
+    }
+    best
+}
+
+priv fn strip_python_prefix(path: str) -> str {
+    if path == "python" || path == "python/" {
+        ""
+    } else if path.starts_with("python/") {
+        path[7..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn make_parent_dir(path: str) needs { std.sys.Fs } fails { uv.Error } {
+    let p_res = try std.path.parent(path)
+    match p_res {
+        .Ok(parent) => {
+            if !parent.is_empty() {
+                uv.make_dir_all(parent)?
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+priv fn remove_entry_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn replace_opt_fd(mut slot: Option<std.os.Fd>, move next: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let taken: Option<std.os.Fd> = std.mem.replace(mut slot, move next)
+    match taken {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {},
+    }
+}
+
+priv fn consume_opt_fd(move slot: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match slot {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {},
+    }
+}
+
+priv fn close_opt_fd(mut slot: Option<std.os.Fd>) needs { std.sys.Fs } {
+    replace_opt_fd(mut slot, .None)
+}
+
+priv fn drain_tar_reader(
+    mut reader: tar.Reader,
+    dest_dir: str,
+    norm_dest: str,
+    mut cur_fd: Option<std.os.Fd>,
+    mut cur_mode: u32,
+) needs { std.sys.Fs } fails { uv.Error } {
+    loop {
+        let step: tar.Step = try {
+            reader.next()?
+        } catch {
+            e => {
+                close_opt_fd(mut cur_fd)
+                fail uv.Error { message: "corrupt tar archive: $e" }
+            },
+        }
+        match step {
+            .Entry(h) => {
+                close_opt_fd(mut cur_fd)
+                let rel = strip_python_prefix(h.path)
+                if rel.is_empty() {
+                    continue
+                }
+                let target = std.path.normalize(std.path.join(dest_dir, rel))
+                if !std.path.is_under_in(std.path.PathFlavor.Posix, target, norm_dest) {
+                    fail uv.Error { message: "refusing to extract archive path outside target: ${h.path}" }
+                }
+                match h.kind {
+                    .Directory => {
+                        uv.make_dir_all(target)?
+                    },
+                    .Regular => {
+                        make_parent_dir(target)?
+                        let fd: std.os.Fd = try {
+                            std.sys.Fs.open(target, std.sys.OpenHow.Truncate)?
+                        } catch {
+                            std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot create $p: ${kind.message()}" },
+                        }
+                        cur_mode = h.mode
+                        replace_opt_fd(mut cur_fd, .Some(move fd))
+                    },
+                    .Symlink => {
+                        make_parent_dir(target)?
+                        remove_entry_quiet(target)
+                        try {
+                            std.sys.Fs.symlink(h.link, target)?
+                        } catch {
+                            std.sys.IoError { kind, .. } => {
+                                let ignored: bool = match kind {
+                                    std.sys.IoKind.Other { code } => code == std.os.ENOSYS || code == std.os.ENOTSUP,
+                                    _ => false,
+                                }
+                                if !ignored {
+                                    fail uv.Error { message: "cannot create symlink $target -> ${h.link}: ${kind.message()}" }
+                                }
+                            },
+                        }
+                    },
+                    .Hardlink => {
+                        let link_rel = strip_python_prefix(h.link)
+                        if !link_rel.is_empty() {
+                            let src_path = std.path.normalize(std.path.join(dest_dir, link_rel))
+                            if std.path.is_under_in(std.path.PathFlavor.Posix, src_path, norm_dest) && uv.file_exists(src_path)? {
+                                make_parent_dir(target)?
+                                let data = uv.read_bytes_file(src_path)?
+                                uv.write_bytes_file(target, data)?
+                            }
+                        }
+                    },
+                }
+            },
+            .Data { at, len } => {
+                let write_err: Option<str> = match cur_fd {
+                    .Some(fd) => {
+                        let buf: [u8] = reader.buffer()
+                        let slice: [u8] = buf[at..(at + len)]
+                        let write_res = try std.sys.Fs.write_all(fd, slice)
+                        match write_res {
+                            .Ok(_) => .None,
+                            .Err(err) => .Some(err.kind.message()),
+                        }
+                    },
+                    .None => .None,
+                }
+                if write_err is .Some(msg) {
+                    close_opt_fd(mut cur_fd)
+                    fail uv.Error { message: "cannot write extracted file: $msg" }
+                }
+            },
+            .EntryEnd => {
+                let taken: Option<std.os.Fd> = std.mem.replace(mut cur_fd, .None)
+                match taken {
+                    .Some(fd) => {
+                        if (cur_mode & 73u32) != 0u32 {
+                            let _ = try std.sys.set_file_mode(fd, 493u32)
+                        }
+                        std.sys.Fs.close_quiet(move fd)
+                    },
+                    .None => {},
+                }
+            },
+            .NeedMore | .End => break,
+        }
+    }
+}
+
+/// Pure-Blood streaming `.tar.gz` extractor into `dest_dir`, stripping a leading `python/` prefix.
+pub fn extract_tar_gz(archive_bytes: [u8], dest_dir: str) needs { std.sys.Fs } fails { uv.Error } {
+    uv.make_dir_all(dest_dir)?
+    let norm_dest = std.path.normalize(dest_dir)
+    let gz = std.compress.gzip.Decoder.new()
+    let reader = tar.Reader.with_options(tar.Options.standard())
+    let chunk_out: Vec<u8> = Vec.with_capacity<u8>(GZIP_STEP_BYTES)
+    let cur_fd: Option<std.os.Fd> = .None
+    defer consume_opt_fd(move cur_fd)
+    let cur_mode: u32 = 420u32
+
+    let pos: u64 = 0u64
+    let total = archive_bytes.len()
+    while pos < total {
+        chunk_out.clear()
+        let (consumed, produced): (u64, u64) = try {
+            gz.push_bounded(archive_bytes[pos..total], GZIP_STEP_BYTES, mut chunk_out)?
+        } catch {
+            e => fail uv.Error { message: "corrupt gzip stream: $e" },
+        }
+        pos += consumed
+        if produced > 0u64 {
+            reader.push(chunk_out.view_of())
+            drain_tar_reader(mut reader, dest_dir, norm_dest, mut cur_fd, mut cur_mode)?
+        }
+        if consumed == 0u64 && produced == 0u64 {
+            break
+        }
+    }
+
+    loop {
+        chunk_out.clear()
+        let produced: u64 = try {
+            gz.finish_bounded(GZIP_STEP_BYTES, mut chunk_out)?
+        } catch {
+            e => fail uv.Error { message: "corrupt gzip trailer: $e" },
+        }
+        if produced == 0u64 {
+            break
+        }
+        reader.push(chunk_out.view_of())
+        drain_tar_reader(mut reader, dest_dir, norm_dest, mut cur_fd, mut cur_mode)?
+    }
+
+    reader.finish()
+    try {
+        reader.expect_end()?
+    } catch {
+        e => fail uv.Error { message: "incomplete tar archive: $e" },
+    }
 }
 
 priv fn python_install_dir(ctx: uv.cmd.Context) -> str needs { std.sys.Env } {
+    if ctx.args.option_value("--install-dir") is .Some(dir) {
+        if !dir.is_empty() {
+            return uv.cmd.resolve_path(ctx.cwd, dir)
+        }
+    }
     if uv.env_var("UV_PYTHON_INSTALL_DIR") is .Some(dir) {
         if !dir.is_empty() {
             return dir
@@ -114,40 +531,491 @@ priv fn cmd_dir(ctx: uv.cmd.Context) -> u8 needs { std.sys.Env, std.sys.Stdio } 
     0
 }
 
-priv fn cmd_find(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
-    let req: Option<str> = if !ctx.args.positionals.is_empty() {
-        .Some(ctx.args.positionals[0].clone())
-    } else {
-        ctx.settings.python.clone()
+priv struct FoundPython {
+    key: str,
+    version: str,
+    path: str,
+    managed: bool,
+    dir: str,
+}
+
+priv fn managed_python_executable(install_dir: str, version: str) -> Option<str> needs { std.sys.Fs } {
+    let mm = major_minor_of(version)
+    let candidates: [str; 3] = [
+        std.path.join(install_dir, "bin/python$mm"),
+        std.path.join(install_dir, "bin/python3"),
+        std.path.join(install_dir, "bin/python"),
+    ]
+    for i in 0u64..3u64 {
+        let exists = try { uv.file_exists(candidates[i])? } catch { _ => false }
+        if exists {
+            return .Some(candidates[i].clone())
+        }
     }
+    .None
+}
+
+/// Discover managed Python installations under `root_dir`.
+pub fn discover_managed_pythons_in(root_dir: str, filter: Option<str>) -> Vec<FoundPython> needs { std.sys.Fs } {
+    let found: Vec<FoundPython> = []
+    let exists = try { uv.is_dir(root_dir)? } catch { _ => false }
+    if !exists {
+        return found
+    }
+    let entries = try { uv.list_dir_names(root_dir)? } catch { _ => [] }
+    for entry in entries {
+        let .Some(ver) = parse_managed_dir_version(entry) else {
+            continue
+        }
+        if !version_matches_filter(ver, filter) {
+            continue
+        }
+        let dir = std.path.join(root_dir, entry)
+        let is_d = try { uv.is_dir(dir)? } catch { _ => false }
+        if !is_d {
+            continue
+        }
+        let .Some(exe) = managed_python_executable(dir, ver) else {
+            continue
+        }
+        found.push(FoundPython {
+            key: entry.clone(),
+            version: ver,
+            path: exe,
+            managed: true,
+            dir,
+        })
+    }
+    found.sort_by { (a: FoundPython, b: FoundPython) -> Ordering => compare_versions(b.version, a.version) }
+    found
+}
+
+priv fn http_get_bytes(url: str, accept: str, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { uv.Error } {
+    let req0 = http.ClientRequest.get(url)
+    let req1 = try {
+        req0.with_header("User-Agent", "uv-blood/${uv.cmd.UV_VERSION}")?
+    } catch {
+        _ => fail uv.Error { message: "invalid HTTP User-Agent header" },
+    }
+    let req2 = try {
+        req1.with_header("Accept", accept)?
+    } catch {
+        _ => fail uv.Error { message: "invalid HTTP Accept header" },
+    }
+    let req3 = req2.with_max_response_bytes(max_bytes)
+    let resp = try {
+        http.Client.execute(req3)?
+    } catch {
+        err => fail uv.Error { message: "HTTP request to $url failed: ${http.ClientError.describe(err)}" },
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail uv.Error { message: "HTTP ${resp.status} from $url" }
+    }
+    resp.body
+}
+
+priv fn fetch_release_assets(ctx: uv.cmd.Context) -> Vec<ReleaseAsset> needs { std.sys.Env, http.Client } fails { uv.Error } {
+    if ctx.settings.offline || ctx.args.globals.no_python_downloads {
+        fail uv.Error { message: "cannot download Python in offline / --no-python-downloads mode" }
+    }
+    let url = match ctx.args.option_value("--mirror") {
+        .Some(u) => u,
+        .None => match uv.env_var("UV_PYTHON_MIRROR") {
+            .Some(u) => if u.is_empty() { DEFAULT_RELEASES_URL.clone() } else { u },
+            .None => DEFAULT_RELEASES_URL.clone(),
+        },
+    }
+    let body = http_get_bytes(url, "application/vnd.github+json", MAX_RELEASE_JSON_BYTES)?
+    let text = try {
+        std.text.from_utf8_slice(body.view_of())?
+    } catch {
+        std.Malformed { at } => fail uv.Error { message: "invalid UTF-8 in release metadata at byte $at" },
+    }
+    parse_release_assets(text)?
+}
+
+priv fn verify_asset_bytes(asset: ReleaseAsset, data: [u8]) fails { uv.Error } {
+    if asset.size is .Some(expected_size) {
+        if data.len() != expected_size {
+            fail uv.Error { message: "downloaded ${asset.name} size mismatch: expected $expected_size bytes, got ${data.len()}" }
+        }
+    }
+    if asset.sha256 is .Some(expected_hex) {
+        let got = uv.index.sha256_hex(data)
+        if got != expected_hex {
+            fail uv.Error { message: "SHA-256 mismatch for ${asset.name}: expected $expected_hex, got $got" }
+        }
+    }
+}
+
+priv fn install_single_asset(
+    ctx: uv.cmd.Context,
+    install_root: str,
+    asset: ReleaseAsset,
+    reinstall: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let dir_name = managed_dir_name(asset.version)
+    let target_dir = std.path.join(install_root, dir_name)
+
+    if !reinstall && managed_python_executable(target_dir, asset.version).is_some() {
+        ctx.status("Python ${asset.version} is already installed at $target_dir")
+        return false
+    }
+
+    let dl_dir = std.path.join(install_root, "downloads")
+    uv.make_dir_all(dl_dir)?
+    let dl_path = std.path.join(dl_dir, asset.name)
+
+    let tarball: Vec<u8> = if uv.file_exists(dl_path)? && !ctx.settings.no_cache {
+        let cached = uv.read_bytes_file(dl_path)?
+        let valid = try {
+            verify_asset_bytes(asset, cached.view_of())?
+            true
+        } catch {
+            _ => false,
+        }
+        if valid {
+            cached
+        } else {
+            ctx.status("Downloading cpython-${asset.version} (${asset.name})")
+            let fresh = http_get_bytes(asset.url, "application/octet-stream", MAX_TARBALL_BYTES)?
+            verify_asset_bytes(asset, fresh.view_of())?
+            uv.write_bytes_file(dl_path, fresh.clone())?
+            fresh
+        }
+    } else {
+        ctx.status("Downloading cpython-${asset.version} (${asset.name})")
+        let fresh = http_get_bytes(asset.url, "application/octet-stream", MAX_TARBALL_BYTES)?
+        verify_asset_bytes(asset, fresh.view_of())?
+        if !ctx.settings.no_cache {
+            uv.write_bytes_file(dl_path, fresh.clone())?
+        }
+        fresh
+    }
+
+    let staging = "$target_dir.tmp"
+    let _ = try uv.remove_tree(staging)
+    extract_tar_gz(tarball.view_of(), staging)?
+
+    // Ensure `<staging>/bin/python` exists (symlink to pythonX.Y or python3).
+    let bin_dir = std.path.join(staging, "bin")
+    let py_link = std.path.join(bin_dir, "python")
+    if !uv.file_exists(py_link)? {
+        let mm = major_minor_of(asset.version)
+        let target_name = if uv.file_exists(std.path.join(bin_dir, "python$mm"))? {
+            "python$mm"
+        } else {
+            "python3"
+        }
+        let _ = try std.sys.Fs.symlink(target_name, py_link)
+    }
+
+    if uv.file_exists(target_dir)? {
+        uv.remove_tree(target_dir)?
+    }
+    try {
+        std.sys.Fs.rename(staging, target_dir)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot finalize Python install at $p: ${kind.message()}" },
+    }
+
+    // Link `<python_bin_dir>/pythonX.Y` -> `<target_dir>/bin/pythonX.Y` unless `--no-bin`.
+    if !ctx.args.has_option("--no-bin") {
+        let mm = major_minor_of(asset.version)
+        let user_bin = python_bin_dir()
+        let _ = try uv.make_dir_all(user_bin)
+        let shim = std.path.join(user_bin, "python$mm")
+        if managed_python_executable(target_dir, asset.version) is .Some(exe) {
+            remove_entry_quiet(shim)
+            let _ = try std.sys.Fs.symlink(exe, shim)
+        }
+    }
+
+    true
+}
+
+priv fn cmd_install(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let install_root = python_install_dir(ctx)
+    let reinstall = ctx.args.has_option("--reinstall") || ctx.args.has_option("--force")
+    let assets = fetch_release_assets(ctx)?
+
+    let requests: Vec<Option<str>> = []
+    if ctx.args.positionals.is_empty() {
+        requests.push(.None)
+    } else {
+        for p in ctx.args.positionals {
+            if parse_python_request(p).is_none() {
+                return uv.cmd.fail_usage("invalid Python version request '$p'")
+            }
+            requests.push(.Some(p.clone()))
+        }
+    }
+
+    let installed_keys: Vec<str> = []
+    for req in requests {
+        let .Some(asset) = select_release_asset(assets, req) else {
+            let label = req ?? "latest"
+            fail uv.Error { message: "no downloadable CPython release found matching '$label'" }
+        }
+        if install_single_asset(ctx, install_root, asset, reinstall)? {
+            installed_keys.push(managed_dir_name(asset.version))
+        }
+    }
+
+    if !installed_keys.is_empty() {
+        let n = installed_keys.len()
+        let noun = if n == 1 { "version" } else { "versions" }
+        ctx.status("Installed $n $noun")
+        for key in installed_keys {
+            ctx.status(" + $key")
+        }
+    }
+    0
+}
+
+priv fn cmd_upgrade(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let install_root = python_install_dir(ctx)
+    let reinstall = ctx.args.has_option("--reinstall")
+    let managed = discover_managed_pythons_in(install_root, .None)
+    if managed.is_empty() {
+        uv.cmd.eprintln_err("error: No managed Python installations found in `$install_root`")
+        return 1
+    }
+
+    let targets: Vec<str> = []
+    let start_idx: u64 = if ctx.args.subcommand.is_none() && !ctx.args.positionals.is_empty() && ctx.args.positionals[0] == "upgrade" {
+        1u64
+    } else {
+        0u64
+    }
+    let i: u64 = start_idx
+    while i < ctx.args.positionals.len() {
+        targets.push(ctx.args.positionals[i].clone())
+        i += 1u64
+    }
+
+    let assets = fetch_release_assets(ctx)?
+    let upgraded: Vec<str> = []
+    let seen_mm: Set<str> = Set.new<str>()
+
+    for m in managed {
+        let mm = major_minor_of(m.version)
+        if !targets.is_empty() {
+            let wanted = false
+            for t in targets {
+                if version_matches_filter(m.version, .Some(t.clone())) {
+                    wanted = true
+                    break
+                }
+            }
+            if !wanted {
+                continue
+            }
+        }
+        if !seen_mm.insert(mm.clone()) {
+            continue
+        }
+        let .Some(latest) = select_release_asset(assets, .Some(mm)) else {
+            continue
+        }
+        let cmp = compare_versions(latest.version, m.version)
+        if cmp is Ordering.Greater || reinstall {
+            if install_single_asset(ctx, install_root, latest, true)? {
+                if latest.version != m.version {
+                    let _ = try uv.remove_tree(m.dir)
+                }
+                upgraded.push("${m.key} -> ${managed_dir_name(latest.version)}")
+            }
+        }
+    }
+
+    if upgraded.is_empty() {
+        ctx.status("All managed Python installations are up to date")
+    } else {
+        let n = upgraded.len()
+        let noun = if n == 1 { "version" } else { "versions" }
+        ctx.status("Upgraded $n $noun")
+        for line in upgraded {
+            ctx.status(" + $line")
+        }
+    }
+    0
+}
+
+priv fn cmd_uninstall(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let install_root = python_install_dir(ctx)
+    let all = ctx.args.has_option("--all")
+    if !all && ctx.args.positionals.is_empty() {
+        return uv.cmd.fail_usage("the following required arguments were not provided: <TARGETS>...")
+    }
+
+    let managed = discover_managed_pythons_in(install_root, .None)
+    let removed: Vec<str> = []
+
+    if all {
+        for m in managed {
+            uv.remove_tree(m.dir)?
+            removed.push(m.key.clone())
+        }
+    } else {
+        let seen: Set<str> = Set.new<str>()
+        for req in ctx.args.positionals {
+            let matched_any = false
+            for m in managed {
+                if version_matches_filter(m.version, .Some(req.clone())) {
+                    matched_any = true
+                    if seen.insert(m.key.clone()) {
+                        uv.remove_tree(m.dir)?
+                        removed.push(m.key.clone())
+                    }
+                }
+            }
+            if !matched_any {
+                uv.cmd.eprintln_err("error: No managed Python installation found for `$req` (system Python installations cannot be uninstalled by uv)")
+                return 1
+            }
+        }
+    }
+
+    if removed.is_empty() {
+        ctx.status("No managed Python installations to uninstall")
+    } else {
+        let n = removed.len()
+        let noun = if n == 1 { "version" } else { "versions" }
+        ctx.status("Uninstalled $n $noun")
+        for key in removed {
+            ctx.status(" - $key")
+        }
+    }
+    0
+}
+
+priv fn cmd_update_shell(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { uv.Error } {
+    let bin_dir = python_bin_dir()
+    let path_env = uv.env_var("PATH") ?? ""
+    for part in std.text.split(path_env, ":") {
+        if std.path.normalize(part) == std.path.normalize(bin_dir) {
+            ctx.status("`$bin_dir` is already on PATH")
+            return 0
+        }
+    }
+    let home = uv.home_dir()?
+    let export_line = "export PATH=\"$bin_dir:$$PATH\"\n"
+    let candidates: [str; 3] = [
+        std.path.join(home, ".profile"),
+        std.path.join(home, ".bashrc"),
+        std.path.join(home, ".zshrc"),
+    ]
+    let updated: Vec<str> = []
+    for i in 0u64..3u64 {
+        let rc = candidates[i].clone()
+        if uv.file_exists(rc)? {
+            let text = uv.read_text_file(rc)?
+            if !text.contains(bin_dir) {
+                let next = text.clone()
+                if !next.is_empty() && !next.ends_with("\n") {
+                    next.push("\n")
+                }
+                next.push("# Added by uv python update-shell\n")
+                next.push(export_line)
+                uv.write_text_file(rc, next)?
+                updated.push(rc)
+            }
+        }
+    }
+    if updated.is_empty() {
+        let profile = std.path.join(home, ".profile")
+        if !uv.file_exists(profile)? {
+            uv.write_text_file(profile, "# Added by uv python update-shell\n$export_line")?
+            updated.push(profile)
+        }
+    }
+    if updated.is_empty() {
+        ctx.status("Shell configuration already includes `$bin_dir`")
+    } else {
+        for f in updated {
+            uv.cmd.println_out("Updated `$f`")?
+        }
+    }
+    0
+}
+
+priv fn resolve_effective_request(ctx: uv.cmd.Context, start_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !ctx.args.positionals.is_empty() {
+        return .Some(ctx.args.positionals[0].clone())
+    }
+    if ctx.settings.python is .Some(py) {
+        return .Some(py.clone())
+    }
+    let pin_file = std.path.join(start_dir, ".python-version")
+    let has_pin = try { uv.file_exists(pin_file)? } catch { _ => false }
+    if has_pin {
+        let content = try { uv.read_text_file(pin_file)? } catch { _ => "" }
+        for line in content.lines() {
+            let t = std.text.trim(line)
+            if !t.is_empty() && !t.starts_with("#") {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
+priv fn cmd_find(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
     let start_dir = if ctx.args.has_option("--no-project") {
         ctx.cwd.clone()
     } else {
         ctx.project_start_dir()
     }
-    let found = try {
-        Option.Some(uv.venv.find_python(start_dir, req)?)
-    } catch {
-        uv.Error { message } => {
-            uv.cmd.eprintln_err("error: $message")
-            return 1
-        },
+    let req = resolve_effective_request(ctx, start_dir)
+    let only_system = ctx.args.has_option("--system") || ctx.args.globals.no_managed_python
+    let only_managed = ctx.args.globals.managed_python
+
+    let found_path: Option<str> = .None
+    let found_ver: Option<str> = .None
+
+    if !only_system {
+        let managed = discover_managed_pythons_in(python_install_dir(ctx), req)
+        if !managed.is_empty() {
+            found_path = .Some(managed[0].path.clone())
+            found_ver = .Some(managed[0].version.clone())
+        }
     }
-    let .Some(py_path) = found else {
-        return 1
-    }
-    if ctx.args.has_option("--show-version") {
-        let ver = try {
-            uv.venv.interpreter_version(py_path)?
+
+    if found_path.is_none() && !only_managed {
+        let sys_found = try {
+            Option.Some(uv.venv.find_python(start_dir, req)?)
         } catch {
             uv.Error { message } => {
                 uv.cmd.eprintln_err("error: $message")
                 return 1
             },
         }
+        found_path = sys_found
+    }
+
+    let .Some(py_path) = found_path else {
+        let label = req ?? "any"
+        uv.cmd.eprintln_err("error: No Python installation found matching '$label'")
+        return 1
+    }
+
+    if ctx.args.has_option("--show-version") {
+        let ver = match found_ver {
+            .Some(v) => v,
+            .None => try {
+                uv.venv.interpreter_version(py_path)?
+            } catch {
+                uv.Error { message } => {
+                    uv.cmd.eprintln_err("error: $message")
+                    return 1
+                },
+            },
+        }
         uv.cmd.println_out(ver)?
         return 0
     }
+
     let display = if ctx.args.has_option("--resolve-links") || ctx.args.has_option("--resolve") {
         try {
             std.sys.Fs.resolve(py_path)?
@@ -222,12 +1090,6 @@ priv fn cmd_pin(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     0
 }
 
-priv struct FoundPython {
-    key: str,
-    version: str,
-    path: str,
-}
-
 priv fn is_python_binary_name(name: str) -> bool {
     if name == "python" || name == "python3" {
         return true
@@ -252,13 +1114,7 @@ priv fn version_matches_filter(version: str, filter: Option<str>) -> bool {
     let .Some(req) = filter else {
         return true
     }
-    let clean = if req.starts_with("cpython-") {
-        req[8..req.len()].clone()
-    } else if req.starts_with("python") && req.len() > 6 {
-        req[6..req.len()].clone()
-    } else {
-        req.clone()
-    }
+    let clean = parse_python_request(req) ?? req.clone()
     if version == clean {
         return true
     }
@@ -275,9 +1131,8 @@ priv fn pad_right(s: str, width: u64) -> str {
     out
 }
 
-priv fn discover_system_pythons(ctx: uv.cmd.Context, filter: Option<str>) -> Vec<FoundPython> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn discover_system_pythons(ctx: uv.cmd.Context, filter: Option<str>, mut seen_paths: Set<str>) -> Vec<FoundPython> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let found: Vec<FoundPython> = []
-    let seen_paths: Set<str> = Set.new<str>()
 
     let path_env = uv.env_var("PATH") ?? ""
     let dirs = std.text.split(path_env, ":")
@@ -306,24 +1161,27 @@ priv fn discover_system_pythons(ctx: uv.cmd.Context, filter: Option<str>) -> Vec
             if ver_opt is .Some(ver) {
                 if version_matches_filter(ver, filter) {
                     found.push(FoundPython {
-                        key: "cpython-$ver-linux-x86_64-gnu",
+                        key: managed_dir_name(ver),
                         version: ver,
                         path: full,
+                        managed: false,
+                        dir: "",
                     })
                 }
             }
         }
     }
 
-    // Also include project/cwd .venv python if present and not already listed.
     let maybe_venv = uv.venv.detect_venv(ctx.project_start_dir())
     if maybe_venv is .Some(v) {
         if seen_paths.insert(v.python.clone()) {
             if version_matches_filter(v.python_version, filter) {
                 found.push(FoundPython {
-                    key: "cpython-${v.python_version}-linux-x86_64-gnu",
+                    key: managed_dir_name(v.python_version),
                     version: v.python_version,
                     path: v.python,
+                    managed: false,
+                    dir: "",
                 })
             }
         }
@@ -349,7 +1207,23 @@ priv fn cmd_list(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
     } else {
         .None
     }
-    let pythons = discover_system_pythons(ctx, filter)
+
+    let pythons: Vec<FoundPython> = []
+    let seen_paths: Set<str> = Set.new<str>()
+
+    if !ctx.args.globals.no_managed_python {
+        let managed = discover_managed_pythons_in(python_install_dir(ctx), filter)
+        for m in managed {
+            let _ = seen_paths.insert(m.path.clone())
+            pythons.push(m.clone())
+        }
+    }
+    if !ctx.args.globals.managed_python {
+        let sys_list = discover_system_pythons(ctx, filter, mut seen_paths)
+        for s in sys_list {
+            pythons.push(s.clone())
+        }
+    }
 
     if fmt == "json" {
         if pythons.is_empty() {
@@ -362,7 +1236,8 @@ priv fn cmd_list(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
             if i > 0u64 {
                 out.push(",")
             }
-            out.push("{\"key\":\"${p.key}\",\"version\":\"${p.version}\",\"path\":\"${p.path}\"}")
+            let m_flag = if p.managed { "true" } else { "false" }
+            out.push("{\"key\":\"${p.key}\",\"version\":\"${p.version}\",\"path\":\"${p.path}\",\"managed\":$m_flag}")
             i += 1u64
         }
         out.push("]\n")
