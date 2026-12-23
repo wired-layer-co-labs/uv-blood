@@ -297,7 +297,57 @@ priv fn detect_python_minor(cwd: str, requested: Option<str>) -> str needs { std
     found
 }
 
+priv fn init_git_repo_quiet(target: str) needs { std.sys.Fs, std.sys.Process } {
+    let git_dir = std.path.join(target, ".git")
+    let has_git = try { uv.file_exists(git_dir)? } catch { _ => false }
+    if has_git {
+        return
+    }
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "init")
+    std.sys.arg(mut cmd, "--quiet")
+    std.sys.in_dir(mut cmd, target)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+priv fn render_pep723_script(script_name: str, py_minor: str) -> str {
+    let out = "# /// script\n"
+    out.push("# requires-python = \">=$py_minor\"\n")
+    out.push("# dependencies = []\n")
+    out.push("# ///\n\n\n")
+    out.push("def main() -> None:\n")
+    out.push("    print(\"Hello from $script_name!\")\n\n\n")
+    out.push("if __name__ == \"__main__\":\n")
+    out.push("    main()\n")
+    out
+}
+
 priv fn cmd_init(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+    if ctx.args.has_option("--script") {
+        let script_path = if ctx.args.positionals.is_empty() {
+            std.path.join(ctx.cwd, "hello.py")
+        } else {
+            uv.cmd.resolve_path(ctx.cwd, ctx.args.positionals[0])
+        }
+        if uv.file_exists(script_path)? {
+            return uv.cmd.fail_usage("Cannot initialize a script at `$script_path` because it already exists")
+        }
+        let parent = try { std.path.parent(script_path)? } catch { NotFound => ctx.cwd.clone() }
+        if !parent.is_empty() {
+            uv.make_dir_all(parent)?
+        }
+        let py_minor = detect_python_minor(parent, ctx.settings.python)
+        let sname = basename_of(script_path)
+        uv.write_text_file(script_path, render_pep723_script(sname, py_minor))?
+        ctx.status("Initialized script at `$script_path`")
+        return 0
+    }
+
+    let vcs = ctx.args.option_value("--vcs") ?? "git"
+    if vcs != "git" && vcs != "none" {
+        return uv.cmd.fail_usage("invalid value '$vcs' for '--vcs <VCS>' (expected git or none)")
+    }
+
     let target = if ctx.args.positionals.is_empty() {
         ctx.cwd.clone()
     } else {
@@ -319,6 +369,17 @@ priv fn cmd_init(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
     uv.write_text_file(pyproject_path, rendered)?
 
     let bare = ctx.args.has_option("--bare")
+    if vcs == "git" || !bare {
+        let gitignore_path = std.path.join(target, ".gitignore")
+        if !uv.file_exists(gitignore_path)? {
+            let gi = "# Python-generated files\n__pycache__/\n*.py[oc]\nbuild/\ndist/\nwheels/\n*.egg-info\n\n# Virtual environments\n.venv\n"
+            uv.write_text_file(gitignore_path, gi)?
+        }
+    }
+    if vcs == "git" {
+        init_git_repo_quiet(target)
+    }
+
     if !bare {
         if !ctx.args.has_option("--no-pin-python") {
             let pin_path = std.path.join(target, ".python-version")
@@ -331,11 +392,6 @@ priv fn cmd_init(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
             if !uv.file_exists(readme_path)? {
                 uv.write_text_file(readme_path, "")?
             }
-        }
-        let gitignore_path = std.path.join(target, ".gitignore")
-        if !uv.file_exists(gitignore_path)? {
-            let gi = "# Python-generated files\n__pycache__/\n*.py[oc]\nbuild/\ndist/\nwheels/\n*.egg-info\n\n# Virtual environments\n.venv\n"
-            uv.write_text_file(gitignore_path, gi)?
         }
         if ctx.args.has_option("--lib") {
             let mod_name = python_module_name(proj_name)
@@ -540,10 +596,14 @@ priv fn req_to_locked_requirement(r: uv.pep508.Requirement) -> uv.lockfile.Locke
 }
 
 priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool, dry_run: bool) -> uv.lockfile.Lockfile needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let pyproject_text = uv.read_text_file(proj.pyproject_path)?
+    let editable_sources = uv.project.list_uv_editable_sources(pyproject_text)
+
     let reqs: Vec<uv.pep508.Requirement> = []
     let root_deps: Vec<str> = []
     let meta_requires_dist: Vec<uv.lockfile.LockedRequirement> = []
     let meta_dev_reqs: Vec<uv.lockfile.LockedRequirement> = []
+    let local_editables: Vec<(str, str)> = []
 
     for raw_dep in proj.dependencies {
         let parsed = uv.pep508.Requirement.parse(raw_dep)?
@@ -551,7 +611,11 @@ priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool,
         if !root_deps.contains(parsed.name) {
             root_deps.push(parsed.name.clone())
         }
-        reqs.push(move parsed)
+        if editable_sources.lookup(parsed.name) is .Some(rel_path) {
+            local_editables.push((parsed.name.clone(), rel_path))
+        } else {
+            reqs.push(move parsed)
+        }
     }
     if !ctx.args.has_option("--no-dev") {
         for raw_dep in proj.dev_dependencies {
@@ -560,7 +624,40 @@ priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool,
             if !root_deps.contains(parsed.name) {
                 root_deps.push(parsed.name.clone())
             }
-            reqs.push(move parsed)
+            if editable_sources.lookup(parsed.name) is .Some(rel_path) {
+                local_editables.push((parsed.name.clone(), rel_path))
+            } else {
+                reqs.push(move parsed)
+            }
+        }
+    }
+    for grp in ctx.args.option_values("--group") {
+        if grp == "dev" {
+            continue
+        }
+        for raw_dep in uv.project.list_group_dependencies(pyproject_text, grp)? {
+            let parsed = uv.pep508.Requirement.parse(raw_dep)?
+            if !root_deps.contains(parsed.name) {
+                root_deps.push(parsed.name.clone())
+            }
+            if editable_sources.lookup(parsed.name) is .Some(rel_path) {
+                local_editables.push((parsed.name.clone(), rel_path))
+            } else {
+                reqs.push(move parsed)
+            }
+        }
+    }
+    for extra in ctx.args.option_values("--optional") {
+        for raw_dep in uv.project.list_optional_dependencies(pyproject_text, extra)? {
+            let parsed = uv.pep508.Requirement.parse(raw_dep)?
+            if !root_deps.contains(parsed.name) {
+                root_deps.push(parsed.name.clone())
+            }
+            if editable_sources.lookup(parsed.name) is .Some(rel_path) {
+                local_editables.push((parsed.name.clone(), rel_path))
+            } else {
+                reqs.push(move parsed)
+            }
         }
     }
 
@@ -589,6 +686,26 @@ priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool,
         requires_python: proj.requires_python.clone(),
         metadata: move root_metadata,
     })
+
+    for ed in local_editables {
+        let ed_dir = uv.cmd.resolve_path(proj.root, ed.1)
+        let ed_ver: str = if uv.file_exists(std.path.join(ed_dir, "pyproject.toml"))? {
+            let sub = uv.project.load_project(ed_dir)?
+            sub.version
+        } else {
+            "0.0.0"
+        }
+        packages.push(uv.lockfile.LockedPackage {
+            name: ed.0.clone(),
+            version: ed_ver,
+            source: "",
+            dependencies: [],
+            sdist: .None,
+            wheels: [],
+            requires_python: .None,
+            source_detail: .Some(uv.lockfile.LockedSource { kind: "editable", value: ed.1.clone() }),
+        })
+    }
 
     if !reqs.is_empty() {
         // Honor --refresh (when online) by clearing cached simple index JSON for direct requirements.
@@ -662,12 +779,56 @@ priv fn do_lock(ctx: uv.cmd.Context, proj: uv.project.Project, check_only: bool,
     lock
 }
 
+priv fn install_editable_local(
+    venv: uv.venv.Venv,
+    proj_root: str,
+    rel_path: str,
+    pkg_name: str,
+    pkg_version: str,
+) needs { std.sys.Fs } fails { uv.Error } {
+    let abs_dir = uv.cmd.resolve_path(proj_root, rel_path)
+    let src_dir = std.path.join(abs_dir, "src")
+    let import_root = if uv.is_dir(src_dir)? { src_dir } else { abs_dir }
+    let norm = uv.pep508.normalize_name(pkg_name)
+    let dist_stem = python_module_name(norm)
+
+    uv.make_dir_all(venv.site_packages)?
+    let pth_name = "_editable_$dist_stem.pth"
+    let pth_path = std.path.join(venv.site_packages, pth_name)
+    uv.write_text_file(pth_path, "$import_root\n")?
+
+    let dist_info_name = "$dist_stem-$pkg_version.dist-info"
+    let dist_info = std.path.join(venv.site_packages, dist_info_name)
+    uv.make_dir_all(dist_info)?
+    uv.write_text_file(
+        std.path.join(dist_info, "METADATA"),
+        "Metadata-Version: 2.1\nName: $norm\nVersion: $pkg_version\n",
+    )?
+    uv.write_text_file(std.path.join(dist_info, "INSTALLER"), "uv\n")?
+    uv.write_text_file(std.path.join(dist_info, "REQUESTED"), "")?
+    uv.write_text_file(
+        std.path.join(dist_info, "RECORD"),
+        "$pth_name,,\n$dist_info_name/METADATA,,\n$dist_info_name/INSTALLER,,\n$dist_info_name/REQUESTED,,\n$dist_info_name/RECORD,,\n",
+    )?
+}
+
 priv fn cmd_add(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     let maybe_proj = uv.project.find_project(ctx.project_start_dir())?
     let .Some(proj) = maybe_proj else {
         return uv.cmd.fail_missing_project(.None)
     }
 
+    let has_dev = ctx.args.has_option("--dev")
+    let group_opt = ctx.args.option_value("--group")
+    let optional_opt = ctx.args.option_value("--optional")
+    let target_modes: u64 = (if has_dev { 1u64 } else { 0u64 }) +
+        (if group_opt.is_some() { 1u64 } else { 0u64 }) +
+        (if optional_opt.is_some() { 1u64 } else { 0u64 })
+    if target_modes > 1u64 {
+        return uv.cmd.fail_usage("cannot combine `--dev`, `--group`, and `--optional`")
+    }
+
+    let editable_paths = ctx.args.option_values("--editable")
     let reqs: Vec<str> = []
     let marker_opt = ctx.args.option_value("--marker")
     for p in ctx.args.positionals {
@@ -687,23 +848,51 @@ priv fn cmd_add(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.
             reqs.push(line.clone())
         }
     }
-    if reqs.is_empty() {
+    if reqs.is_empty() && editable_paths.is_empty() {
         return uv.cmd.fail_usage("the following required arguments were not provided: <PACKAGES>")
     }
 
-    // Validate every requirement before touching pyproject.toml so invalid PEP 508 input exits 2.
+    // Validate every non-editable requirement before touching pyproject.toml so invalid PEP 508 input exits 2.
     for req in reqs {
         if requirement_error_message(req) is .Some(msg) {
             return uv.cmd.fail_usage(msg)
         }
     }
 
-    let is_dev = ctx.args.has_option("--dev") || (ctx.args.option_value("--group") ?? "") == "dev"
+    // Resolve editable local path targets first.
+    let editables: Vec<(str, str, str)> = [] // (name, version, rel_path)
+    for ep in editable_paths {
+        let abs_dir = uv.cmd.resolve_path(ctx.cwd, ep)
+        if !uv.is_dir(abs_dir)? {
+            return uv.cmd.fail_usage("editable path `$ep` does not exist or is not a directory")
+        }
+        let (ename, ever): (str, str) = if uv.file_exists(std.path.join(abs_dir, "pyproject.toml"))? {
+            let sub = uv.project.load_project(abs_dir)?
+            (uv.pep508.normalize_name(sub.name), sub.version)
+        } else {
+            (uv.pep508.normalize_name(basename_of(abs_dir)), "0.0.0")
+        }
+        editables.push((ename, ever, ep.clone()))
+    }
+
     let orig_text = uv.read_text_file(proj.pyproject_path)?
     let text = orig_text.clone()
-    for req in reqs {
+
+    let all_to_add: Vec<str> = []
+    for r in reqs {
+        all_to_add.push(r.clone())
+    }
+    for ed in editables {
+        all_to_add.push(ed.0.clone())
+    }
+
+    for req in all_to_add {
         let edit: Option<str> = try {
-            if is_dev {
+            if optional_opt is .Some(extra) {
+                .Some(uv.project.add_optional_dependency_text(text, extra, req)?)
+            } else if group_opt is .Some(grp) {
+                .Some(uv.project.add_group_dependency_text(text, grp, req)?)
+            } else if has_dev {
                 .Some(uv.project.add_dev_dependency_text(text, req)?)
             } else {
                 .Some(uv.project.add_dependency_text(text, req)?)
@@ -716,8 +905,12 @@ priv fn cmd_add(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.
             .None => {},
         }
     }
+    for ed in editables {
+        text = uv.project.add_uv_editable_source_text(text, ed.0, ed.2)?
+    }
+
     uv.write_text_file(proj.pyproject_path, text)?
-    let count = reqs.len()
+    let count = all_to_add.len()
     let noun = if count == 1 { "dependency" } else { "dependencies" }
     if !ctx.settings.frozen && !ctx.args.has_option("--no-sync") {
         let updated_proj = uv.project.load_project(proj.root)?
@@ -728,12 +921,18 @@ priv fn cmd_add(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.
             uv.Error { message } => .Some(message),
         }
         if lock_failure is .Some(message) {
-            // Resolution failed: restore pyproject.toml so a failed add never leaves a broken dependency.
             uv.write_text_file(proj.pyproject_path, orig_text)?
             fail uv.Error { message: message }
         }
         ctx.status("Updated `${proj.pyproject_path}` (+$count $noun)")
-        return cmd_sync(ctx)?
+        let rc = cmd_sync(ctx)?
+        if !editables.is_empty() {
+            let venv = ensure_project_venv(ctx, proj.root)?
+            for ed in editables {
+                install_editable_local(venv, proj.root, ed.2, ed.0, ed.1)?
+            }
+        }
+        return rc
     }
     ctx.status("Updated `${proj.pyproject_path}` (+$count $noun)")
     0
@@ -1620,6 +1819,20 @@ priv fn cmd_run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     }
     if !used_pep723 && venv_opt.is_none() {
         venv_opt = uv.venv.detect_venv(ctx.cwd)
+    }
+
+    // Ephemeral `--with <req>` overlay: reuse cached script-venv machinery and chain base venv site-packages via .pth.
+    let with_reqs = ctx.args.option_values("--with")
+    if !with_reqs.is_empty() {
+        let overlay = prepare_script_venv(
+            ctx,
+            ScriptMetadata { requires_python: .None, dependencies: with_reqs },
+        )?
+        if venv_opt is .Some(base_venv) {
+            let pth_path = std.path.join(overlay.site_packages, "_uv_base_env.pth")
+            uv.write_text_file(pth_path, "${base_venv.site_packages}\n")?
+        }
+        venv_opt = .Some(overlay)
     }
 
     let program: str = ""

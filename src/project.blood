@@ -499,101 +499,307 @@ pub fn remove_dependency_text(text: str, package: str) -> str fails { uv.Error }
     out
 }
 
-// ── Development dependency mutations ────────────────────────────────────────────────────────
+// ── Development / custom group & optional dependency mutations ──────────────────────────────
 
-pub fn add_dev_dependency_text(text: str, requirement: str) -> str fails { uv.Error } {
+pub fn add_group_dependency_text(text: str, group: str, requirement: str) -> str fails { uv.Error } {
+    let grp: str = group.trim()
+    if grp.len() == 0 { fail uv.Error { message: "empty dependency group name" } }
     let req: str = requirement.trim()
     if req.len() == 0 { fail uv.Error { message: "empty requirement" } }
     let pkg: str = requirement_package_name(req)?
     let doc: toml.Value = parse_toml(text)?
-    let has_dev_key: bool = match doc.get_table("dependency-groups") {
-        .Some(groups) => groups.get("dev") is .Some(_),
+    let has_key: bool = match doc.get_table("dependency-groups") {
+        .Some(groups) => groups.get(grp) is .Some(_),
         .None => false,
     }
-    let dev_deps: Vec<str> = match doc.get_table("dependency-groups") {
+    let grp_deps: Vec<str> = match doc.get_table("dependency-groups") {
         .None => [],
-        .Some(groups) => match groups.get("dev") {
+        .Some(groups) => match groups.get(grp) {
             .None => [],
             .Some(v) => if v is toml.Value.Array { items } {
                 let out: Vec<str> = []
                 for item in move items {
                     match move item {
                         .Str { v } => out.push(v),
-                        _ => fail uv.Error { message: "[dependency-groups].dev entries must be strings" },
+                        _ => fail uv.Error { message: "[dependency-groups].$grp entries must be strings" },
                     }
                 }
                 out
             } else {
-                fail uv.Error { message: "[dependency-groups].dev must be an array" }
+                fail uv.Error { message: "[dependency-groups].$grp must be an array" }
             },
         },
     }
-    let found_idx: Option<u64> = find_dependency_index(dev_deps, pkg)
+    let found_idx: Option<u64> = find_dependency_index(grp_deps, pkg)
     if found_idx is .Some(i) {
-        return set_string_edit(text, "dependency-groups.dev[$i]", req)?
+        return set_string_edit(text, "dependency-groups.$grp[$i]", req)?
     }
 
     let quoted: str = toml.format_toml_string(req)
-    match find_key_array(text, "dependency-groups", "dev")? {
+    match find_key_array(text, "dependency-groups", grp)? {
         .Some(arr) => {
             let out: str = append_array_item(text, arr, quoted)?
             return out
         },
         .None => {
             let raw: str = "["
-            if has_dev_key {
-                for i in 0..dev_deps.len() {
+            if has_key {
+                for i in 0..grp_deps.len() {
                     if i > 0u64 { raw.push(", ") }
-                    raw.push(toml.format_toml_string(dev_deps[i]))
+                    raw.push(toml.format_toml_string(grp_deps[i]))
                 }
-                if dev_deps.len() > 0u64 { raw.push(", ") }
+                if grp_deps.len() > 0u64 { raw.push(", ") }
             }
             raw.push(quoted)
             raw.push("]")
-            return set_value_edit(text, "dependency-groups.dev", raw)?
+            return set_value_edit(text, "dependency-groups.$grp", raw)?
         },
     }
 }
 
-pub fn remove_dev_dependency_text(text: str, package: str) -> str fails { uv.Error } {
+pub fn remove_group_dependency_text(text: str, group: str, package: str) -> str fails { uv.Error } {
+    let grp: str = group.trim()
+    if grp.len() == 0 { fail uv.Error { message: "empty dependency group name" } }
     let target: str = requirement_package_name(package)?
     let doc: toml.Value = parse_toml(text)?
     let groups: toml.Value = match doc.get_table("dependency-groups") {
         .Some(g) => g,
         .None => fail uv.Error { message: "missing [dependency-groups] table in pyproject.toml" },
     }
-    let dev_deps: Vec<str> = match groups.get("dev") {
+    let grp_deps: Vec<str> = match groups.get(grp) {
         .None => [],
         .Some(v) => if v is toml.Value.Array { items } {
             let out: Vec<str> = []
             for item in move items {
                 match move item {
                     .Str { v } => out.push(v),
-                    _ => fail uv.Error { message: "[dependency-groups].dev entries must be strings" },
+                    _ => fail uv.Error { message: "[dependency-groups].$grp entries must be strings" },
                 }
             }
             out
         } else {
-            fail uv.Error { message: "[dependency-groups].dev must be an array" }
+            fail uv.Error { message: "[dependency-groups].$grp must be an array" }
         },
     }
     let indices: Vec<u64> = []
-    for i in 0..dev_deps.len() {
-        let name: str = requirement_package_name(dev_deps[i]) ?? ""
+    for i in 0..grp_deps.len() {
+        let name: str = requirement_package_name(grp_deps[i]) ?? ""
         if name.len() > 0 && name == target {
             indices.push(i)
         }
     }
     if indices.len() == 0 {
-        fail uv.Error { message: "The dependency `$package` could not be found in `dependency-groups.dev`" }
+        fail uv.Error { message: "The dependency `$package` could not be found in `dependency-groups.$grp`" }
     }
     let out: str = text.clone()
     for k in 0..indices.len() {
         let idx: u64 = indices[indices.len() - 1u64 - k]
-        let path: str = "dependency-groups.dev[$idx]"
+        let path: str = "dependency-groups.$grp[$idx]"
         out = delete_path_edit(out, path)?
     }
     out
+}
+
+pub fn add_optional_dependency_text(text: str, extra: str, requirement: str) -> str fails { uv.Error } {
+    let ext: str = normalize_package_name(extra.trim())
+    if ext.len() == 0 { fail uv.Error { message: "empty optional extra name" } }
+    let req: str = requirement.trim()
+    if req.len() == 0 { fail uv.Error { message: "empty requirement" } }
+    let pkg: str = requirement_package_name(req)?
+    let doc: toml.Value = parse_toml(text)?
+    let opt_table: Option<toml.Value> = match doc.get_table("project") {
+        .Some(proj) => proj.get_table("optional-dependencies"),
+        .None => .None,
+    }
+    let has_key: bool = match opt_table {
+        .Some(tbl) => tbl.get(ext) is .Some(_),
+        .None => false,
+    }
+    let ext_deps: Vec<str> = match opt_table {
+        .None => [],
+        .Some(tbl) => match tbl.get(ext) {
+            .None => [],
+            .Some(v) => if v is toml.Value.Array { items } {
+                let out: Vec<str> = []
+                for item in move items {
+                    match move item {
+                        .Str { v } => out.push(v),
+                        _ => fail uv.Error { message: "[project.optional-dependencies].$ext entries must be strings" },
+                    }
+                }
+                out
+            } else {
+                fail uv.Error { message: "[project.optional-dependencies].$ext must be an array" }
+            },
+        },
+    }
+    let found_idx: Option<u64> = find_dependency_index(ext_deps, pkg)
+    if found_idx is .Some(i) {
+        return set_string_edit(text, "project.optional-dependencies.$ext[$i]", req)?
+    }
+
+    let quoted: str = toml.format_toml_string(req)
+    match find_key_array(text, "project.optional-dependencies", ext)? {
+        .Some(arr) => {
+            let out: str = append_array_item(text, arr, quoted)?
+            return out
+        },
+        .None => {
+            let raw: str = "["
+            if has_key {
+                for i in 0..ext_deps.len() {
+                    if i > 0u64 { raw.push(", ") }
+                    raw.push(toml.format_toml_string(ext_deps[i]))
+                }
+                if ext_deps.len() > 0u64 { raw.push(", ") }
+            }
+            raw.push(quoted)
+            raw.push("]")
+            return set_value_edit(text, "project.optional-dependencies.$ext", raw)?
+        },
+    }
+}
+
+pub fn remove_optional_dependency_text(text: str, extra: str, package: str) -> str fails { uv.Error } {
+    let ext: str = normalize_package_name(extra.trim())
+    if ext.len() == 0 { fail uv.Error { message: "empty optional extra name" } }
+    let target: str = requirement_package_name(package)?
+    let doc: toml.Value = parse_toml(text)?
+    let opt_table: toml.Value = match doc.get_table("project") {
+        .Some(proj) => match proj.get_table("optional-dependencies") {
+            .Some(tbl) => tbl,
+            .None => fail uv.Error { message: "missing [project.optional-dependencies] table in pyproject.toml" },
+        },
+        .None => fail uv.Error { message: "missing [project] table in pyproject.toml" },
+    }
+    let ext_deps: Vec<str> = match opt_table.get(ext) {
+        .None => [],
+        .Some(v) => if v is toml.Value.Array { items } {
+            let out: Vec<str> = []
+            for item in move items {
+                match move item {
+                    .Str { v } => out.push(v),
+                    _ => fail uv.Error { message: "[project.optional-dependencies].$ext entries must be strings" },
+                }
+            }
+            out
+        } else {
+            fail uv.Error { message: "[project.optional-dependencies].$ext must be an array" }
+        },
+    }
+    let indices: Vec<u64> = []
+    for i in 0..ext_deps.len() {
+        let name: str = requirement_package_name(ext_deps[i]) ?? ""
+        if name.len() > 0 && name == target {
+            indices.push(i)
+        }
+    }
+    if indices.len() == 0 {
+        fail uv.Error { message: "The dependency `$package` could not be found in `project.optional-dependencies.$ext`" }
+    }
+    let out: str = text.clone()
+    for k in 0..indices.len() {
+        let idx: u64 = indices[indices.len() - 1u64 - k]
+        let path: str = "project.optional-dependencies.$ext[$idx]"
+        out = delete_path_edit(out, path)?
+    }
+    out
+}
+
+pub fn list_group_dependencies(text: str, group: str) -> Vec<str> fails { uv.Error } {
+    let doc: toml.Value = parse_toml(text)?
+    match doc.get_table("dependency-groups") {
+        .None => [],
+        .Some(groups) => match groups.get(group) {
+            .None => [],
+            .Some(v) => if v is toml.Value.Array { items } {
+                let out: Vec<str> = []
+                for item in move items {
+                    match move item {
+                        .Str { v } => out.push(v),
+                        _ => {},
+                    }
+                }
+                out
+            } else {
+                []
+            },
+        },
+    }
+}
+
+pub fn list_optional_dependencies(text: str, extra: str) -> Vec<str> fails { uv.Error } {
+    let ext: str = normalize_package_name(extra.trim())
+    let doc: toml.Value = parse_toml(text)?
+    let opt_table: Option<toml.Value> = match doc.get_table("project") {
+        .Some(proj) => proj.get_table("optional-dependencies"),
+        .None => .None,
+    }
+    match opt_table {
+        .None => [],
+        .Some(tbl) => match tbl.get(ext) {
+            .None => [],
+            .Some(v) => if v is toml.Value.Array { items } {
+                let out: Vec<str> = []
+                for item in move items {
+                    match move item {
+                        .Str { v } => out.push(v),
+                        _ => {},
+                    }
+                }
+                out
+            } else {
+                []
+            },
+        },
+    }
+}
+
+pub fn add_uv_editable_source_text(text: str, package: str, rel_path: str) -> str fails { uv.Error } {
+    let norm: str = normalize_package_name(package)
+    let quoted_path: str = toml.format_toml_string(rel_path)
+    let raw: str = "{ path = $quoted_path, editable = true }"
+    set_value_edit(text, "tool.uv.sources.$norm", raw)?
+}
+
+pub fn list_uv_editable_sources(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let .Some(doc) = try_parse_toml(text) else {
+        return out
+    }
+    let .Some(tool) = doc.get_table("tool") else {
+        return out
+    }
+    let .Some(uv_tbl) = tool.get_table("uv") else {
+        return out
+    }
+    let .Some(sources) = uv_tbl.get_table("sources") else {
+        return out
+    }
+    match sources {
+        .Table { entries } => {
+            for e in entries {
+                if e.value is .Table { .. } {
+                    if e.value.get_str("path") is .Some(p) {
+                        let is_ed = e.value.get_bool("editable") ?? false
+                        if is_ed {
+                            out.insert(normalize_package_name(e.key), p)
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn add_dev_dependency_text(text: str, requirement: str) -> str fails { uv.Error } {
+    add_group_dependency_text(text, "dev", requirement)?
+}
+
+pub fn remove_dev_dependency_text(text: str, package: str) -> str fails { uv.Error } {
+    remove_group_dependency_text(text, "dev", package)?
 }
 
 // ── Version helpers ─────────────────────────────────────────────────────────────────────────
