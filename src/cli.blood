@@ -177,7 +177,7 @@ priv fn global_flags() -> Vec<FlagSpec> {
         vflag("--config-file"),
         vflag("--index-url"),
         vflag("--extra-index-url"),
-        vflag("--find-links"),
+        svflag("--find-links", "-f"),
         vflag("--index"),
         vflag("--default-index"),
         vflag("--allow-insecure-host"),
@@ -195,6 +195,7 @@ priv fn global_flags() -> Vec<FlagSpec> {
         flag("--no-build-isolation"),
         flag("--no-sources"),
         flag("--native-tls"),
+        flag("--system-certs"),
         flag("--preview"),
     ]
 }
@@ -699,6 +700,19 @@ pub fn command_specs() -> Vec<CommandSpec> {
             sub("dir", flags_with([], [flag("--bin")])),
             sub("update-shell", flags_with([], [])),
             sub("upgrade", flags_with([vflag("--package")], [flag("--all")])),
+            sub(
+                "audit",
+                flags_with(
+                    [
+                        vflag("--format"),
+                        svflag("--output-file", "-o"),
+                        vflag("--ignore"),
+                        vflag("--service-url"),
+                        vflag("--service-format"),
+                    ],
+                    [flag("--fix")],
+                ),
+            ),
         ],
     ))
     specs.push(command(

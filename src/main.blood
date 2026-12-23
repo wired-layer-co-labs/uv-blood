@@ -126,6 +126,48 @@ priv fn dispatch_inner(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
     }
 
     let ctx = uv.cmd.Context.from_parsed_checked(move parsed)?
+    let nocache_dir: Option<str> = if ctx.settings.no_cache {
+        let dir = ctx.settings.cache_dir.clone()
+        cleanup_nocache_dir(dir)
+        .Some(move dir)
+    } else {
+        .None
+    }
+    if ctx.settings.verbose {
+        let sub_desc = match ctx.args.subcommand {
+            .Some(s) => " $s",
+            .None => "",
+        }
+        ctx.trace("command=${ctx.args.command}$sub_desc cwd=${ctx.cwd}")
+        ctx.trace("index=${ctx.index_url} cache=${ctx.settings.cache_dir} offline=${ctx.settings.offline} no_cache=${ctx.settings.no_cache}")
+    }
+    let res: Result<u8, uv.Error> = try {
+        let code = dispatch_command(ctx)?
+        Result.Ok<u8, uv.Error> { value: code }
+    } catch {
+        uv.Error { message } => Result.Err<u8, uv.Error> { error: uv.Error { message } },
+    }
+    if nocache_dir is .Some(dir) {
+        cleanup_nocache_dir(dir)
+    }
+    match res {
+        .Ok { value } => value,
+        .Err { error } => fail error,
+    }
+}
+
+priv fn cleanup_nocache_dir(dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return
+    }
+    try {
+        uv.remove_tree(dir)?
+    } catch {
+        uv.Error { .. } => {},
+    }
+}
+
+priv fn dispatch_command(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     match ctx.args.command {
         "help" => uv.cmd_misc.run_help(ctx)?,
         "self" => uv.cmd_misc.run_self(ctx)?,
@@ -145,6 +187,52 @@ priv fn dispatch_inner(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
         "publish" => uv.cmd_publish.run(ctx)?,
         _ => uv.cmd.fail_usage("unrecognized subcommand '${ctx.args.command}'"),
     }
+}
+
+/// Extract `--color` / `--no-color` preference directly from raw argv before parsing.
+priv fn raw_color_option(argv: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--" {
+            break
+        }
+        if a == "--no-color" {
+            return .Some("never")
+        }
+        if a == "--color" && i + 1 < argv.len() {
+            return .Some(argv[i + 1].clone())
+        }
+        if a.starts_with("--color=") {
+            let val = try {
+                let p = std.text.split_once(a, "=")?
+                p.after
+            } catch {
+                NotFound => "",
+            }
+            return .Some(val)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether raw CLI args or `UV_INSECURE_HOST` requested allowing insecure HTTP/private hosts.
+pub fn wants_insecure_transport(argv: Vec<str>) -> bool needs { std.sys.Env } {
+    if uv.env_var("UV_INSECURE_HOST") is .Some(v) {
+        if !v.is_empty() {
+            return true
+        }
+    }
+    for a in argv {
+        if a == "--" {
+            break
+        }
+        if a == "--allow-insecure-host" || a.starts_with("--allow-insecure-host=") {
+            return true
+        }
+    }
+    false
 }
 
 /// Rewrite argv when invoked through the `uvx` binary alias (`uvx <args>` -> `uv tool run <args>`).
@@ -173,11 +261,12 @@ pub fn is_uvx_binary_path(exe_path: str) -> bool {
 
 /// Testable entry point taking argv (without program name).
 pub fn dispatch(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } {
+    let color = uv.cmd.use_color(raw_color_option(argv))
     try {
         dispatch_inner(argv)?
     } catch {
         uv.Error { message } => {
-            uv.cmd.eprintln_err("error: $message")
+            uv.cmd.eprintln_err(uv.cmd.format_error_line(message, color))
             1
         },
     }
@@ -201,7 +290,7 @@ priv fn invoked_program_name() -> str needs { std.sys.Env, std.sys.Process } {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host } {
+    provide { std.sys.Host } {
         let raw_args = std.os.args()
         let invoked = invoked_program_name()
         let args = if is_uvx_binary_path(invoked) {
@@ -209,6 +298,17 @@ pub fn main() -> u8 {
         } else {
             raw_args
         }
-        dispatch(args)
+        if wants_insecure_transport(args) {
+            let cfg = http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true)
+            provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(cfg) } {
+                dispatch(args)
+            }
+        } else {
+            provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+                dispatch(args)
+            }
+        }
     }
 }

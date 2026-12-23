@@ -341,7 +341,7 @@ test "command specs and value-option lookup" {
     match spec {
         .Some(s) => {
             assert s.name == "tool"
-            assert s.subcommands.len() == 7
+            assert s.subcommands.len() == 8
         },
         .None => assert false,
     }

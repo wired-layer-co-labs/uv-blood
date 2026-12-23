@@ -266,3 +266,41 @@ test "uv export supports --format pylock.toml and --format cyclonedx1.5" {
         let _ = take_err()?
     }
 }
+
+test "global flags: --no-cache temp isolation, --verbose trace, --color ANSI, --system-certs" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        // --no-cache uses ephemeral temp cache dir instead of persistent --cache-dir
+        assert uv.dispatch(["--cache-dir", "/persist-cache", "--no-cache", "cache", "dir"]) == 0
+        let nocache_out = take_out()?.trim()
+        assert nocache_out != "/persist-cache"
+        assert nocache_out.contains("uv-blood-nocache")
+
+        // --verbose emits diagnostic trace to stderr
+        assert uv.dispatch(["-v", "cache", "dir"]) == 0
+        let _ = take_out()?
+        let v_err = take_err()?
+        assert v_err.contains("verbose: command=cache")
+
+        // --color always emits ANSI escape codes on error; --color never omits them
+        assert uv.dispatch(["--color", "always", "--config-file", "/does-not-exist.toml", "cache", "dir"]) == 1
+        let c_err = take_err()?
+        assert c_err.contains("\x1b[1;31merror:\x1b[0m")
+
+        assert uv.dispatch(["--color", "never", "--config-file", "/does-not-exist.toml", "cache", "dir"]) == 1
+        let nc_err = take_err()?
+        assert !nc_err.contains("\x1b[")
+        assert nc_err.contains("error:")
+
+        // --system-certs and --allow-insecure-host parse cleanly as global flags
+        let p = uv.cli.parse(["--system-certs", "--allow-insecure-host", "localhost", "cache", "dir"])?
+        assert p.unknown.is_empty()
+        assert p.has_option("--system-certs")
+        assert p.option_value("--allow-insecure-host") == .Some("localhost")
+    }
+}

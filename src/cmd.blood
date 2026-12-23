@@ -9,6 +9,59 @@ pub struct Context {
     pub args: uv.cli.ParsedArgs,
     pub cwd: str,
     pub index_url: str,
+    pub extra_index_urls: Vec<str> = [],
+    pub find_links: Vec<str> = [],
+    pub no_index: bool = false,
+    pub color: bool = false,
+}
+
+/// Whether ANSI color should be enabled for diagnostics (`--color always|never|auto` + `NO_COLOR`).
+pub fn use_color(color_opt: Option<str>) -> bool needs { std.sys.Env } {
+    match color_opt {
+        .Some(mode) => {
+            let m = std.text.ascii_lower_str(mode)
+            if m == "always" {
+                return true
+            }
+            if m == "never" {
+                return false
+            }
+        },
+        .None => {},
+    }
+    if uv.env_var("NO_COLOR") is .Some(v) {
+        if !v.is_empty() {
+            return false
+        }
+    }
+    false
+}
+
+/// Format an `error: <msg>` line with optional ANSI bold-red styling.
+pub fn format_error_line(msg: str, color: bool) -> str {
+    if color {
+        "\x1b[1;31merror:\x1b[0m $msg"
+    } else {
+        "error: $msg"
+    }
+}
+
+/// Format a `warning: <msg>` line with optional ANSI bold-yellow styling.
+pub fn format_warning_line(msg: str, color: bool) -> str {
+    if color {
+        "\x1b[1;33mwarning:\x1b[0m $msg"
+    } else {
+        "warning: $msg"
+    }
+}
+
+/// Ephemeral cache directory path used for `--no-cache` / `UV_NO_CACHE=1`.
+pub fn nocache_temp_dir() -> str needs { std.sys.Env } {
+    let base = match uv.env_var("TMPDIR") {
+        .Some(t) => if t.is_empty() { "/tmp" } else { t },
+        .None => "/tmp",
+    }
+    std.path.join(base, "uv-blood-nocache")
 }
 
 /// Resolve `rel` against `base` unless `rel` is already absolute.
@@ -58,6 +111,12 @@ priv fn build_context(move args: uv.cli.ParsedArgs, cfg: uv.config.ConfigData, c
         settings = settings.with_flag_no_config(true)
     }
 
+    // Honor `--no-cache` / `UV_NO_CACHE`: isolate to a temporary cache directory
+    // so persistent cache entries are neither read nor written.
+    if settings.no_cache {
+        settings = settings.with_flag_cache_dir(nocache_temp_dir())
+    }
+
     let index_url = match args.option_value("--index-url") {
         .Some(u) => u,
         .None => match args.option_value("--default-index") {
@@ -73,11 +132,20 @@ priv fn build_context(move args: uv.cli.ParsedArgs, cfg: uv.config.ConfigData, c
         },
     }
 
+    let extra_index_urls = args.option_values("--extra-index-url")
+    let find_links = args.option_values("--find-links")
+    let no_index = args.has_option("--no-index")
+    let color = use_color(args.globals.color)
+
     Context {
         settings: move settings,
         args: move args,
         cwd: cwd.clone(),
         index_url: move index_url,
+        extra_index_urls: move extra_index_urls,
+        find_links: move find_links,
+        no_index,
+        color,
     }
 }
 
@@ -168,10 +236,17 @@ pub fn Context.status(ctx: Context, msg: str) needs { std.sys.Stdio } {
     }
 }
 
+/// Print a verbose diagnostic trace line to stderr when `--verbose` is active (and not `--quiet`).
+pub fn Context.trace(ctx: Context, msg: str) needs { std.sys.Stdio } {
+    if ctx.settings.verbose && !ctx.settings.quiet {
+        std.sys.Stdio.eprintln("verbose: $msg")
+    }
+}
+
 /// Print a warning to stderr unless `--quiet` is active.
 pub fn Context.warn(ctx: Context, msg: str) needs { std.sys.Stdio } {
     if !ctx.settings.quiet {
-        std.sys.Stdio.eprintln("warning: $msg")
+        std.sys.Stdio.eprintln(format_warning_line(msg, ctx.color))
     }
 }
 
