@@ -95,7 +95,228 @@ pub fn wheel_pyversion(filename: str) -> str {
     }
 }
 
-/// Build Twine-compatible upload metadata from a distribution filename and its bytes.
+priv fn bytes_to_text(data: [u8], context: str) -> str fails { uv.Error } {
+    try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { at } => fail uv.Error { message: "$context is not valid UTF-8 at byte $at" },
+    }
+}
+
+priv fn sdist_strip_prefix(rel: str, prefix: str) -> str {
+    if prefix.is_empty() {
+        return rel.clone()
+    }
+    if rel == prefix {
+        return ""
+    }
+    if rel.starts_with("${prefix}/") {
+        return rel[prefix.len() + 1u64..rel.len()].clone()
+    }
+    rel.clone()
+}
+
+priv fn sdist_root_prefix(entries: Vec<(str, Vec<u8>)>) -> str {
+    let candidate = ""
+    let have_candidate = false
+    for e in entries {
+        let rel = e.0
+        if !rel.is_empty() {
+            let parts = rel.split("/")
+            candidate = parts[0].clone()
+            have_candidate = true
+            break
+        }
+    }
+    if !have_candidate || candidate.is_empty() {
+        return ""
+    }
+    for e in entries {
+        let rel = e.0
+        if rel.is_empty() || rel == candidate || rel.starts_with("${candidate}/") {
+            continue
+        }
+        return ""
+    }
+    candidate
+}
+
+priv fn sdist_metadata_from_bytes(data: [u8], filename: str) -> uv.metadata.DistMetadata fails { uv.Error } {
+    let tar_bytes = try {
+        std.compress.gzip.decompress(data, std.u64.MAX)?
+    } catch {
+        e => fail uv.Error { message: "invalid sdist `$filename`: not a valid gzip archive: $e" },
+    }
+    let r = tar.Reader.new()
+    r.push(tar_bytes.view_of())
+    r.finish()
+    let entries: Vec<(str, Vec<u8>)> = []
+    let cur_path = ""
+    let cur_data: Vec<u8> = []
+    let cur_valid = false
+    let done = false
+    while !done {
+        let step = try {
+            r.next()?
+        } catch {
+            e => fail uv.Error { message: "invalid sdist `$filename`: corrupt tar archive: $e" },
+        }
+        match step {
+            .Entry { header } => {
+                cur_path = header.path.clone()
+                cur_data.clear()
+                cur_valid = header.kind is .Regular
+            },
+            .Data { at, len } => {
+                let view: [u8] = r.buffer()
+                cur_data.push_bytes(view[at..at + len])
+            },
+            .EntryEnd => {
+                if cur_valid && !cur_path.is_empty() {
+                    entries.push((cur_path.clone(), cur_data.clone()))
+                }
+            },
+            .End => done = true,
+            .NeedMore => {
+                fail uv.Error { message: "invalid sdist `$filename`: truncated tar archive" }
+            },
+        }
+    }
+    let prefix = sdist_root_prefix(entries.clone())
+    let pkg_info: Option<Vec<u8>> = .None
+    let pyproject: Option<Vec<u8>> = .None
+    for e in entries {
+        let rel = sdist_strip_prefix(e.0.clone(), prefix.clone())
+        if rel == "PKG-INFO" && pkg_info is .None {
+            pkg_info = .Some(e.1.clone())
+        } else if rel == "pyproject.toml" && pyproject is .None {
+            pyproject = .Some(e.1.clone())
+        }
+    }
+    match pkg_info {
+        .Some(bytes) => {
+            let text = bytes_to_text(bytes.view_of(), "sdist `$filename` PKG-INFO")?
+            try {
+                uv.metadata.parse_metadata(text)?
+            } catch {
+                uv.Error { message } => fail uv.Error { message: "invalid sdist `$filename`: $message" },
+            }
+        },
+        .None => match pyproject {
+            .Some(bytes) => {
+                let text = bytes_to_text(bytes.view_of(), "sdist `$filename` pyproject.toml")?
+                metadata_from_pyproject_text(text, filename)?
+            },
+            .None => fail uv.Error { message: "invalid sdist `$filename`: no PKG-INFO or pyproject.toml metadata" },
+        },
+    }
+}
+
+priv fn semicolon_index(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == 59u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn array_of_str(project: toml.Value, key: str, label: str) -> Vec<str> fails { uv.Error } {
+    match project.get_array(key) {
+        .None => [],
+        .Some(items) => {
+            let out: Vec<str> = []
+            for item in move items {
+                match move item {
+                    .Str { v } => out.push(v),
+                    _ => fail uv.Error { message: "$label entries must be strings" },
+                }
+            }
+            out
+        },
+    }
+}
+
+priv fn metadata_from_pyproject_text(text: str, filename: str) -> uv.metadata.DistMetadata fails { uv.Error } {
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail uv.Error {
+            message: "invalid sdist `$filename`: invalid TOML in pyproject.toml at line $line, column $col: $msg",
+        },
+    }
+    let project = match doc.get_table("project") {
+        .Some(p) => p,
+        .None => fail uv.Error { message: "invalid sdist `$filename`: pyproject.toml missing [project] table" },
+    }
+    let raw_name = match project.get_str("name") {
+        .Some(n) if !n.is_empty() => n.clone(),
+        _ => fail uv.Error { message: "invalid sdist `$filename`: pyproject.toml missing [project].name" },
+    }
+    let version = match project.get_str("version") {
+        .Some(v) if !v.is_empty() => v.clone(),
+        _ => fail uv.Error { message: "invalid sdist `$filename`: pyproject.toml missing [project].version" },
+    }
+    let requires_python = project.get_str("requires-python")
+    let requires_dist: Vec<str> = []
+    try {
+        for dep in array_of_str(project, "dependencies", "[project].dependencies")? {
+            requires_dist.push(dep.clone())
+        }
+    } catch {
+        uv.Error { message } => fail uv.Error { message: "invalid sdist `$filename`: $message" },
+    }
+    let provides_extras: Vec<str> = []
+    match project.get_table("optional-dependencies") {
+        .None => (),
+        .Some(table) => match table {
+            .Table { entries } => {
+                for e in entries {
+                    let key = e.key.clone()
+                    let val = e.value.clone()
+                    let extra = uv.pep508.normalize_name(key)
+                    if !provides_extras.contains(extra.clone()) {
+                        provides_extras.push(extra.clone())
+                    }
+                    match move val {
+                        .Array { items } => {
+                            for item in move items {
+                                match move item {
+                                    .Str { v } => {
+                                        let dep = v.clone()
+                                        match semicolon_index(dep.clone()) {
+                                            .Some(at) => {
+                                                let req = dep[0..at].trim()
+                                                let marker = dep[at + 1..dep.len()].trim()
+                                                requires_dist.push("$req ; ($marker) and extra == '$extra'")
+                                            },
+                                            .None => requires_dist.push("$dep ; extra == '$extra'"),
+                                        }
+                                    },
+                                    _ => fail uv.Error { message: "invalid sdist `$filename`: [project].optional-dependencies entries must be strings" },
+                                }
+                            }
+                        },
+                        _ => fail uv.Error { message: "invalid sdist `$filename`: [project].optional-dependencies must be tables of arrays" },
+                    }
+                }
+            },
+            _ => fail uv.Error { message: "invalid sdist `$filename`: [project].optional-dependencies must be a table" },
+        },
+    }
+    uv.metadata.DistMetadata {
+        name: uv.pep508.normalize_name(raw_name),
+        version,
+        requires_python,
+        requires_dist,
+        provides_extras,
+    }
+}
+
+/// Build Twine-compatible upload metadata from a distribution's internal metadata and bytes.
+///
+/// Wheels read `*.dist-info/METADATA`; sdists read `PKG-INFO` (or `pyproject.toml` when no
+/// `PKG-INFO` is present). Filenames are only used for file type/tag checks and `pyversion`.
 pub fn describe_upload(path: str, filename: str, data: [u8]) -> UploadFile fails { uv.Error } {
     let name: str = ""
     let version: str = ""
@@ -103,24 +324,28 @@ pub fn describe_upload(path: str, filename: str, data: [u8]) -> UploadFile fails
     let pyversion: str = ""
     if filename.ends_with(".whl") {
         match uv.tags.parse_wheel_filename(filename) {
-            .Some(wheel) => {
-                name = wheel.name.clone()
-                version = wheel.version.clone()
-                filetype = "bdist_wheel".clone()
-                pyversion = wheel_pyversion(filename)
-            },
+            .Some(_) => {},
             .None => fail uv.Error { message: "Failed to parse wheel filename: $filename" },
         }
+        let md = try {
+            uv.metadata.extract_wheel_metadata(data)?
+        } catch {
+            uv.Error { message } => fail uv.Error { message: "invalid wheel `$filename`: $message" },
+        }
+        name = md.name.clone()
+        version = md.version.clone()
+        filetype = "bdist_wheel".clone()
+        pyversion = wheel_pyversion(filename)
     } else if filename.ends_with(".tar.gz") {
         match uv.tags.parse_sdist_filename(filename) {
-            .Some(pair) => {
-                name = pair.0.clone()
-                version = pair.1.clone()
-                filetype = "sdist".clone()
-                pyversion = "source".clone()
-            },
+            .Some(_) => {},
             .None => fail uv.Error { message: "Failed to parse sdist filename: $filename" },
         }
+        let md = sdist_metadata_from_bytes(data, filename)?
+        name = md.name.clone()
+        version = md.version.clone()
+        filetype = "sdist".clone()
+        pyversion = "source".clone()
     } else {
         fail uv.Error { message: "Unsupported file format: $filename" }
     }
