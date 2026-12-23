@@ -72,12 +72,125 @@ test "locate_ruff prefers project .venv/bin/ruff, then PATH, then None" {
     }
 }
 
+test "cached ruff helpers compute paths, requirement text, and version selection" {
+    assert uv.cmd_format.ruff_tools_root("/cache") == "/cache/tools-venvs"
+    assert uv.cmd_format.ruff_env_root("/cache", "0.17.8") == "/cache/tools-venvs/ruff-0.17.8"
+    assert uv.cmd_format.ruff_bin_path("/cache/tools-venvs/ruff-0.17.8") == "/cache/tools-venvs/ruff-0.17.8/bin/ruff"
+    assert uv.cmd_format.ruff_ready_marker("/cache/tools-venvs/ruff-0.17.8") == "/cache/tools-venvs/ruff-0.17.8/.uv-format-ready"
+    assert uv.cmd_format.ruff_requirement_text(Option.None) == "ruff"
+    assert uv.cmd_format.ruff_requirement_text(Option.Some("0.17.8")) == "ruff==0.17.8"
+
+    let metadata = uv.metadata.DistMetadata {
+        name: "ruff".clone(),
+        version: "0.17.8".clone(),
+        requires_python: Option.None,
+        requires_dist: [],
+        provides_extras: [],
+    }
+    let files: Vec<uv.index.FileEntry> = []
+    let deps: Vec<str> = []
+    let resolved = uv.resolver.ResolvedPackage {
+        name: "ruff".clone(),
+        version: "0.17.8".clone(),
+        metadata,
+        dependencies: deps,
+        files,
+    }
+    let packages: Vec<uv.resolver.ResolvedPackage> = [resolved]
+    let res = uv.resolver.Resolution { packages }
+    assert uv.cmd_format.ruff_version_from_resolution(res) == Option.Some("0.17.8")
+
+    provide { std.sys.MemFs } {
+        let old_env = uv.cmd_format.ruff_env_root("/cache", "0.1.0")
+        let new_env = uv.cmd_format.ruff_env_root("/cache", "0.17.8")
+        uv.make_dir_all(std.path.join(old_env.clone(), "bin"))?
+        uv.write_text_file(uv.cmd_format.ruff_ready_marker(old_env.clone()), "ok\n")?
+        uv.write_text_file(uv.cmd_format.ruff_bin_path(old_env), "#!/bin/sh\n")?
+        uv.make_dir_all(std.path.join(new_env.clone(), "bin"))?
+        uv.write_text_file(uv.cmd_format.ruff_ready_marker(new_env.clone()), "ok\n")?
+        uv.write_text_file(uv.cmd_format.ruff_bin_path(new_env.clone()), "#!/bin/sh\n")?
+        assert uv.cmd_format.find_cached_ruff_env("/cache", Option.None)? == Option.Some(new_env.clone())
+        assert uv.cmd_format.find_cached_ruff_env("/cache", Option.Some("0.17.8"))? == Option.Some(new_env)
+        assert uv.cmd_format.find_cached_ruff_env("/cache", Option.Some("9.9.9"))? is Option.None
+    }
+}
+
+test "format reuses cached ruff env by version and fails clearly offline without a match" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let base_dir = "/home/luis/.cache/build-tmp/opencode"
+        uv.make_dir_all(base_dir)?
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in(base_dir, "uv-fmt-cache-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let proj = std.path.join(root.clone(), "proj")
+        let empty_bin = std.path.join(root.clone(), "emptybin")
+        let cache_dir = std.path.join(root.clone(), "cache")
+        uv.make_dir_all(proj.clone())?
+        uv.make_dir_all(empty_bin.clone())?
+        uv.write_text_file(
+            std.path.join(proj.clone(), "pyproject.toml"),
+            "[project]\nname = \"fmtproj\"\nversion = \"0.1.0\"\n",
+        )?
+        let env_root = uv.cmd_format.ruff_env_root(cache_dir.clone(), "9.9.9")
+        uv.make_dir_all(std.path.join(env_root.clone(), "bin"))?
+        uv.write_text_file(uv.cmd_format.ruff_ready_marker(env_root.clone()), "ok\n")?
+        let fake_ruff = uv.cmd_format.ruff_bin_path(env_root)
+        uv.write_text_file(
+            fake_ruff.clone(),
+            "#!/bin/sh\nprintf 'cached-ruff:%s\\n' \"$*\"\nexit 0\n",
+        )?
+        assert make_executable(fake_ruff)?
+        std.sys.Env.Test.set("PATH", empty_bin.clone())
+
+        assert uv.cmd_format.run(ctx_for([
+            "--directory",
+            proj.clone(),
+            "--cache-dir",
+            cache_dir.clone(),
+            "--offline",
+            "format",
+            "--version",
+            "9.9.9",
+            "--check",
+        ]))? == 0
+        let out = take_out()?
+        assert out.contains("cached-ruff:format --check")
+        let _ = take_err()?
+
+        let missing_err: str = try {
+            let _ = uv.cmd_format.run(ctx_for([
+                "--directory",
+                proj,
+                "--cache-dir",
+                cache_dir,
+                "--offline",
+                "format",
+                "--version",
+                "8.8.8",
+            ]))?
+            ""
+        } catch {
+            uv.Error { message } => message,
+        }
+        assert missing_err.contains("`ruff` is not available offline")
+        assert missing_err.contains("tools-venvs")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
 test "format runs project ruff in project root, passes args, streams output, propagates exit code" {
     provide {
         std.sys.SystemFs,
         std.sys.Env.Test,
         std.sys.SystemProcess,
         std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
     } {
         let base_dir = "/home/luis/.cache/build-tmp/opencode"
         uv.make_dir_all(base_dir)?
@@ -165,10 +278,26 @@ test "format runs project ruff in project root, passes args, streams output, pro
         assert out5.contains("ARGS:format --check")
         assert out5.contains("PWD:${other}")
 
-        // Missing ruff fails clearly with exit code 1.
+        // Missing ruff offline fails clearly when no cached tool environment exists.
         std.sys.Env.Test.set("PATH", empty_bin.clone())
-        assert uv.cmd_format.run(ctx_for(["--directory", other.clone(), "format", "--no-project"]))? == 1
-        let err6 = take_err()?
-        assert err6.contains("ruff not found; install ruff or add it to the project environment")
+        let cache_dir = std.path.join(root.clone(), "empty-cache")
+        let missing_err: str = try {
+            let _ = uv.cmd_format.run(ctx_for([
+                "--directory",
+                other.clone(),
+                "--cache-dir",
+                cache_dir.clone(),
+                "--offline",
+                "format",
+                "--no-project",
+            ]))?
+            ""
+        } catch {
+            uv.Error { message } => message,
+        }
+        assert missing_err.contains("`ruff` is not available offline")
+        assert missing_err.contains("tools-venvs")
+        let _ = take_err()?
+        assert http.ClientStubCtrl.request_count() == 0u64
     }
 }

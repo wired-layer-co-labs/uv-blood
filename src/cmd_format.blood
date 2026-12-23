@@ -1,5 +1,17 @@
 /// Handler for `uv format`: locate Ruff and invoke `ruff format` with passthrough args.
+///
+/// Ruff discovery order:
+/// 1. `<project>/.venv/bin/ruff` (or cwd with `--no-project`)
+/// 2. `ruff` on `PATH`
+/// 3. a cached tool environment under `<cache_dir>/tools-venvs/ruff-<version>`
+/// 4. bootstrap `ruff` from the configured index into that cache directory
+///
+/// `--version <VERSION>` pins the bootstrapped requirement (`ruff==<VERSION>`) and only
+/// reuses a cached environment for that version. Offline mode reuses a cached Ruff and
+/// fails clearly when none is available.
 namespace uv.cmd_format
+
+pub const RUFF_PACKAGE: str = "ruff"
 
 /// Build the Ruff argv (without the program path) for `uv format`.
 pub fn build_ruff_args(
@@ -37,6 +49,14 @@ pub fn build_ruff_args(
     args
 }
 
+/// Build the requirement text for Ruff (`ruff` or `ruff==<version>`).
+pub fn ruff_requirement_text(version: Option<str>) -> str {
+    match version {
+        .Some(v) => "ruff==$v",
+        .None => "ruff".clone(),
+    }
+}
+
 /// Look up an executable by bare name along a `PATH`-style `:`-separated string.
 pub fn find_on_path(executable: str, path_env: str) -> Option<str> needs { std.sys.Fs } fails { uv.Error } {
     for dir in path_env.split(":") {
@@ -65,8 +85,401 @@ pub fn locate_ruff(project_root: Option<str>, path_env: str) -> Option<str> need
     find_on_path("ruff", path_env)?
 }
 
+// ── Cached tool environment helpers ───────────────────────────────────────────────────────
+
+/// Root directory for cached tool environments (`<cache_dir>/tools-venvs`).
+pub fn ruff_tools_root(cache_dir: str) -> str {
+    std.path.join(cache_dir, "tools-venvs")
+}
+
+/// Cached environment directory for a resolved Ruff version.
+pub fn ruff_env_root(cache_dir: str, version: str) -> str {
+    let dir_name = "ruff-$version"
+    std.path.join(ruff_tools_root(cache_dir), dir_name)
+}
+
+/// Path to the Ruff executable inside a cached tool environment.
+pub fn ruff_bin_path(env_root: str) -> str {
+    std.path.join(std.path.join(env_root, "bin"), "ruff")
+}
+
+/// Readiness marker written after a cached Ruff environment is fully installed.
+pub fn ruff_ready_marker(env_root: str) -> str {
+    std.path.join(env_root, ".uv-format-ready")
+}
+
+/// Find a usable cached Ruff tool environment under `cache_dir`.
+/// With `requested_version`, only the matching `ruff-<version>` environment is accepted.
+pub fn find_cached_ruff_env(cache_dir: str, requested_version: Option<str>) -> Option<str> needs { std.sys.Fs } fails { uv.Error } {
+    let root = ruff_tools_root(cache_dir)
+    if !uv.is_dir(root.clone())? {
+        return .None
+    }
+    match requested_version {
+        .Some(version) => {
+            let env_root = ruff_env_root(cache_dir, version.clone())
+            if uv.file_exists(ruff_ready_marker(env_root.clone()))? && uv.file_exists(ruff_bin_path(env_root.clone()))? {
+                return .Some(env_root)
+            }
+            return .None
+        },
+        .None => {},
+    }
+    let entries = uv.list_dir_names(root.clone())?
+    entries.sort()
+    for i in 0..entries.len() {
+        let entry = entries[entries.len() - 1u64 - i]
+        if !entry.starts_with("ruff-") {
+            continue
+        }
+        let env_root = std.path.join(root.clone(), entry)
+        if uv.file_exists(ruff_ready_marker(env_root.clone()))? && uv.file_exists(ruff_bin_path(env_root.clone()))? {
+            return .Some(env_root)
+        }
+    }
+    .None
+}
+
+/// Extract the resolved Ruff version from a resolver result.
+pub fn ruff_version_from_resolution(res: uv.resolver.Resolution) -> Option<str> {
+    for rp in res.packages {
+        if uv.pep508.normalize_name(rp.name) == RUFF_PACKAGE {
+            return .Some(rp.version.clone())
+        }
+    }
+    .None
+}
+
+/// Whether a resolver result picked a usable Ruff (rejects prerelease placeholders when not allowed).
+pub fn resolution_usable_for_ruff(res: uv.resolver.Resolution, allow_prereleases: bool) -> bool {
+    match ruff_version_from_resolution(res) {
+        .Some(v) => allow_prereleases || !is_prerelease_version(v),
+        .None => false,
+    }
+}
+
+priv fn is_prerelease_version(version: str) -> bool {
+    try {
+        let parsed = uv.pep440.Version.parse(version)?
+        uv.pep440.Version.is_prerelease(parsed) || uv.pep440.Version.is_devrelease(parsed)
+    } catch {
+        uv.Error { .. } => false,
+    }
+}
+
+priv fn write_executable_script(path: str, content: str) needs { std.sys.Fs } fails { uv.Error } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() {
+            uv.make_dir_all(parent)?
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot open $p: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, content)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot write $p: ${kind.message()}" },
+    }
+    try {
+        std.sys.set_file_mode(fd, 493u32)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            let is_notsup = match kind {
+                std.sys.IoKind.Other { code } => code == std.os.ENOTSUP,
+                _ => false,
+            }
+            if !is_notsup {
+                fail uv.Error { message: "cannot chmod $p: ${kind.message()}" }
+            }
+        },
+    }
+}
+
+priv fn materialize_ruff_script(venv: uv.venv.Venv) -> bool needs { std.sys.Fs } fails { uv.Error } {
+    let bin_ruff = std.path.join(venv.bin_dir.clone(), "ruff")
+    if uv.file_exists(bin_ruff.clone())? {
+        return true
+    }
+    if !uv.is_dir(venv.site_packages.clone())? {
+        return false
+    }
+    let entries = uv.list_dir_names(venv.site_packages.clone())?
+    for entry in entries {
+        if !entry.ends_with(".dist-info") {
+            continue
+        }
+        let dist_dir = std.path.join(venv.site_packages.clone(), entry.clone())
+        let matches = if uv.file_exists(std.path.join(dist_dir.clone(), "METADATA"))? {
+            let meta_text = uv.read_text_file(std.path.join(dist_dir.clone(), "METADATA"))?
+            let parsed = try uv.metadata.parse_metadata(meta_text)
+            match parsed {
+                .Ok(meta) => uv.pep508.normalize_name(meta.name) == RUFF_PACKAGE,
+                .Err(_) => false,
+            }
+        } else {
+            entry.starts_with("ruff-")
+        }
+        if !matches {
+            continue
+        }
+        let ep_path = std.path.join(dist_dir.clone(), "entry_points.txt")
+        if !uv.file_exists(ep_path.clone())? {
+            continue
+        }
+        let ep_text = uv.read_text_file(ep_path)?
+        let scripts = uv.cmd_tool.parse_entry_points_console_scripts(ep_text)
+        let chosen: Option<uv.cmd_tool.ConsoleScript> = .None
+        for sc in scripts {
+            if sc.name == "ruff" {
+                chosen = .Some(sc.clone())
+            } else if chosen.is_none() {
+                chosen = .Some(sc.clone())
+            }
+        }
+        match chosen {
+            .Some(sc) => {
+                let wrapper = uv.cmd_tool.render_console_script_wrapper(venv.python.clone(), sc.clone())
+                write_executable_script(bin_ruff.clone(), wrapper)?
+                return true
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+priv fn ruff_wheel_rank(filename: str, supported: Vec<uv.tags.Tag>) -> Option<u64> {
+    if uv.tags.wheel_rank(filename.clone(), supported.clone()) is .Some(rank) {
+        return .Some(rank)
+    }
+    let .Some(wf) = uv.tags.parse_wheel_filename(filename.clone()) else {
+        return .None
+    }
+    if wf.name != RUFF_PACKAGE {
+        return .None
+    }
+    let platforms: Vec<str> = []
+    for tag in supported {
+        if !platforms.contains(tag.platform) {
+            platforms.push(tag.platform.clone())
+        }
+    }
+    let best: Option<u64> = .None
+    for tag in wf.tags {
+        let py_ok = tag.python == "py3" || tag.python == "py2" || tag.python.starts_with("cp3")
+        let abi_ok = tag.abi == "none" || tag.abi == "abi3"
+        let plat_ok = tag.platform == "any" || platforms.contains(tag.platform.clone())
+        if py_ok && abi_ok && plat_ok {
+            let rank = if tag.platform == "any" { 900000u64 } else { 800000u64 }
+            let better = match best {
+                .None => true,
+                .Some(current) => rank < current,
+            }
+            if better {
+                best = .Some(rank)
+            }
+        }
+    }
+    best
+}
+
+/// Resolve `ruff` directly from the simple index, supporting py3-none-platform wheels that
+/// the baseline tag table does not list (as used by current Ruff releases).
+priv fn resolve_ruff_from_index(
+    index_url: str,
+    cache_root: str,
+    offline: bool,
+    python_full_version: str,
+    allow_prereleases: bool,
+    requirement: uv.pep508.Requirement,
+) -> uv.resolver.Resolution needs { http.Client, std.sys.Fs } fails { uv.Error } {
+    let index = uv.index.fetch_package(index_url.clone(), RUFF_PACKAGE, cache_root, offline)?
+    let supported = uv.tags.supported_tags_host(python_full_version)
+    let best_version: Option<uv.pep440.Version> = .None
+    let best_version_str: str = ""
+    let best_file: Option<uv.index.FileEntry> = .None
+    let best_rank: u64 = 0u64
+    for entry in index.files {
+        let wf_opt = uv.tags.parse_wheel_filename(entry.filename.clone())
+        let .Some(wf) = wf_opt else {
+            continue
+        }
+        if wf.name != RUFF_PACKAGE {
+            continue
+        }
+        let .Some(rank) = ruff_wheel_rank(entry.filename.clone(), supported.clone()) else {
+            continue
+        }
+        let parsed_opt: Option<uv.pep440.Version> = try {
+            Option.Some(uv.pep440.Version.parse(wf.version.clone())?)
+        } catch {
+            uv.Error { .. } => .None,
+        }
+        let .Some(parsed) = parsed_opt else {
+            continue
+        }
+        let allowed = if requirement.specifiers.is_empty() {
+            true
+        } else {
+            uv.pep440.Specifiers.contains_with_prereleases(requirement.specifiers, parsed.clone(), allow_prereleases)
+        }
+        if !allowed {
+            continue
+        }
+        let pre = uv.pep440.Version.is_prerelease(parsed.clone()) || uv.pep440.Version.is_devrelease(parsed.clone())
+        if pre && !allow_prereleases {
+            continue
+        }
+        let better = match best_version {
+            .None => true,
+            .Some(bv) => match std.Ord.cmp(parsed.clone(), bv) {
+                .Greater => true,
+                .Equal => rank < best_rank,
+                .Less => false,
+            },
+        }
+        if better {
+            best_version = .Some(parsed.clone())
+            best_version_str = wf.version.clone()
+            best_file = .Some(entry.clone())
+            best_rank = rank
+        }
+    }
+    let .Some(chosen) = best_file else {
+        fail uv.Error { message: "no compatible `ruff` wheel found in index `$index_url`" }
+    }
+    let files: Vec<uv.index.FileEntry> = [chosen]
+    let metadata = uv.metadata.DistMetadata {
+        name: RUFF_PACKAGE.clone(),
+        version: best_version_str.clone(),
+        requires_python: Option.None,
+        requires_dist: [],
+        provides_extras: [],
+    }
+    let deps: Vec<str> = []
+    let rp = uv.resolver.ResolvedPackage {
+        name: RUFF_PACKAGE.clone(),
+        version: best_version_str,
+        metadata,
+        dependencies: deps,
+        files,
+    }
+    let packages: Vec<uv.resolver.ResolvedPackage> = [rp]
+    uv.resolver.Resolution { packages }
+}
+
+priv fn install_resolution_into_env(
+    ctx: uv.cmd.Context,
+    res: uv.resolver.Resolution,
+    env_root: str,
+    py_path: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } fails { uv.Error } {
+    if uv.file_exists(env_root.clone())? {
+        uv.remove_tree(env_root.clone())?
+    }
+    uv.make_dir_all(ruff_tools_root(ctx.settings.cache_dir.clone()))?
+    uv.venv.create_venv(env_root.clone(), py_path)?
+    let venv = uv.venv.open_venv(env_root.clone())?
+    let supported = uv.tags.supported_tags_host(venv.python_version.clone())
+    for rp in res.packages {
+        let best_idx: Option<u64> = .None
+        let best_rank: u64 = 0u64
+        for fi in 0..rp.files.len() {
+            let f = rp.files[fi].clone()
+            if !uv.tags.is_wheel_filename(f.filename.clone()) {
+                continue
+            }
+            let rank_opt = if uv.pep508.normalize_name(rp.name.clone()) == RUFF_PACKAGE {
+                ruff_wheel_rank(f.filename.clone(), supported.clone())
+            } else {
+                uv.tags.wheel_rank(f.filename.clone(), supported.clone())
+            }
+            if rank_opt is .Some(rank) {
+                if best_idx.is_none() || rank < best_rank {
+                    best_idx = .Some(fi)
+                    best_rank = rank
+                }
+            }
+        }
+        let .Some(idx) = best_idx else {
+            fail uv.Error { message: "no compatible wheel found for ${rp.name}==${rp.version}" }
+        }
+        let entry = rp.files[idx].clone()
+        let wheel_path = uv.index.download_file(entry, ctx.settings.cache_dir.clone(), ctx.settings.offline)?
+        uv.install.install_wheel(venv, wheel_path, true)?
+    }
+    if !materialize_ruff_script(venv)? {
+        fail uv.Error { message: "installed ruff package did not provide a `ruff` executable" }
+    }
+    uv.write_text_file(ruff_ready_marker(env_root.clone()), "ok\n")?
+}
+
+priv fn bootstrap_ruff(
+    ctx: uv.cmd.Context,
+    workdir: str,
+    cache_dir: str,
+    requested_version: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } fails { uv.Error } {
+    let tools_root = ruff_tools_root(cache_dir.clone())
+    let force_refresh = ctx.args.has_option("--refresh") || ctx.args.has_option("--isolated") || ctx.settings.no_cache
+    if !force_refresh {
+        match find_cached_ruff_env(cache_dir.clone(), requested_version)? {
+            .Some(env_root) => return ruff_bin_path(env_root),
+            .None => {},
+        }
+    }
+    if ctx.settings.offline || ctx.args.has_option("--offline") {
+        fail uv.Error { message: "`ruff` is not available offline: not on PATH or in the project environment, and no cached ruff tool environment was found under `$tools_root`" }
+    }
+
+    let requirement = uv.pep508.Requirement.parse(ruff_requirement_text(requested_version))?
+    let py_path = uv.venv.find_python(workdir.clone(), ctx.settings.python)?
+    let py_ver = uv.venv.interpreter_version(py_path.clone())?
+    let allow_pre = ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow"
+    let opts = uv.resolver.ResolveOptions {
+        index_url: ctx.index_url.clone(),
+        cache_root: cache_dir.clone(),
+        offline: false,
+        python_full_version: py_ver.clone(),
+        allow_prereleases: allow_pre,
+        root_extras: [],
+    }
+    let resolved: Option<uv.resolver.Resolution> = try {
+        Option.Some(uv.resolver.resolve([requirement.clone()], opts)?)
+    } catch {
+        uv.Error { .. } => Option.None,
+    }
+    let res = match resolved {
+        .Some(r) => if resolution_usable_for_ruff(r, allow_pre) {
+            r
+        } else {
+            resolve_ruff_from_index(ctx.index_url.clone(), cache_dir.clone(), false, py_ver.clone(), allow_pre, requirement.clone())?
+        },
+        .None => resolve_ruff_from_index(ctx.index_url.clone(), cache_dir.clone(), false, py_ver.clone(), allow_pre, requirement.clone())?,
+    }
+    let version: str = match ruff_version_from_resolution(res) {
+        .Some(v) => v,
+        .None => fail uv.Error { message: "resolved `ruff` requirement but package `ruff` was missing from the resolution" },
+    }
+    let env_root = ruff_env_root(cache_dir.clone(), version.clone())
+    if !force_refresh && uv.file_exists(ruff_ready_marker(env_root.clone()))? && uv.file_exists(ruff_bin_path(env_root.clone()))? {
+        return ruff_bin_path(env_root)
+    }
+    try {
+        install_resolution_into_env(ctx, res, env_root.clone(), py_path)?
+    } catch {
+        uv.Error { message: m } => fail uv.Error { message: "failed to install `ruff` v$version: $m" },
+    }
+    ruff_bin_path(env_root)
+}
+
 /// Run `ruff format` over the project (or cwd with `--no-project`), propagating its exit code.
-pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     let no_project = ctx.args.has_option("--no-project")
     let project_root: Option<str> = .None
     let workdir: str = if no_project {
@@ -88,12 +501,10 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
     }
 
     let path_env = std.sys.Env.var("PATH") ?? ""
-    let ruff = match locate_ruff(project_root, path_env)? {
+    let requested_version = ctx.args.option_value("--version")
+    let ruff: str = match locate_ruff(project_root, path_env)? {
         .Some(path) => path,
-        .None => {
-            uv.cmd.eprintln_err("error: ruff not found; install ruff or add it to the project environment")
-            return 1
-        },
+        .None => bootstrap_ruff(ctx, workdir.clone(), ctx.settings.cache_dir.clone(), requested_version)?,
     }
 
     let check = ctx.args.has_option("--check")
