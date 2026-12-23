@@ -1214,7 +1214,103 @@ priv fn render_tree_node(
     let _ = stack.remove(name)
 }
 
+priv fn collect_pip_tree_nodes(
+    name: str,
+    depth: u64,
+    max_depth: u64,
+    pruned: Set<str>,
+    adj: Map<str, Vec<str>>,
+    mut seen: Set<str>,
+    mut order: Vec<str>,
+) {
+    if pruned.contains(name) || !seen.insert(name.clone()) {
+        return
+    }
+    order.push(name.clone())
+    if depth >= max_depth {
+        return
+    }
+    let children = adj.lookup(name) ?? []
+    for c in children {
+        collect_pip_tree_nodes(c, depth + 1u64, max_depth, pruned, adj, mut seen, mut order)
+    }
+}
+
+priv fn render_pip_tree_json(
+    venv_root: str,
+    inverted: bool,
+    roots: Vec<str>,
+    max_depth: u64,
+    pruned: Set<str>,
+    versions: Map<str, str>,
+    latest_map: Map<str, str>,
+    adj: Map<str, Vec<str>>,
+) -> str {
+    let seen: Set<str> = Set.new<str>()
+    let order: Vec<str> = []
+    for r in roots {
+        collect_pip_tree_nodes(r, 0u64, max_depth, pruned, adj, mut seen, mut order)
+    }
+    let out = "{\n"
+    out.push("  \"schema\": {\n    \"version\": \"preview\"\n  },\n")
+    out.push("  \"environment\": \"${json_escape(venv_root)}\",\n")
+    let inv_s = if inverted { "true" } else { "false" }
+    out.push("  \"inverted\": $inv_s,\n")
+    out.push("  \"roots\": [")
+    let ri: u64 = 0u64
+    for r in roots {
+        if pruned.contains(r) {
+            continue
+        }
+        if ri > 0u64 { out.push(",") }
+        let rv = versions.lookup(r) ?? ""
+        let rid = if rv.is_empty() { r.clone() } else { "$r==$rv" }
+        out.push("\n    { \"id\": \"${json_escape(rid)}\" }")
+        ri += 1u64
+    }
+    if ri > 0u64 { out.push("\n  ") }
+    out.push("],\n")
+    out.push("  \"resolution\": {")
+    let ni: u64 = 0u64
+    for name in order {
+        if ni > 0u64 { out.push(",") }
+        let ver = versions.lookup(name) ?? ""
+        let nid = if ver.is_empty() { name.clone() } else { "$name==$ver" }
+        out.push("\n    \"${json_escape(nid)}\": {\n")
+        out.push("      \"name\": \"${json_escape(name)}\",\n")
+        out.push("      \"version\": \"${json_escape(ver)}\",\n")
+        if latest_map.lookup(name) is .Some(latest) {
+            out.push("      \"latest_version\": \"${json_escape(latest)}\",\n")
+        }
+        out.push("      \"kind\": \"package\",\n")
+        out.push("      \"dependencies\": [")
+        let children = adj.lookup(name) ?? []
+        let ci: u64 = 0u64
+        for c in children {
+            if pruned.contains(c) {
+                continue
+            }
+            if ci > 0u64 { out.push(", ") }
+            let cv = versions.lookup(c) ?? ""
+            let cid = if cv.is_empty() { c.clone() } else { "$c==$cv" }
+            out.push("{ \"id\": \"${json_escape(cid)}\" }")
+            ci += 1u64
+        }
+        out.push("]\n")
+        out.push("    }")
+        ni += 1u64
+    }
+    if ni > 0u64 { out.push("\n  ") }
+    out.push("}\n")
+    out.push("}\n")
+    out
+}
+
 priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    let fmt = ctx.args.option_value("--format") ?? "text"
+    if fmt != "text" && fmt != "json" {
+        return uv.cmd.fail_usage("invalid value '$fmt' for '--format <FORMAT>' (expected text or json)")
+    }
     let venv = resolve_pip_venv(ctx)?
     report_env(ctx, venv)
 
@@ -1300,6 +1396,12 @@ priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
                 latest_map.insert(d.name.clone(), latest)
             }
         }
+    }
+
+    if fmt == "json" {
+        let json = render_pip_tree_json(venv.root, invert, roots, max_depth, pruned, versions, latest_map, adj)
+        uv.cmd.write_stdout(json)?
+        return 0
     }
 
     let visited: Set<str> = Set.new<str>()
