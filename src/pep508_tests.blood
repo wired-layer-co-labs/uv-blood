@@ -1,0 +1,271 @@
+namespace uv.pep508_tests
+
+priv fn env() -> uv.markers.Environment {
+    uv.markers.linux_x86_64("3.14.10")
+}
+
+priv fn old_env() -> uv.markers.Environment {
+    uv.markers.linux_x86_64("3.11.2")
+}
+
+priv fn render(text: str) -> str fails { uv.Error } {
+    let r = uv.pep508.Requirement.parse(text)?
+    uv.pep508.Requirement.to_str(r)
+}
+
+priv fn parse_fails(text: str) -> bool {
+    let attempt: Result<uv.pep508.Requirement, uv.Error> = try {
+        uv.pep508.Requirement.parse(text)?
+    }
+    match attempt {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn option_equals(opt: Option<str>, expected: str) -> bool {
+    if opt is .Some(value) {
+        value == expected
+    } else {
+        false
+    }
+}
+
+priv fn spec_contains(r: uv.pep508.Requirement, version: str) -> bool fails { uv.Error } {
+    let v = uv.pep440.Version.parse(version)?
+    uv.pep440.Specifiers.contains(r.specifiers, v)
+}
+
+priv fn applies_text(r: uv.pep508.Requirement, e: uv.markers.Environment, extra: str) -> bool fails { uv.Error } {
+    uv.pep508.Requirement.evaluate(r, e, extra)
+}
+
+test "normalize_name follows PEP 503" {
+    assert uv.pep508.normalize_name("Requests") == "requests"
+    assert uv.pep508.normalize_name("foo_bar.baz--qux") == "foo-bar-baz-qux"
+    assert uv.pep508.normalize_name("A__B...C") == "a-b-c"
+    assert uv.pep508.normalize_name("already-normalized") == "already-normalized"
+    assert uv.pep508.normalize_name("foo._-") == "foo-"
+    assert uv.pep508.normalize_name("My.Pkg_Name") == "my-pkg-name"
+}
+
+test "parse bare requirement" {
+    let r = uv.pep508.Requirement.parse("requests")?
+    assert r.name == "requests"
+    assert r.extras.len() == 0u64
+    assert uv.pep440.Specifiers.is_empty(r.specifiers)
+    assert r.url.is_none()
+    assert r.marker.is_none()
+    assert uv.pep508.Requirement.to_str(r) == "requests"
+}
+
+test "parse name normalization and whitespace" {
+    let r = uv.pep508.Requirement.parse("  Foo_Bar.Baz  ") ?
+    assert r.name == "foo-bar-baz"
+    assert uv.pep508.Requirement.to_str(r) == "foo-bar-baz"
+}
+
+test "parse specifiers" {
+    let r = uv.pep508.Requirement.parse("requests>=2.0")?
+    assert r.name == "requests"
+    assert !uv.pep440.Specifiers.is_empty(r.specifiers)
+    assert spec_contains(r, "2.0")?
+    assert spec_contains(r, "2.5")?
+    assert !spec_contains(r, "1.9")?
+    assert uv.pep508.Requirement.to_str(r) == "requests>=2.0"
+}
+
+test "parse combined specifiers with spaces" {
+    let r = uv.pep508.Requirement.parse("requests >= 2.0 , < 3")?
+    assert r.name == "requests"
+    assert spec_contains(r, "2.5")?
+    assert !spec_contains(r, "3.0")?
+    assert !spec_contains(r, "1.9")?
+    assert uv.pep508.Requirement.to_str(r) == "requests>=2.0,<3"
+}
+
+test "parse extras normalized and deduplicated" {
+    let r = uv.pep508.Requirement.parse("Pkg[Dev_Test,dev-test,Foo.Bar]")?
+    assert r.name == "pkg"
+    assert r.extras.len() == 2u64
+    assert r.extras[0] == "dev-test"
+    assert r.extras[1] == "foo-bar"
+    assert uv.pep508.Requirement.to_str(r) == "pkg[dev-test,foo-bar]"
+}
+
+test "parse extras with spacing" {
+    let r = uv.pep508.Requirement.parse("requests [ security , socks ] >= 2.0")?
+    assert r.name == "requests"
+    assert r.extras.len() == 2u64
+    assert r.extras[0] == "security"
+    assert r.extras[1] == "socks"
+    assert uv.pep508.Requirement.to_str(r) == "requests[security,socks]>=2.0"
+}
+
+test "parse requirement with marker" {
+    let r = uv.pep508.Requirement.parse(r#"requests[socks,security]>=2.0; python_version < "3.12""#)?
+    assert r.name == "requests"
+    assert r.extras.len() == 2u64
+    assert r.marker.is_some()
+    assert uv.pep508.Requirement.to_str(r) == r#"requests[socks,security]>=2.0; python_version < "3.12""#
+}
+
+test "parse requirement with marker and spaces around semicolon" {
+    let r = uv.pep508.Requirement.parse(r#"requests ; python_version < "3.12" "#)?
+    assert r.name == "requests"
+    assert uv.pep440.Specifiers.is_empty(r.specifiers)
+    assert r.marker.is_some()
+    assert uv.pep508.Requirement.to_str(r) == r#"requests; python_version < "3.12""#
+}
+
+test "parse URL requirement" {
+    let r = uv.pep508.Requirement.parse("pkg @ https://example.com/x.whl")?
+    assert r.name == "pkg"
+    assert r.extras.len() == 0u64
+    assert uv.pep440.Specifiers.is_empty(r.specifiers)
+    assert r.url.is_some()
+    assert option_equals(r.url, "https://example.com/x.whl")
+    assert r.marker.is_none()
+}
+
+test "parse URL requirement with marker" {
+    let r = uv.pep508.Requirement.parse(r#"pkg @ https://example.com/x.whl ; sys_platform == "linux""#)?
+    assert r.name == "pkg"
+    assert option_equals(r.url, "https://example.com/x.whl")
+    assert r.marker.is_some()
+    assert uv.pep508.Requirement.to_str(r) == r#"pkg @ https://example.com/x.whl ; sys_platform == "linux""#
+}
+
+test "parse URL requirement without surrounding spaces" {
+    let r = uv.pep508.Requirement.parse("pkg@https://example.com/x.whl")?
+    assert r.name == "pkg"
+    assert option_equals(r.url, "https://example.com/x.whl")
+    assert uv.pep508.Requirement.to_str(r) == "pkg @ https://example.com/x.whl"
+}
+
+test "parse URL requirement with extras and trailing whitespace" {
+    let r = uv.pep508.Requirement.parse("pkg[dev] @ https://example.com/x.whl   ")?
+    assert r.name == "pkg"
+    assert r.extras.len() == 1u64
+    assert r.extras[0] == "dev"
+    assert option_equals(r.url, "https://example.com/x.whl")
+    assert r.marker.is_none()
+    assert uv.pep508.Requirement.to_str(r) == "pkg[dev] @ https://example.com/x.whl"
+}
+
+test "round trip canonical requirements" {
+    let inputs: Vec<str> = [
+        "requests",
+        "requests>=2.0",
+        "requests>=2.0,<3",
+        "requests[socks,security]>=2.0",
+        r#"requests[socks,security]>=2.0; python_version < "3.12""#,
+        r#"pkg @ https://example.com/x.whl"#,
+        r#"pkg @ https://example.com/x.whl ; sys_platform == "linux""#,
+        r#"pkg[dev] @ https://example.com/x.whl ; python_version >= "3.10""#,
+        r#"pkg; sys_platform == "linux""#,
+    ]
+    for input in inputs {
+        let first = render(input)?
+        assert first == input
+        let second = render(first)?
+        assert second == first
+    }
+}
+
+test "requirement evaluate and applies without marker" {
+    let r = uv.pep508.Requirement.parse("requests>=2.0")?
+    let e = env()
+    assert uv.pep508.Requirement.evaluate(r, e, "")
+    assert uv.pep508.Requirement.applies(r, e, [])
+    let extras: Vec<str> = ["dev"]
+    assert uv.pep508.Requirement.applies(r, e, extras)
+}
+
+test "requirement applies with environment marker" {
+    let r = uv.pep508.Requirement.parse(r#"pkg; python_version >= "3.12""#)?
+    let e = env()
+    let old = old_env()
+    assert uv.pep508.Requirement.evaluate(r, e, "")
+    assert !uv.pep508.Requirement.evaluate(r, old, "")
+    assert uv.pep508.Requirement.applies(r, e, [])
+    let extras: Vec<str> = ["dev"]
+    assert uv.pep508.Requirement.applies(r, e, extras)
+    assert !uv.pep508.Requirement.applies(r, old, extras)
+}
+
+test "requirement applies with platform marker" {
+    let e = env()
+    let linux = uv.pep508.Requirement.parse(r#"pkg; sys_platform == "linux""#)?
+    let windows = uv.pep508.Requirement.parse(r#"pkg; sys_platform == "win32""#)?
+    assert uv.pep508.Requirement.applies(linux, e, [])
+    assert !uv.pep508.Requirement.applies(windows, e, [])
+    let extras: Vec<str> = ["dev"]
+    assert uv.pep508.Requirement.applies(linux, e, extras)
+}
+
+test "requirement applies with extra marker" {
+    let r = uv.pep508.Requirement.parse(r#"pkg; extra == "dev""#)?
+    let e = env()
+    assert !uv.pep508.Requirement.evaluate(r, e, "")
+    assert uv.pep508.Requirement.evaluate(r, e, "dev")
+    assert !uv.pep508.Requirement.applies(r, e, [])
+    let dev: Vec<str> = ["dev"]
+    assert uv.pep508.Requirement.applies(r, e, dev)
+    let mixed: Vec<str> = ["docs", "dev"]
+    assert uv.pep508.Requirement.applies(r, e, mixed)
+    let other: Vec<str> = ["docs"]
+    assert !uv.pep508.Requirement.applies(r, e, other)
+}
+
+test "requirement extra marker normalization" {
+    let r = uv.pep508.Requirement.parse(r#"pkg; extra == "Dev_Test""#)?
+    let e = env()
+    let normalized: Vec<str> = ["dev-test"]
+    assert uv.pep508.Requirement.applies(r, e, normalized)
+    let raw: Vec<str> = ["Dev_Test"]
+    assert uv.pep508.Requirement.applies(r, e, raw)
+    let other: Vec<str> = ["dev"]
+    assert !uv.pep508.Requirement.applies(r, e, other)
+}
+
+test "URL requirement evaluates its marker" {
+    let r = uv.pep508.Requirement.parse(r#"pkg @ https://example.com/x.whl ; python_version >= "3.12""#)?
+    let e = env()
+    let old = old_env()
+    assert uv.pep508.Requirement.evaluate(r, e, "")
+    assert !uv.pep508.Requirement.evaluate(r, old, "")
+    assert uv.pep508.Requirement.applies(r, e, [])
+    assert !uv.pep508.Requirement.applies(r, old, [])
+}
+
+test "requirement combined marker with extra and platform" {
+    let r = uv.pep508.Requirement.parse(r#"pkg; extra == "dev" and sys_platform == "linux""#)?
+    let e = env()
+    assert !uv.pep508.Requirement.applies(r, e, [])
+    let dev: Vec<str> = ["dev"]
+    assert uv.pep508.Requirement.applies(r, e, dev)
+    let other: Vec<str> = ["docs"]
+    assert !uv.pep508.Requirement.applies(r, e, other)
+}
+
+test "parse rejects malformed requirements" {
+    assert parse_fails("")
+    assert parse_fails("   ")
+    assert parse_fails("-requests")
+    assert parse_fails("_requests")
+    assert parse_fails(".requests")
+    assert parse_fails("@ https://example.com/x.whl")
+    assert parse_fails("pkg @")
+    assert parse_fails("pkg @ https://example.com/x.whl trailing")
+    assert parse_fails("pkg[dev")
+    assert parse_fails("pkg[]")
+    assert parse_fails("pkg[dev,]")
+    assert parse_fails("pkg ;")
+    assert parse_fails("pkg >= ")
+    assert parse_fails("pkg>=2.0,<")
+    assert parse_fails("pkg bar")
+    assert parse_fails("pkg; python_version")
+    assert parse_fails(r#"pkg; sys_platform == "win32" extra"#)
+    assert parse_fails("pkg[dev][test]")
+}

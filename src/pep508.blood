@@ -1,0 +1,303 @@
+/// PEP 508 requirement parsing, name normalization and rendering.
+namespace uv.pep508
+
+pub struct Requirement {
+    pub name: str,
+    pub extras: Vec<str>,
+    pub specifiers: uv.pep440.Specifiers,
+    pub url: Option<str>,
+    pub marker: Option<uv.markers.Marker>,
+}
+
+/// PEP 503 name normalization: lowercase, runs of `-`, `_` or `.` become one `-`.
+pub fn normalize_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = name.len()
+    let i: u64 = 0u64
+    let pending_sep = false
+    while i < n {
+        let b = name.byte(i)
+        if b == 45u8 || b == 95u8 || b == 46u8 {
+            if !pending_sep {
+                out.push_byte(45u8)
+                pending_sep = true
+            }
+        } else {
+            let lowered = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            out.push_byte(lowered)
+            pending_sep = false
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn req_error(message: str) -> uv.Error {
+    uv.Error { message: message.clone() }
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45u8 || b == 95u8 || b == 46u8
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    let n = s.len()
+    while i < n && is_space(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn parse_name(s: str, start: u64) -> (str, u64) fails { uv.Error } {
+    let n = s.len()
+    if start >= n {
+        fail req_error("missing package name")
+    }
+    let first = s.byte(start)
+    if !(is_alpha(first) || is_digit(first)) {
+        fail req_error("invalid package name in requirement")
+    }
+    let i = start
+    while i < n && is_name_char(s.byte(i)) {
+        i += 1u64
+    }
+    let raw: view str = s[start..i]
+    let normalized = normalize_name(raw)
+    (normalized, i)
+}
+
+priv fn parse_extras(s: str, start: u64) -> (Vec<str>, u64) fails { uv.Error } {
+    let n = s.len()
+    let extras: Vec<str> = []
+    let i = start + 1u64
+    i = skip_ws(s, i)
+    if i < n && s.byte(i) == 93u8 {
+        fail req_error("empty extras in requirement")
+    }
+    let done = false
+    while !done {
+        i = skip_ws(s, i)
+        if i >= n {
+            fail req_error("unterminated extras in requirement")
+        }
+        if s.byte(i) == 93u8 {
+            fail req_error("expected extra name in requirement")
+        }
+        let (extra, p) = parse_name(s, i)?
+        if !extras.contains(extra) {
+            extras.push(extra)
+        }
+        i = skip_ws(s, p)
+        if i >= n {
+            fail req_error("unterminated extras in requirement")
+        }
+        let sep = s.byte(i)
+        if sep == 44u8 {
+            i += 1u64
+        } else if sep == 93u8 {
+            i += 1u64
+            done = true
+        } else {
+            fail req_error("expected ',' or ']' in requirement extras")
+        }
+    }
+    (extras, i)
+}
+
+priv fn strip_whitespace(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if !is_space(b) {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_marker_text(text: str) -> uv.markers.Marker fails { uv.Error } {
+    let trimmed = strip_ws_edges(text)
+    if trimmed.len() == 0u64 {
+        fail req_error("empty marker after ';' in requirement")
+    }
+    uv.markers.Marker.parse(trimmed)?
+}
+
+priv fn strip_ws_edges(s: str) -> str {
+    let n = s.len()
+    let a = skip_ws(s, 0u64)
+    let b = if a >= n {
+        a
+    } else {
+        let j = n
+        while j > a && is_space(s.byte(j - 1u64)) {
+            j -= 1u64
+        }
+        j
+    }
+    if b <= a {
+        "".clone()
+    } else {
+        s[a..b].clone()
+    }
+}
+
+pub fn Requirement.parse(text: str) -> Requirement fails { uv.Error } {
+    let n = text.len()
+    let i0 = skip_ws(text, 0u64)
+    let (name, p0) = parse_name(text, i0)?
+    let i1 = skip_ws(text, p0)
+    let mut_extras: Vec<str> = []
+    let i2 = if i1 < n && text.byte(i1) == 91u8 {
+        let (extras, p1) = parse_extras(text, i1)?
+        mut_extras = extras
+        skip_ws(text, p1)
+    } else {
+        i1
+    }
+    if i2 < n && text.byte(i2) == 64u8 {
+        let u0 = skip_ws(text, i2 + 1u64)
+        if u0 >= n {
+            fail req_error("missing URL after '@' in requirement")
+        }
+        let j = u0
+        while j < n {
+            let b = text.byte(j)
+            if is_space(b) || b == 59u8 {
+                break
+            }
+            j += 1u64
+        }
+        if j == u0 {
+            fail req_error("missing URL after '@' in requirement")
+        }
+        let url: str = text[u0..j].clone()
+        let k = skip_ws(text, j)
+        if k < n {
+            if text.byte(k) != 59u8 {
+                fail req_error("unexpected text after URL in requirement")
+            }
+            let marker_text: view str = text[k + 1u64..n]
+            let marker: Option<uv.markers.Marker> = .Some(parse_marker_text(marker_text)?)
+            let specs = uv.pep440.Specifiers.parse("")?
+            return Requirement {
+                name,
+                extras: mut_extras,
+                specifiers: specs,
+                url: .Some(url),
+                marker,
+            }
+        }
+        let specs = uv.pep440.Specifiers.parse("")?
+        return Requirement {
+            name,
+            extras: mut_extras,
+            specifiers: specs,
+            url: .Some(url),
+            marker: .None,
+        }
+    }
+    let semi = find_char(text, i2, 59u8)
+    let spec_end = if semi < n { semi } else { n }
+    let spec_raw: view str = text[i2..spec_end]
+    let spec_clean = strip_whitespace(spec_raw)
+    let specs = uv.pep440.Specifiers.parse(spec_clean)?
+    let marker: Option<uv.markers.Marker> = if semi < n {
+        let marker_text: view str = text[semi + 1u64..n]
+        .Some(parse_marker_text(marker_text)?)
+    } else {
+        .None
+    }
+    Requirement {
+        name,
+        extras: mut_extras,
+        specifiers: specs,
+        url: .None,
+        marker,
+    }
+}
+
+priv fn find_char(s: str, start: u64, target: u8) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if s.byte(i) == target {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+pub fn Requirement.to_str(r: Requirement) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r.name)
+    if r.extras.len() > 0u64 {
+        out.push_byte(91u8)
+        let first = true
+        for extra in r.extras {
+            if !first {
+                out.push_byte(44u8)
+            }
+            out.push_str(extra)
+            first = false
+        }
+        out.push_byte(93u8)
+    }
+    if r.url is .Some(url) {
+        out.push_str(" @ ")
+        out.push_str(url)
+        if r.marker is .Some(marker) {
+            out.push_str(" ; ")
+            out.push_str(uv.markers.Marker.to_str(marker))
+        }
+    } else {
+        if !uv.pep440.Specifiers.is_empty(r.specifiers) {
+            out.push_str(uv.pep440.Specifiers.to_str(r.specifiers))
+        }
+        if r.marker is .Some(marker) {
+            out.push_str("; ")
+            out.push_str(uv.markers.Marker.to_str(marker))
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn Requirement.evaluate(r: Requirement, env: uv.markers.Environment, extra: str) -> bool {
+    if r.marker is .Some(marker) {
+        uv.markers.Marker.evaluate(marker, env, extra)
+    } else {
+        true
+    }
+}
+
+pub fn Requirement.applies(r: Requirement, env: uv.markers.Environment, extras: Vec<str>) -> bool {
+    if r.marker is .None {
+        return true
+    }
+    if Requirement.evaluate(r, env, "") {
+        return true
+    }
+    for extra in extras {
+        if Requirement.evaluate(r, env, extra) {
+            return true
+        }
+    }
+    false
+}
