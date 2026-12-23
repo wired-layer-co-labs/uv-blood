@@ -1,0 +1,218 @@
+/// Tests for `uv.venv`: pyvenv.cfg version parsing, path helpers, interpreter discovery,
+/// virtual environment creation/opening, detection and activation.
+namespace uv.venv_tests
+
+test "python_version_from_cfg parses version and version_info lines" {
+    let plain: Option<(u64, u64, str)> = uv.venv.python_version_from_cfg(
+        "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.14.10\n",
+    )
+    assert plain == Option.Some((3u64, 14u64, "3.14.10"))
+
+    let info: Option<(u64, u64, str)> = uv.venv.python_version_from_cfg(
+        "home = /usr/local/bin\r\nversion_info = 3.11.4.final.0\r\n",
+    )
+    assert info == Option.Some((3u64, 11u64, "3.11.4"))
+
+    let short: Option<(u64, u64, str)> = uv.venv.python_version_from_cfg(
+        "  # comment\n  version = 3.12  \nexecutable = /usr/bin/python3.12\n",
+    )
+    assert short == Option.Some((3u64, 12u64, "3.12.0"))
+
+    let first: Option<(u64, u64, str)> = uv.venv.python_version_from_cfg(
+        "version = 3.9.18\nversion = 3.10.1\n",
+    )
+    assert first == Option.Some((3u64, 9u64, "3.9.18"))
+
+    let missing: Option<(u64, u64, str)> = uv.venv.python_version_from_cfg(
+        "home = /usr/bin\ninclude-system-site-packages = true\n",
+    )
+    assert missing is Option.None
+
+    let malformed: Option<(u64, u64, str)> = uv.venv.python_version_from_cfg(
+        "# version = 3.10.0\nversion = not-a-version\nversion_info = 3.x.1\n",
+    )
+    assert malformed is Option.None
+}
+
+test "default_venv_path joins the project root with .venv" {
+    assert uv.venv.default_venv_path("/proj") == "/proj/.venv"
+    assert uv.venv.default_venv_path("proj") == "proj/.venv"
+    assert uv.venv.default_venv_path("/proj/") == "/proj/.venv"
+    assert uv.venv.default_venv_path("") == ".venv"
+}
+
+priv fn make_executable(path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    out.status == std.sys.Exit.Code { code: 0u8 }
+}
+
+test "find_python resolves requested versions, paths, .python-version, UV_PYTHON and PATH" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv_venv_find")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let proj: str = std.path.join(base, "proj")
+        let bin: str = std.path.join(base, "bin")
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.Fs.make_dir_all(bin)?
+        let script: str = "#!/bin/sh\nexit 0\n"
+        let py377: str = std.path.join(bin, "python3.77")
+        let py388: str = std.path.join(bin, "python3.88")
+        let py3: str = std.path.join(bin, "python3")
+        let pyplain: str = std.path.join(bin, "python")
+        std.sys.write_text(py377, script)?
+        std.sys.write_text(py388, script)?
+        std.sys.write_text(py3, script)?
+        std.sys.write_text(pyplain, script)?
+        assert make_executable(py377)?
+        assert make_executable(py388)?
+        assert make_executable(py3)?
+        assert make_executable(pyplain)?
+
+        std.sys.Env.Test.set("PATH", bin)
+        std.sys.Env.Test.unset("UV_PYTHON")
+
+        let from_version: str = uv.venv.find_python(proj, Option.Some("3.77"))?
+        assert from_version == py377
+        let from_version3: str = uv.venv.find_python(proj, Option.Some("3.77.2"))?
+        assert from_version3 == py377
+        let from_path: str = uv.venv.find_python(proj, Option.Some(py377.clone()))?
+        assert from_path == py377
+        let from_name: str = uv.venv.find_python(proj, Option.Some("python3.88"))?
+        assert from_name == py388
+
+        let missing_version: bool = try {
+            let _ = uv.venv.find_python(proj, Option.Some("3.99"))?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert missing_version
+
+        std.sys.write_text(std.path.join(proj, ".python-version"), "3.77\n")?
+        let from_file: str = uv.venv.find_python(proj, Option.None)?
+        assert from_file == py377
+
+        std.sys.Env.Test.set("UV_PYTHON", "3.88")
+        let dot_wins: str = uv.venv.find_python(proj, Option.None)?
+        assert dot_wins == py377
+        std.sys.write_text(std.path.join(proj, ".python-version"), "not-a-version\n")?
+        let from_env: str = uv.venv.find_python(proj, Option.None)?
+        assert from_env == py388
+
+        std.sys.Env.Test.unset("UV_PYTHON")
+        let fallback3: str = uv.venv.find_python(proj, Option.None)?
+        assert fallback3 == py3
+
+        let only_python: str = std.path.join(base, "only-python")
+        std.sys.Fs.make_dir_all(only_python)?
+        let pyplain2: str = std.path.join(only_python, "python")
+        std.sys.write_text(pyplain2, script)?
+        assert make_executable(pyplain2)?
+        std.sys.Env.Test.set("PATH", only_python)
+        let fallback: str = uv.venv.find_python(proj, Option.None)?
+        assert fallback == pyplain2
+
+        std.sys.Env.Test.set("PATH", std.path.join(base, "empty"))
+        let none_found: bool = try {
+            let _ = uv.venv.find_python(proj, Option.None)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert none_found
+    }
+}
+
+test "detect_venv and active_venv open a fake POSIX venv layout" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv_venv_open")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let proj: str = std.r#test.TempDir.path(td)
+        let venv_root: str = uv.venv.default_venv_path(proj)
+        let bin: str = std.path.join(venv_root, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.write_text(std.path.join(venv_root, "pyvenv.cfg"), "version = 3.11.4\n")?
+        std.sys.write_text(std.path.join(bin, "python"), "")?
+
+        let detected: Option<uv.venv.Venv> = uv.venv.detect_venv(proj)
+        match detected {
+            Option.Some(v) => {
+                assert v.root == venv_root
+                assert v.python == std.path.join(bin, "python")
+                assert v.bin_dir == bin
+                assert v.site_packages == std.path.join(venv_root, "lib/python3.11/site-packages")
+                assert v.python_version == "3.11.4"
+                assert v.python_major == 3u64 && v.python_minor == 11u64
+            },
+            Option.None => assert false,
+        }
+
+        std.sys.Env.Test.set("VIRTUAL_ENV", venv_root)
+        let active: Option<uv.venv.Venv> = uv.venv.active_venv()
+        match active {
+            Option.Some(v) => assert v.root == venv_root,
+            Option.None => assert false,
+        }
+        std.sys.Env.Test.set("VIRTUAL_ENV", std.path.join(proj, "missing"))
+        assert uv.venv.active_venv() is Option.None
+        std.sys.Env.Test.unset("VIRTUAL_ENV")
+        assert uv.venv.active_venv() is Option.None
+
+        let other: str = std.path.join(proj, "other")
+        std.sys.Fs.make_dir_all(other)?
+        assert uv.venv.detect_venv(other) is Option.None
+        let broken: str = std.path.join(other, ".venv")
+        std.sys.Fs.make_dir_all(broken)?
+        std.sys.write_text(std.path.join(broken, "pyvenv.cfg"), "home = /usr/bin\n")?
+        assert uv.venv.detect_venv(other) is Option.None
+    }
+}
+
+test "create_venv builds a virtual environment with real python3 when available" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv_venv_create")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let proj: str = std.path.join(std.r#test.TempDir.path(td), "proj")
+        std.sys.Fs.make_dir_all(proj)?
+        let found: Option<str> = try {
+            Option.Some(uv.venv.find_python(proj, Option.Some("python3"))?)
+        } catch {
+            uv.Error { .. } => Option.None,
+        };
+        let .Some(python_path) = found else {
+            return
+        };
+        let version: str = uv.venv.interpreter_version(python_path)?
+        assert version.starts_with("3.")
+
+        let venv_root: str = std.path.join(proj, "custom-venv")
+        uv.venv.create_venv(venv_root, python_path)?
+        let opened: uv.venv.Venv = uv.venv.open_venv(venv_root)?
+        assert opened.root == venv_root
+        assert opened.bin_dir == std.path.join(venv_root, "bin")
+        let expected_python: str = std.path.join(std.path.join(venv_root, "bin"), "python")
+        assert opened.python == expected_python
+        assert opened.python_major == 3u64
+        assert opened.python_version.starts_with("3.")
+        let expected_rel: str = "lib/python"
+        expected_rel.push_u64(opened.python_major)
+        expected_rel.push(".")
+        expected_rel.push_u64(opened.python_minor)
+        expected_rel.push("/site-packages")
+        let expected_site: str = std.path.join(venv_root, expected_rel)
+        assert opened.site_packages == expected_site
+        assert uv.venv.interpreter_version(opened.python)? == opened.python_version
+
+        let default_root: str = uv.venv.default_venv_path(proj)
+        uv.venv.create_venv(default_root, python_path)?
+        let detected: Option<uv.venv.Venv> = uv.venv.detect_venv(proj)
+        match detected {
+            Option.Some(v) => assert v.root == default_root,
+            Option.None => assert false,
+        }
+    }
+}

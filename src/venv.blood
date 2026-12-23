@@ -1,0 +1,341 @@
+/// Python interpreter discovery and virtual environment creation/opening.
+namespace uv.venv
+
+/// An existing virtual environment with the POSIX `bin/` layout.
+@derive(std.Eq, std.Show)
+pub struct Venv {
+    pub root: str,
+    pub python: str,
+    pub bin_dir: str,
+    pub site_packages: str,
+    pub python_version: str,
+    pub python_major: u64,
+    pub python_minor: u64,
+}
+
+/// The default virtual environment location for a project root: `<root>/.venv`.
+pub fn default_venv_path(root: str) -> str {
+    std.path.join(root, ".venv")
+}
+
+/// Parse `pyvenv.cfg` text, answering `(major, minor, full)` from the first valid
+/// `version` or `version_info` line. Returns `None` when no usable version is present.
+pub fn python_version_from_cfg(cfg_text: str) -> Option<(u64, u64, str)> {
+    for line in cfg_text.lines() {
+        let text: str = line.trim()
+        if text.len() == 0 || text.starts_with("#") {
+            continue
+        };
+        let .Some(eq) = find_equals(text) else {
+            continue
+        };
+        let key: str = text[0..eq].trim()
+        if key != "version" && key != "version_info" {
+            continue
+        };
+        let value: str = text[eq + 1..text.len()].trim()
+        let .Some(parsed) = parse_version_triplet(value) else {
+            continue
+        };
+        return Option.Some(parsed)
+    };
+    Option.None
+}
+
+/// Locate a Python interpreter for `project_root`, honoring `requested`, `.python-version`,
+/// `UV_PYTHON`, then `python3` and `python` on `PATH`.
+pub fn find_python(
+    project_root: str,
+    requested: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { uv.Error } {
+    if requested is Option.Some(req) {
+        return resolve_requested(project_root, req)?
+    };
+    let version_file: str = std.path.join(project_root, ".python-version")
+    if uv.file_exists(version_file)? {
+        let content: str = uv.read_text_file(version_file)?
+        let lines: Vec<str> = content.lines()
+        if lines.len() > 0 {
+            let line: str = lines[0].trim()
+            if parse_plain_version(line) is Option.Some(pair) {
+                return resolve_version(pair.0, pair.1, line)?
+            }
+        }
+    };
+    if std.sys.Env.var("UV_PYTHON") is Option.Some(env_python) {
+        if env_python.len() > 0 {
+            return resolve_requested(project_root, env_python)?
+        }
+    };
+    if lookup_on_path("python3") is Option.Some(found3) {
+        return found3
+    };
+    if lookup_on_path("python") is Option.Some(found) {
+        return found
+    };
+    fail uv.Error { message: "no Python interpreter found: tried .python-version, UV_PYTHON, python3, and python on PATH" }
+}
+
+/// Ask `python_path` for its `major.minor.patch` version.
+pub fn interpreter_version(python_path: str) -> str needs { std.sys.Process } fails { uv.Error } {
+    let cmd: std.sys.Command = std.sys.command(python_path)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "import sys; print('.'.join(map(str, sys.version_info[:3])))")
+    let out: std.sys.Output = run_status(cmd, python_path)?
+    if !exit_zero(out.status) {
+        fail uv.Error { message: command_failure(python_path, out) }
+    };
+    let text: str = out.stdout.trim()
+    let .Some(parsed) = parse_version_triplet(text) else {
+        fail uv.Error { message: "invalid Python version from $python_path: '$text'" }
+    };
+    parsed.2
+}
+
+/// Create a virtual environment at `root` with `python_path -m venv --without-pip`.
+pub fn create_venv(
+    root: str,
+    python_path: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { uv.Error } {
+    let cmd: std.sys.Command = std.sys.command(python_path)
+    std.sys.arg(mut cmd, "-m")
+    std.sys.arg(mut cmd, "venv")
+    std.sys.arg(mut cmd, "--without-pip")
+    std.sys.arg(mut cmd, root)
+    let out: std.sys.Output = run_status(cmd, python_path)?
+    if !exit_zero(out.status) {
+        fail uv.Error { message: command_failure(python_path, out) }
+    }
+}
+
+/// Open an existing virtual environment at `root`, reading `pyvenv.cfg` and checking `bin/python`.
+pub fn open_venv(root: str) -> Venv needs { std.sys.Fs } fails { uv.Error } {
+    let cfg_path: str = std.path.join(root, "pyvenv.cfg")
+    if !uv.file_exists(cfg_path)? {
+        fail uv.Error { message: "not a virtual environment: missing $cfg_path" }
+    };
+    let cfg_text: str = uv.read_text_file(cfg_path)?
+    let .Some(version) = python_version_from_cfg(cfg_text) else {
+        fail uv.Error { message: "cannot determine Python version from $cfg_path" }
+    };
+    let major: u64 = version.0
+    let minor: u64 = version.1
+    let full: str = version.2
+    let bin_dir: str = std.path.join(root, "bin")
+    let python: str = std.path.join(bin_dir, "python")
+    if !uv.file_exists(python)? {
+        fail uv.Error { message: "virtual environment $root has no python executable at $python" }
+    };
+    let rel: str = "lib/python"
+    rel.push_u64(major)
+    rel.push(".")
+    rel.push_u64(minor)
+    rel.push("/site-packages")
+    let site_packages: str = std.path.join(root, rel)
+    Venv {
+        root: root.clone(),
+        python,
+        bin_dir,
+        site_packages,
+        python_version: full,
+        python_major: major,
+        python_minor: minor,
+    }
+}
+
+/// Detect a virtual environment at `<root>/.venv`, answering `None` when absent or malformed.
+pub fn detect_venv(root: str) -> Option<Venv> needs { std.sys.Fs } {
+    let venv_root: str = default_venv_path(root)
+    let cfg_path: str = std.path.join(venv_root, "pyvenv.cfg")
+    try {
+        if uv.file_exists(cfg_path)? {
+            Option.Some(open_venv(venv_root)?)
+        } else {
+            Option.None
+        }
+    } catch {
+        uv.Error { .. } => Option.None,
+    }
+}
+
+/// Open the active virtual environment named by `VIRTUAL_ENV`, if it is usable.
+pub fn active_venv() -> Option<Venv> needs { std.sys.Env, std.sys.Fs } {
+    let root: str = match std.sys.Env.var("VIRTUAL_ENV") {
+        Option.Some(value) => if value.len() > 0 { value } else { return Option.None },
+        Option.None => return Option.None,
+    };
+    try {
+        Option.Some(open_venv(root)?)
+    } catch {
+        uv.Error { .. } => Option.None,
+    }
+}
+
+priv fn run_status(
+    cmd: std.sys.Command,
+    label: str,
+) -> std.sys.Output needs { std.sys.Process } fails { uv.Error } {
+    try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            let detail: str = if path.len() > 0 { path } else { label }
+            fail uv.Error { message: "failed to run $label: ${kind.message()} ($detail)" }
+        },
+    }
+}
+
+priv fn exit_zero(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn command_failure(label: str, out: std.sys.Output) -> str {
+    let msg: str = "$label failed (${out.status})"
+    let detail: str = out.stderr.trim()
+    if detail.len() > 0 {
+        msg.push(": ")
+        msg.push(detail)
+    };
+    msg
+}
+
+priv fn find_equals(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == 61u8 {
+            return Option.Some(i)
+        }
+    };
+    Option.None
+}
+
+priv fn parse_decimal(s: str) -> Option<u64> {
+    if s.len() == 0 {
+        return Option.None
+    };
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        };
+        n = n * 10u64 + (b - 48u8).to_u64()
+    };
+    Option.Some(n)
+}
+
+priv fn parse_version_triplet(value: str) -> Option<(u64, u64, str)> {
+    let parts: Vec<str> = value.split(".")
+    if parts.len() < 2 {
+        return Option.None
+    };
+    let major: u64 = parse_decimal(parts[0])?
+    let minor: u64 = parse_decimal(parts[1])?
+    let patch: u64 = if parts.len() >= 3 {
+        parse_decimal(parts[2]) ?? 0u64
+    } else {
+        0u64
+    };
+    let full: str = ""
+    full.push_u64(major)
+    full.push(".")
+    full.push_u64(minor)
+    full.push(".")
+    full.push_u64(patch)
+    Option.Some((major, minor, full))
+}
+
+/// Parse a plain requested Python version like `3.11` or `3.11.4` into `(major, minor)`.
+priv fn parse_plain_version(text: str) -> Option<(u64, u64)> {
+    let trimmed: str = text.trim()
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 46u8) {
+            return Option.None
+        }
+    };
+    let parts: Vec<str> = trimmed.split(".")
+    if parts.len() < 2 || parts.len() > 3 {
+        return Option.None
+    };
+    let major: u64 = parse_decimal(parts[0])?
+    let minor: u64 = parse_decimal(parts[1])?
+    Option.Some((major, minor))
+}
+
+priv fn version_candidate(major: u64, minor: u64) -> str {
+    let name: str = "python"
+    name.push_u64(major)
+    name.push(".")
+    name.push_u64(minor)
+    name
+}
+
+priv fn resolve_version(major: u64, minor: u64, label: str) -> str needs { std.sys.Env, std.sys.Fs } fails { uv.Error } {
+    let candidate: str = version_candidate(major, minor)
+    if lookup_on_path(candidate) is Option.Some(found) {
+        return found
+    };
+    fail uv.Error { message: "Python $label not found: '$candidate' is not on PATH" }
+}
+
+priv fn resolve_requested(
+    project_root: str,
+    requested: str,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { uv.Error } {
+    let req: str = requested.trim()
+    if req.len() == 0 {
+        fail uv.Error { message: "empty Python interpreter request" }
+    };
+    let _ = project_root
+    if req.contains("/") || req.contains("\\") {
+        if uv.file_exists(req)? {
+            return req
+        };
+        fail uv.Error { message: "Python interpreter not found at '$req'" }
+    };
+    if parse_plain_version(req) is Option.Some(pair) {
+        return resolve_version(pair.0, pair.1, req)?
+    };
+    if uv.file_exists(req)? {
+        return req
+    };
+    if lookup_on_path(req) is Option.Some(found) {
+        return found
+    };
+    fail uv.Error { message: "Python interpreter '$req' not found on PATH" }
+}
+
+priv fn lookup_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_text: str = match std.sys.Env.var("PATH") {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    };
+    let dirs: Vec<str> = path_text.split(":")
+    for dir in dirs {
+        let base: str = if dir.len() == 0 { "." } else { dir }
+        let candidate: str = std.path.join(base, name)
+        if is_executable_file(candidate) {
+            return Option.Some(candidate)
+        }
+    };
+    Option.None
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        if st.kind is std.sys.FileKind.Dir {
+            false
+        } else if st.mode != 0u16 && (st.mode & 0o111u16) == 0u16 {
+            false
+        } else {
+            true
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    ok
+}
