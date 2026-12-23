@@ -6,6 +6,65 @@ priv fn take_out() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Mal
     s
 }
 
+priv fn take_err() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let s = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    s
+}
+
+priv fn audit_ctx(positionals: Vec<str>, opts: Vec<(str, Option<str>)>) -> uv.cmd.Context needs { std.sys.Env, std.sys.Fs } {
+    let options: Vec<uv.cli.FlagValue> = []
+    for pair in opts {
+        options.push(uv.cli.FlagValue {
+            name: pair.0.clone(),
+            value: pair.1.clone(),
+        })
+    }
+    let parsed = uv.cli.ParsedArgs {
+        globals: uv.cli.GlobalOptions.default(),
+        command: "tool".clone(),
+        subcommand: Option.Some("audit".clone()),
+        positionals: positionals.clone(),
+        options,
+        unknown: [],
+        help: false,
+        version: false,
+    }
+    uv.cmd.Context.from_parsed(move parsed)
+}
+
+priv fn write_tool_fixture(
+    tools_dir: str,
+    name: str,
+    version: str,
+    packages: Vec<(str, str)>,
+) needs { std.sys.Fs } fails { uv.Error } {
+    let env_dir = std.path.join(tools_dir, name.clone())
+    let site_packages = std.path.join(env_dir, "lib/python3.12/site-packages")
+    uv.make_dir_all(std.path.join(env_dir, "bin"))?
+    uv.make_dir_all(site_packages.clone())?
+    uv.write_text_file(std.path.join(env_dir, "pyvenv.cfg"), "home = /usr/bin\nversion_info = 3.12.5\n")?
+    uv.write_text_file(std.path.join(env_dir, "bin/python"), "#!/bin/sh\n")?
+    let receipt = uv.cmd_tool.ToolReceipt {
+        name: name.clone(),
+        version: version.clone(),
+        entrypoints: [name.clone()],
+    }
+    uv.write_text_file(std.path.join(env_dir, "uv-receipt.toml"), uv.cmd_tool.render_tool_receipt(receipt))?
+    for pkg in packages {
+        let pkg_name = pkg.0.clone()
+        let pkg_version = pkg.1.clone()
+        let dist_dir = std.path.join(site_packages, "${pkg_name}-${pkg_version}.dist-info")
+        uv.make_dir_all(dist_dir.clone())?
+        let metadata = "Metadata-Version: 2.1\nName: ${pkg_name}\nVersion: ${pkg_version}\n\n"
+        uv.write_text_file(std.path.join(dist_dir, "METADATA"), metadata)?
+    }
+}
+
+priv fn one_vuln_batch_payload() -> str {
+    r#"{"results":[{"vulns":[{"id":"PYSEC-2018-28","summary":"Insufficiently Protected Credentials in Requests","aliases":["CVE-2018-18074"],"affected":[{"ranges":[{"events":[{"fixed":"2.20.0"}]}]}]}]},{}]}"#.clone()
+}
+
 test "parse_entry_points_console_scripts parses console_scripts and ignores other sections" {
     let ep = "# comment\n[gui_scripts]\napp-gui = pkg.gui:start\n\n[console_scripts]\n"
     ep.push("my-cli = my_pkg.cli:main\n")
@@ -109,5 +168,197 @@ test "tool update-shell appends export line to shell rc idempotently" {
         assert uv.dispatch(["tool", "update-shell"]) == 0
         let rc2 = uv.read_text_file("/home/alice/.bashrc")?
         assert rc2 == rc
+    }
+}
+
+test "tool audit reports a vulnerable package in text, json, and sarif with exit 1" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-tool-audit-text-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tools_dir: str = td.join("tools")?
+        std.sys.Env.Test.set("UV_TOOL_DIR", tools_dir)
+        write_tool_fixture(tools_dir.clone(), "demo", "1.0.0", [("requests", "2.19.0"), ("idna", "2.7")])?
+        http.ClientStubCtrl.on_post("/v1/querybatch", 200u16, one_vuln_batch_payload())
+
+        let text_ctx = audit_ctx([], [("--all", Option.None)])
+        assert uv.cmd_tool.audit(text_ctx)? == 1u8
+        let text_out = take_out()?
+        assert text_out == "demo requests 2.19.0 PYSEC-2018-28: Insufficiently Protected Credentials in Requests\n"
+        assert take_err()?.contains("Found 1 known vulnerabilities in 2 package(s)")
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "https://api.osv.dev/v1/querybatch"
+        match reqs[0].body.clone() {
+            http.ClientBody.Text { data } => {
+                assert data.contains("\"name\":\"requests\"")
+                assert data.contains("\"version\":\"2.19.0\"")
+                assert data.contains("\"name\":\"idna\"")
+            },
+            http.ClientBody.Json { data } => {
+                assert data.contains("\"name\":\"requests\"")
+                assert data.contains("\"version\":\"2.19.0\"")
+                assert data.contains("\"name\":\"idna\"")
+            },
+            _ => assert false,
+        }
+
+        let json_ctx = audit_ctx([], [("--all", Option.None), ("--output-format", Option.Some("json".clone()))])
+        assert uv.cmd_tool.audit(json_ctx)? == 1u8
+        let json_out = take_out()?
+        assert json_out.contains("\"schema\":{\"version\":\"preview\"}")
+        assert json_out.contains("\"name\":\"demo\"")
+        assert json_out.contains("\"audited_packages\":2")
+        assert json_out.contains("\"vulnerabilities\":1")
+        assert json_out.contains("\"id\":\"PYSEC-2018-28\"")
+        assert json_out.contains("\"fixed_versions\":[\"2.20.0\"]")
+        let _ = take_err()?
+
+        let sarif_ctx = audit_ctx([], [("--all", Option.None), ("--output-format", Option.Some("sarif".clone()))])
+        assert uv.cmd_tool.audit(sarif_ctx)? == 1u8
+        let sarif_out = take_out()?
+        assert sarif_out.contains("\"version\":\"2.1.0\"")
+        assert sarif_out.contains("\"ruleId\":\"PYSEC-2018-28\"")
+        assert sarif_out.contains("Tool `demo`")
+        assert sarif_out.contains("\"tool\":\"demo\"")
+        let _ = take_err()?
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "tool audit reports clean tools with exit 0 and no findings" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-tool-audit-clean-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tools_dir: str = td.join("tools")?
+        std.sys.Env.Test.set("UV_TOOL_DIR", tools_dir)
+        write_tool_fixture(tools_dir.clone(), "greet", "1.2.3", [("greet", "1.2.3")])?
+        http.ClientStubCtrl.on_post("/v1/querybatch", 200u16, r#"{"results":[{}]}"#)
+
+        let ctx = audit_ctx(["greet"], [("--format", Option.Some("text".clone()))])
+        assert uv.cmd_tool.audit(ctx)? == 0u8
+        assert take_out()?.is_empty()
+        assert take_err()?.contains("No known vulnerabilities found in 1 package(s)")
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        let json_ctx = audit_ctx(["greet"], [("--output-format", Option.Some("json".clone()))])
+        assert uv.cmd_tool.audit(json_ctx)? == 0u8
+        let json_out = take_out()?
+        assert json_out.contains("\"vulnerabilities\":0")
+        assert json_out.contains("\"vulnerabilities\":[]")
+        let _ = take_err()?
+    }
+}
+
+test "tool audit ignores vulnerabilities by ID or alias" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-tool-audit-ignore-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tools_dir: str = td.join("tools")?
+        std.sys.Env.Test.set("UV_TOOL_DIR", tools_dir)
+        write_tool_fixture(tools_dir.clone(), "demo", "1.0.0", [("requests", "2.19.0"), ("idna", "2.7")])?
+        http.ClientStubCtrl.on_post("/v1/querybatch", 200u16, one_vuln_batch_payload())
+
+        let by_id = audit_ctx([], [("--all", Option.None), ("--ignore", Option.Some("PYSEC-2018-28".clone()))])
+        assert uv.cmd_tool.audit(by_id)? == 0u8
+        assert take_out()?.is_empty()
+        assert take_err()?.contains("No known vulnerabilities found in 2 package(s)")
+
+        let by_alias = audit_ctx([], [("--all", Option.None), ("--ignore", Option.Some("cve-2018-18074".clone()))])
+        assert uv.cmd_tool.audit(by_alias)? == 0u8
+        assert take_out()?.is_empty()
+        assert take_err()?.contains("No known vulnerabilities found in 2 package(s)")
+
+        // A fixed version is available, so --ignore-until-fixed must not hide it.
+        let until_fixed = audit_ctx([], [("--all", Option.None), ("--ignore-until-fixed", Option.Some("PYSEC-2018-28".clone()))])
+        assert uv.cmd_tool.audit(until_fixed)? == 1u8
+        assert take_out()?.contains("demo requests 2.19.0 PYSEC-2018-28")
+        let _ = take_err()?
+    }
+}
+
+test "tool audit offline, invalid options, and missing tools have clear exits" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-tool-audit-errors-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let missing_dir: str = td.join("missing-tools")?
+        std.sys.Env.Test.set("UV_TOOL_DIR", missing_dir)
+
+        let offline_ctx = audit_ctx([], [("--all", Option.None), ("--offline", Option.None)])
+        assert uv.cmd_tool.audit(offline_ctx)? == 2u8
+        assert take_err()?.trim() == "error: Auditing requires network access and cannot be performed in offline mode"
+
+        let bad_format = audit_ctx([], [("--all", Option.None), ("--output-format", Option.Some("xml".clone()))])
+        assert uv.cmd_tool.audit(bad_format)? == 2u8
+        assert take_err()?.contains("possible values: text, json, sarif")
+
+        let bad_service = audit_ctx([], [("--all", Option.None), ("--service-format", Option.Some("pypi".clone()))])
+        assert uv.cmd_tool.audit(bad_service)? == 2u8
+        assert take_err()?.contains("unsupported service format")
+
+        let no_args = audit_ctx([], [])
+        assert uv.cmd_tool.audit(no_args)? == 2u8
+        assert take_err()?.contains("<NAME>... or --all")
+
+        let missing_all = audit_ctx([], [("--all", Option.None)])
+        assert uv.cmd_tool.audit(missing_all)? == 0u8
+        assert take_out()?.is_empty()
+        assert take_err()?.contains("No tools installed")
+
+        let missing_explicit = audit_ctx(["ghost"], [])
+        assert uv.cmd_tool.audit(missing_explicit)? == 2u8
+        assert take_err()?.contains("`ghost` is not installed; run `uv tool install ghost`")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "tool audit uses --service-url and handles malformed tools under --all" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-tool-audit-service-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tools_dir: str = td.join("tools")?
+        std.sys.Env.Test.set("UV_TOOL_DIR", tools_dir)
+        write_tool_fixture(tools_dir.clone(), "clean", "1.0.0", [("clean", "1.0.0")])?
+        uv.make_dir_all(std.path.join(tools_dir, "broken"))?
+        uv.write_text_file(std.path.join(tools_dir, "broken/uv-receipt.toml"), "not valid toml")?
+        http.ClientStubCtrl.on_post("/custom/v1/querybatch", 200u16, r#"{"results":[{}]}"#)
+
+        let ctx = audit_ctx([], [
+            ("--all", Option.None),
+            ("--service-url", Option.Some("https://osv.example/custom".clone())),
+        ])
+        assert uv.cmd_tool.audit(ctx)? == 0u8
+        assert take_out()?.is_empty()
+        let err = take_err()?
+        assert err.contains("Ignoring malformed tool `broken`")
+        assert err.contains("No known vulnerabilities found in 1 package(s)")
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "https://osv.example/custom/v1/querybatch"
     }
 }
