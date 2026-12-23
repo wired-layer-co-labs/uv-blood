@@ -264,32 +264,251 @@ priv fn make_tag(python: str, abi: str, platform: str) -> Tag {
     Tag { python: python.clone(), abi: abi.clone(), platform: platform.clone() }
 }
 
-priv fn linux_x86_64_platforms() -> Vec<str> {
+// Lowercase ASCII; callers trim whitespace first.
+priv fn normalize_lower(raw: str) -> str {
+    std.text.ascii_lower_str(raw)
+}
+
+// CPython is the only implementation with stable-ABI (abi3) wheel tags here.
+priv fn implementation_prefix(implementation: str) -> Option<str> {
+    let name = normalize_lower(implementation.trim())
+    if name == "cpython" || name == "cp" {
+        .Some("cp")
+    } else {
+        .None
+    }
+}
+
+// Canonical architecture token used by Linux wheel platform tags.
+priv fn linux_arch(arch: str) -> Option<str> {
+    let a = normalize_lower(arch.trim())
+    if a == "x86_64" || a == "amd64" {
+        .Some("x86_64")
+    } else if a == "arm64" || a == "aarch64" {
+        .Some("aarch64")
+    } else if a == "i686" || a == "x86" || a == "i386" {
+        .Some("i686")
+    } else if a == "armv7l" {
+        .Some("armv7l")
+    } else if a == "ppc64" {
+        .Some("ppc64")
+    } else if a == "ppc64le" {
+        .Some("ppc64le")
+    } else if a == "s390x" {
+        .Some("s390x")
+    } else {
+        .None
+    }
+}
+
+// Canonical architecture token used by macOS wheel platform tags.
+priv fn macos_arch(arch: str) -> Option<str> {
+    let a = normalize_lower(arch.trim())
+    if a == "x86_64" || a == "amd64" {
+        .Some("x86_64")
+    } else if a == "arm64" || a == "aarch64" {
+        .Some("arm64")
+    } else if a == "i386" || a == "x86" {
+        .Some("i386")
+    } else {
+        .None
+    }
+}
+
+// Windows wheel platform token for the given architecture.
+priv fn windows_platform(arch: str) -> Option<str> {
+    let a = normalize_lower(arch.trim())
+    if a == "x86_64" || a == "amd64" {
+        .Some("win_amd64")
+    } else if a == "arm64" || a == "aarch64" {
+        .Some("win_arm64")
+    } else if a == "x86" || a == "i386" || a == "i686" {
+        .Some("win32")
+    } else {
+        .None
+    }
+}
+
+/// Platform tags for Linux in pip/uv preference order: descending manylinux levels
+/// (with legacy manylinux2014/manylinux2010/manylinux1 aliases), descending musllinux
+/// levels when a musl version is supplied, then the native `linux_{arch}` tag.
+pub fn linux_platform_tags(
+    arch: str,
+    glibc: Option<(u64, u64)>,
+    musl: Option<(u64, u64)>,
+) -> Vec<str> {
+    let .Some(a) = linux_arch(arch) else {
+        return []
+    }
     let platforms: Vec<str> = []
-    platforms.push("manylinux_2_17_x86_64")
-    platforms.push("manylinux2014_x86_64")
-    platforms.push("manylinux_2_16_x86_64")
-    platforms.push("manylinux_2_15_x86_64")
-    platforms.push("manylinux_2_14_x86_64")
-    platforms.push("manylinux_2_13_x86_64")
-    platforms.push("manylinux_2_12_x86_64")
-    platforms.push("manylinux2010_x86_64")
-    platforms.push("manylinux_2_11_x86_64")
-    platforms.push("manylinux_2_10_x86_64")
-    platforms.push("manylinux_2_9_x86_64")
-    platforms.push("manylinux_2_8_x86_64")
-    platforms.push("manylinux_2_7_x86_64")
-    platforms.push("manylinux_2_6_x86_64")
-    platforms.push("manylinux_2_5_x86_64")
-    platforms.push("manylinux1_x86_64")
-    platforms.push("linux_x86_64")
+    if glibc is .Some(version) {
+        let g_major = version.0
+        let g_minor = version.1
+        if g_major == 2u64 {
+            if g_minor >= 5u64 {
+                let m: u64 = g_minor
+                loop {
+                    platforms.push("manylinux_${g_major}_${m}_${a}")
+                    if m == 17u64 {
+                        platforms.push("manylinux2014_${a}")
+                    }
+                    if m == 12u64 {
+                        platforms.push("manylinux2010_${a}")
+                    }
+                    if m == 5u64 {
+                        platforms.push("manylinux1_${a}")
+                        break
+                    }
+                    m -= 1u64
+                }
+            }
+        } else if g_major > 2u64 {
+            let m: u64 = g_minor
+            loop {
+                platforms.push("manylinux_${g_major}_${m}_${a}")
+                if m == 0u64 {
+                    break
+                }
+                m -= 1u64
+            }
+        }
+    }
+    if musl is .Some(version) {
+        let mu_major = version.0
+        let mu_minor = version.1
+        if mu_major >= 1u64 && mu_minor >= 1u64 {
+            let m: u64 = mu_minor
+            loop {
+                platforms.push("musllinux_${mu_major}_${m}_${a}")
+                if m == 1u64 {
+                    break
+                }
+                m -= 1u64
+            }
+        }
+    }
+    platforms.push("linux_${a}")
     platforms
 }
 
-pub fn supported_tags_linux_x86_64(python_major: u64, python_minor: u64) -> Vec<Tag> {
-    let platforms = linux_x86_64_platforms()
-    let cp = "cp${python_major}${python_minor}"
+/// Apple binary format suffixes for a macOS version and architecture, in pip/uv
+/// preference order (native arch first, then compatibility and universal formats).
+priv fn macos_binary_formats(arch: str, major: u64, minor: u64) -> Vec<str> {
+    let formats: Vec<str> = []
+    if arch == "x86_64" {
+        if major == 10u64 && minor < 4u64 {
+            return formats
+        }
+        formats.push("x86_64")
+        formats.push("intel")
+        formats.push("fat64")
+        formats.push("fat3")
+        formats.push("universal2")
+        formats.push("universal")
+    } else if arch == "i386" {
+        if major == 10u64 && minor < 4u64 {
+            return formats
+        }
+        formats.push("i386")
+        formats.push("intel")
+        formats.push("fat3")
+        formats.push("fat")
+        formats.push("universal2")
+        formats.push("universal")
+    } else if arch == "arm64" {
+        formats.push("arm64")
+        formats.push("universal2")
+    }
+    formats
+}
+
+/// Platform tags for macOS in pip/uv preference order. For 10.x releases this
+/// descends from the given minor down to 10.4; for 11+ it emits each major from
+/// the given version down to 11.0, then the 10.16..10.4 compatibility formats.
+pub fn macos_platform_tags(macos_major: u64, macos_minor: u64, arch: str) -> Vec<str> {
+    let .Some(a) = macos_arch(arch) else {
+        return []
+    }
+    let platforms: Vec<str> = []
+    if macos_major == 10u64 {
+        if macos_minor >= 4u64 {
+            let minor: u64 = macos_minor
+            loop {
+                let formats = macos_binary_formats(a, 10u64, minor)
+                for format in formats {
+                    platforms.push("macosx_10_${minor}_${format}")
+                }
+                if minor == 4u64 {
+                    break
+                }
+                minor -= 1u64
+            }
+        }
+    } else if macos_major >= 11u64 {
+        let major: u64 = macos_major
+        loop {
+            let formats = macos_binary_formats(a, major, 0u64)
+            for format in formats {
+                platforms.push("macosx_${major}_0_${format}")
+            }
+            if major == 11u64 {
+                break
+            }
+            major -= 1u64
+        }
+        if a == "x86_64" || a == "i386" {
+            let minor: u64 = 16u64
+            loop {
+                let formats = macos_binary_formats(a, 10u64, minor)
+                for format in formats {
+                    platforms.push("macosx_10_${minor}_${format}")
+                }
+                if minor == 4u64 {
+                    break
+                }
+                minor -= 1u64
+            }
+        } else if a == "arm64" {
+            let minor: u64 = 16u64
+            loop {
+                platforms.push("macosx_10_${minor}_universal2")
+                if minor == 4u64 {
+                    break
+                }
+                minor -= 1u64
+            }
+        }
+    }
+    platforms
+}
+
+/// Platform tags for Windows: a single `win_amd64`, `win_arm64`, or `win32` tag.
+pub fn windows_platform_tags(arch: str) -> Vec<str> {
+    let platforms: Vec<str> = []
+    let .Some(platform) = windows_platform(arch) else {
+        return platforms
+    }
+    platforms.push(platform)
+    platforms
+}
+
+// Expand platform tags into the full ordered supported-tag set for CPython:
+// cp3X-cp3X-native, abi3 from cp3X down to cp37, cp3X-none-native, then
+// cp3X/py3X/py3/py2.py3 none-any compatible tags last.
+priv fn tags_for_platforms(
+    implementation: str,
+    python_major: u64,
+    python_minor: u64,
+    platforms: Vec<str>,
+) -> Vec<Tag> {
     let tags: Vec<Tag> = []
+    let .Some(prefix) = implementation_prefix(implementation) else {
+        return tags
+    }
+    if platforms.len() == 0u64 {
+        return tags
+    }
+    let cp = "${prefix}${python_major}${python_minor}"
     for platform in platforms {
         tags.push(make_tag(cp, cp, platform))
     }
@@ -300,7 +519,7 @@ pub fn supported_tags_linux_x86_64(python_major: u64, python_minor: u64) -> Vec<
     }
     let m: u64 = python_minor
     loop {
-        let interpreter = "cp${python_major}${m}"
+        let interpreter = "${prefix}${python_major}${m}"
         for platform in platforms {
             tags.push(make_tag(interpreter, "abi3", platform))
         }
@@ -326,6 +545,73 @@ pub fn supported_tags_linux_x86_64(python_major: u64, python_minor: u64) -> Vec<
     tags
 }
 
+/// Supported wheel tags for a CPython interpreter on the given platform.
+///
+/// `os` accepts `linux`, `macos`/`darwin`, and `windows`/`win32`; `arch` accepts
+/// `x86_64`, `arm64`/`aarch64` (canonicalized per OS, e.g. `linux_aarch64` vs
+/// `macosx_*_arm64` vs `win_arm64`), and other common architectures. On Linux,
+/// `glibc` and `musl` are the runtime libc versions; on macOS the wheel version
+/// defaults to 11.0 for arm64 and 10.15 for x86_64 (use `supported_tags_for_macos`
+/// to pick another). Only `cpython` (or `cp`) is supported; other implementations
+/// return an empty list.
+pub fn supported_tags_for(
+    implementation: str,
+    python_major: u64,
+    python_minor: u64,
+    os: str,
+    arch: str,
+    glibc: Option<(u64, u64)>,
+    musl: Option<(u64, u64)>,
+) -> Vec<Tag> {
+    let os_name = normalize_lower(os.trim())
+    if os_name == "linux" {
+        let platforms = linux_platform_tags(arch, glibc, musl)
+        return tags_for_platforms(implementation, python_major, python_minor, platforms)
+    }
+    if os_name == "macos" || os_name == "darwin" || os_name == "mac" {
+        let .Some(a) = macos_arch(arch) else {
+            return []
+        }
+        if a == "arm64" {
+            return supported_tags_for_macos(implementation, python_major, python_minor, a, 11u64, 0u64)
+        }
+        if a == "i386" {
+            return supported_tags_for_macos(implementation, python_major, python_minor, a, 10u64, 15u64)
+        }
+        return supported_tags_for_macos(implementation, python_major, python_minor, a, 10u64, 15u64)
+    }
+    if os_name == "windows" || os_name == "win" || os_name == "win32" {
+        let platforms = windows_platform_tags(arch)
+        return tags_for_platforms(implementation, python_major, python_minor, platforms)
+    }
+    []
+}
+
+/// Supported wheel tags for CPython on macOS with an explicit macOS version.
+pub fn supported_tags_for_macos(
+    implementation: str,
+    python_major: u64,
+    python_minor: u64,
+    arch: str,
+    macos_major: u64,
+    macos_minor: u64,
+) -> Vec<Tag> {
+    let platforms = macos_platform_tags(macos_major, macos_minor, arch)
+    tags_for_platforms(implementation, python_major, python_minor, platforms)
+}
+
+pub fn supported_tags_linux_x86_64(python_major: u64, python_minor: u64) -> Vec<Tag> {
+    supported_tags_for(
+        "cpython",
+        python_major,
+        python_minor,
+        "linux",
+        "x86_64",
+        .Some((2u64, 17u64)),
+        .None,
+    )
+}
+
 priv fn parse_digits(s: str) -> Option<u64> {
     if s.len() == 0u64 {
         return .None
@@ -343,18 +629,53 @@ priv fn parse_digits(s: str) -> Option<u64> {
     .Some(value)
 }
 
-pub fn supported_tags_host(python_version: str) -> Vec<Tag> {
+priv fn parse_python_version(python_version: str) -> Option<(u64, u64)> {
     let parts = python_version.trim().split(".")
     if parts.len() < 2u64 {
-        return []
+        return .None
     }
     let .Some(major) = parse_digits(parts[0u64].clone()) else {
-        return []
+        return .None
     }
     let .Some(minor) = parse_digits(parts[1u64].clone()) else {
+        return .None
+    }
+    .Some((major, minor))
+}
+
+/// Parse a host Python version (`"3.14.10"` or `"3.14"`) and generate supported
+/// wheel tags for the default host profile: Linux x86_64 with glibc 2.17.
+pub fn supported_tags_host(python_version: str) -> Vec<Tag> {
+    supported_tags_host_detailed(python_version, "linux", "x86_64", .Some((2u64, 17u64)), .None)
+}
+
+/// Like `supported_tags_host`, but with an explicit platform profile instead of
+/// the deterministic Linux x86_64/glibc 2.17 default. `glibc` and `musl` follow
+/// `supported_tags_for`. Invalid versions return an empty list.
+pub fn supported_tags_host_detailed(
+    python_version: str,
+    os: str,
+    arch: str,
+    glibc: Option<(u64, u64)>,
+    musl: Option<(u64, u64)>,
+) -> Vec<Tag> {
+    let .Some(version) = parse_python_version(python_version) else {
         return []
     }
-    supported_tags_linux_x86_64(major, minor)
+    let os_name = normalize_lower(os.trim())
+    let arch_name = normalize_lower(arch.trim())
+    let glibc_217 = match glibc {
+        .Some(g) => g.0 == 2u64 && g.1 == 17u64,
+        .None => false,
+    }
+    let no_musl = match musl {
+        .Some(_) => false,
+        .None => true,
+    }
+    if os_name == "linux" && (arch_name == "x86_64" || arch_name == "amd64") && glibc_217 && no_musl {
+        return supported_tags_linux_x86_64(version.0, version.1)
+    }
+    supported_tags_for("cpython", version.0, version.1, os, arch, glibc, musl)
 }
 
 pub fn wheel_rank(filename: str, supported: Vec<Tag>) -> Option<u64> {

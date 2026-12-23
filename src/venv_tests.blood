@@ -216,3 +216,12 @@ test "create_venv builds a virtual environment with real python3 when available"
         }
     }
 }
+
+test "site_packages layout helper matches POSIX and Windows venv layouts" {
+    assert uv.venv.site_packages_relpath("linux", 3u64, 12u64) == "lib/python3.12/site-packages"
+    assert uv.venv.site_packages_relpath("macos", 3u64, 12u64) == "lib/python3.12/site-packages"
+    assert uv.venv.site_packages_relpath("darwin", 3u64, 12u64) == "lib/python3.12/site-packages"
+    assert uv.venv.site_packages_relpath("windows", 3u64, 12u64) == "Lib/site-packages"
+    assert uv.venv.site_packages_relpath("win32", 3u64, 13u64) == "Lib/site-packages"
+    assert uv.venv.site_packages_relpath("macos", 3u64, 14u64) == "lib/python3.14/site-packages"
+}
