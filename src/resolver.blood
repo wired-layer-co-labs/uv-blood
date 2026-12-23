@@ -1,0 +1,857 @@
+/// Backtracking dependency resolver over a PEP 691 simple package index.
+namespace uv.resolver
+
+pub struct ResolveOptions {
+    pub index_url: str,
+    pub cache_root: str,
+    pub offline: bool,
+    pub python_full_version: str,
+    pub allow_prereleases: bool,
+    pub root_extras: Vec<str>,
+}
+
+pub struct ResolvedPackage {
+    pub name: str,
+    pub version: str,
+    pub metadata: uv.metadata.DistMetadata,
+    pub dependencies: Vec<str>,
+    pub files: Vec<uv.index.FileEntry>,
+}
+
+pub struct Resolution {
+    pub packages: Vec<ResolvedPackage>,
+}
+
+priv const MAX_SOLVE_STEPS: u64 = 10000
+
+priv struct Constraint {
+    requester: str,
+    specifiers: uv.pep440.Specifiers,
+    raw: str,
+}
+
+priv struct VersionCandidate {
+    version: str,
+    parsed_version: uv.pep440.Version,
+    is_prerelease: bool,
+    files: Vec<uv.index.FileEntry>,
+    best_wheel_idx: Option<u64>,
+    best_wheel_rank: u64,
+    best_yanked_wheel_idx: Option<u64>,
+    best_yanked_wheel_rank: u64,
+}
+
+priv struct Assignment {
+    name: str,
+    version: str,
+    parsed_version: uv.pep440.Version,
+    metadata: uv.metadata.DistMetadata,
+    files: Vec<uv.index.FileEntry>,
+    expanded_extras: Set<str>,
+    active_deps: Set<str>,
+    used_prerelease: bool,
+}
+
+priv struct SolveState {
+    assignments: Map<str, Assignment>,
+    constraints: Map<str, Vec<Constraint>>,
+    requested_extras: Map<str, Set<str>>,
+}
+
+priv struct ResolveCache {
+    indexes: Map<str, uv.index.PackageIndex>,
+    candidates: Map<str, Vec<VersionCandidate>>,
+    metadata: Map<str, uv.metadata.DistMetadata>,
+    steps: u64,
+}
+
+priv struct SolveConflict {
+    message: str,
+    prerelease_needed: Set<str>,
+}
+
+priv enum SolveOutcome {
+    Solved(SolveState),
+    Conflict(SolveConflict),
+}
+
+priv struct FilterResult {
+    candidates: Vec<VersionCandidate>,
+    total_versions: u64,
+    compat_wheel_count: u64,
+    python_compat_count: u64,
+    used_prerelease_policy: bool,
+}
+
+priv fn make_env(python_full_version: str) -> uv.markers.Environment {
+    uv.markers.linux_x86_64(python_full_version)
+}
+
+priv fn spec_matches(specs: uv.pep440.Specifiers, ver: uv.pep440.Version, allow_pre: bool) -> bool {
+    uv.pep440.Specifiers.contains_with_prereleases(specs, ver, allow_pre)
+}
+
+priv fn python_matches(requires_python: Option<str>, python_ver: uv.pep440.Version) -> bool {
+    let .Some(raw) = requires_python else {
+        return true
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let parsed: Option<uv.pep440.Specifiers> = try {
+        Option.Some(uv.pep440.Specifiers.parse(trimmed)?)
+    } catch {
+        uv.Error { .. } => .None,
+    }
+    let .Some(specs) = parsed else {
+        return true
+    }
+    spec_matches(specs, python_ver, true)
+}
+
+priv fn constraints_allow_yanked(cs: Vec<Constraint>) -> bool {
+    for c in cs {
+        let s = uv.pep440.Specifiers.to_str(c.specifiers)
+        if s.contains("==") && !s.contains(".*") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn constraints_mention_prerelease(cs: Vec<Constraint>) -> bool {
+    for c in cs {
+        if uv.pep440.Specifiers.allows_prerelease(c.specifiers) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_constraints(cs: Vec<Constraint>) -> str {
+    let parts: Vec<str> = []
+    for c in cs {
+        let spec_str = uv.pep440.Specifiers.to_str(c.specifiers)
+        let label = if spec_str.is_empty() {
+            "(any version)"
+        } else {
+            spec_str
+        }
+        parts.push("$label (from ${c.requester})")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn candidate_wheel_idx(cand: VersionCandidate, allow_yanked: bool) -> Option<u64> {
+    if cand.best_wheel_idx is .Some(idx) {
+        return .Some(idx)
+    }
+    if allow_yanked {
+        return cand.best_yanked_wheel_idx
+    }
+    .None
+}
+
+priv fn candidate_requires_python(cand: VersionCandidate, allow_yanked: bool) -> Option<str> {
+    if candidate_wheel_idx(cand, allow_yanked) is .Some(idx) {
+        if cand.files[idx].requires_python is .Some(rp) {
+            return .Some(rp.clone())
+        }
+    }
+    for f in cand.files {
+        if f.requires_python is .Some(rp) {
+            return .Some(rp.clone())
+        }
+    }
+    .None
+}
+
+priv fn add_constraint(mut state: SolveState, pkg: str, move c: Constraint) {
+    if state.constraints.index_of_str_opt(pkg) is .Some(idx) {
+        let dup = false
+        if state.constraints.get_view_str(pkg) is .Some(existing) {
+            for e in existing.view_of() {
+                if e.requester == c.requester && e.raw == c.raw {
+                    dup = true
+                    break
+                }
+            }
+        }
+        if !dup {
+            state.constraints.push_at(idx, move c)
+        }
+    } else {
+        let list: Vec<Constraint> = []
+        list.push(move c)
+        state.constraints.insert(pkg.clone(), move list)
+    }
+}
+
+priv fn add_requested_extras(mut state: SolveState, pkg: str, extras: Vec<str>) {
+    let set = match state.requested_extras.remove(pkg) {
+        .Some(s) => s,
+        .None => Set.new(),
+    }
+    let _ = set.insert("")
+    for ex in extras {
+        let norm = uv.pep508.normalize_name(ex)
+        if !norm.is_empty() {
+            let _ = set.insert(move norm)
+        }
+    }
+    state.requested_extras.insert(pkg.clone(), move set)
+}
+
+priv fn build_candidates(
+    pkg_name: str,
+    index: uv.index.PackageIndex,
+    supported_tags: Vec<uv.tags.Tag>,
+) -> Vec<VersionCandidate> {
+    let result: Vec<VersionCandidate> = []
+    let ver_to_idx: Map<str, u64> = Map.new()
+
+    for entry in index.files {
+        let ver_str: Option<str> = .None
+        let is_wheel = false
+        let rank_opt: Option<u64> = .None
+
+        if uv.tags.parse_wheel_filename(entry.filename) is .Some(wf) {
+            if wf.name == pkg_name {
+                ver_str = .Some(wf.version.clone())
+                is_wheel = true
+                rank_opt = uv.tags.wheel_rank(entry.filename, supported_tags)
+            }
+        } else if uv.tags.parse_sdist_filename(entry.filename) is .Some(sp) {
+            if sp.0 == pkg_name {
+                ver_str = .Some(sp.1.clone())
+            }
+        }
+
+        let .Some(raw_ver) = ver_str else {
+            continue
+        }
+        let parsed_opt: Option<uv.pep440.Version> = try {
+            Option.Some(uv.pep440.Version.parse(raw_ver)?)
+        } catch {
+            uv.Error { .. } => .None,
+        }
+        let .Some(parsed_ver) = parsed_opt else {
+            continue
+        }
+        let canon = uv.pep440.Version.to_str(parsed_ver)
+        let is_pre = uv.pep440.Version.is_prerelease(parsed_ver) || uv.pep440.Version.is_devrelease(parsed_ver)
+        let file_clone = entry.clone()
+        let yanked = file_clone.yanked
+
+        if ver_to_idx.get_cloned_str(canon) is .Some(gidx) {
+            let fidx = result[gidx].files.len()
+            result[gidx].files.push(move file_clone)
+            if is_wheel {
+                if rank_opt is .Some(rank) {
+                    if !yanked {
+                        let better = match result[gidx].best_wheel_idx {
+                            .None => true,
+                            .Some(_) => rank < result[gidx].best_wheel_rank,
+                        }
+                        if better {
+                            result[gidx].best_wheel_idx = .Some(fidx)
+                            result[gidx].best_wheel_rank = rank
+                        }
+                    } else {
+                        let better = match result[gidx].best_yanked_wheel_idx {
+                            .None => true,
+                            .Some(_) => rank < result[gidx].best_yanked_wheel_rank,
+                        }
+                        if better {
+                            result[gidx].best_yanked_wheel_idx = .Some(fidx)
+                            result[gidx].best_yanked_wheel_rank = rank
+                        }
+                    }
+                }
+            }
+        } else {
+            let files: Vec<uv.index.FileEntry> = []
+            files.push(move file_clone)
+            let best_wheel_idx: Option<u64> = .None
+            let best_wheel_rank: u64 = 0
+            let best_yanked_wheel_idx: Option<u64> = .None
+            let best_yanked_wheel_rank: u64 = 0
+            if is_wheel {
+                if rank_opt is .Some(rank) {
+                    if !yanked {
+                        best_wheel_idx = .Some(0)
+                        best_wheel_rank = rank
+                    } else {
+                        best_yanked_wheel_idx = .Some(0)
+                        best_yanked_wheel_rank = rank
+                    }
+                }
+            }
+            let cand = VersionCandidate {
+                version: canon.clone(),
+                parsed_version: parsed_ver,
+                is_prerelease: is_pre,
+                files,
+                best_wheel_idx,
+                best_wheel_rank,
+                best_yanked_wheel_idx,
+                best_yanked_wheel_rank,
+            }
+            let new_idx = result.len()
+            result.push(move cand)
+            ver_to_idx.insert(move canon, new_idx)
+        }
+    }
+
+    // Sort descending by PEP 440 version (highest first).
+    result.sort_by { (a: VersionCandidate, b: VersionCandidate) -> Ordering =>
+        std.Ord.cmp(b.parsed_version, a.parsed_version)
+    }
+    result
+}
+
+priv fn get_candidates(
+    pkg_name: str,
+    mut cache: ResolveCache,
+    supported_tags: Vec<uv.tags.Tag>,
+    opts: ResolveOptions,
+) -> Vec<VersionCandidate> needs { http.Client, std.sys.Fs } fails { uv.Error } {
+    if cache.candidates.get_cloned_str(pkg_name) is .Some(cands) {
+        return cands
+    }
+    let index = match cache.indexes.get_cloned_str(pkg_name) {
+        .Some(idx) => idx,
+        .None => {
+            let fetched = uv.index.fetch_package(opts.index_url, pkg_name, opts.cache_root, opts.offline)?
+            cache.indexes.insert(pkg_name.clone(), fetched.clone())
+            fetched
+        },
+    }
+    let built = build_candidates(pkg_name, index, supported_tags)
+    cache.candidates.insert(pkg_name.clone(), built.clone())
+    built
+}
+
+priv fn filter_candidates(
+    all: Vec<VersionCandidate>,
+    cs: Vec<Constraint>,
+    python_ver: uv.pep440.Version,
+    allow_prereleases_opt: bool,
+    force_prereleases: bool,
+) -> FilterResult {
+    let total_versions = all.len()
+    let allow_yanked = constraints_allow_yanked(cs)
+    let mentions_pre = constraints_mention_prerelease(cs)
+
+    let compat_wheel_count: u64 = 0
+    let python_compat_count: u64 = 0
+    let has_any_stable = false
+
+    let python_ok: Vec<VersionCandidate> = []
+    for cand in all {
+        if candidate_wheel_idx(cand, allow_yanked) is .None {
+            continue
+        }
+        compat_wheel_count += 1
+        let rp = candidate_requires_python(cand, allow_yanked)
+        if !python_matches(rp, python_ver) {
+            continue
+        }
+        python_compat_count += 1
+        if !cand.is_prerelease {
+            has_any_stable = true
+        }
+        python_ok.push(cand.clone())
+    }
+
+    let allow_pre = allow_prereleases_opt || force_prereleases || mentions_pre || !has_any_stable
+
+    let matched: Vec<VersionCandidate> = []
+    for cand in python_ok {
+        if cand.is_prerelease && !allow_pre {
+            continue
+        }
+        let ok = for c in cs {
+            if !spec_matches(c.specifiers, cand.parsed_version, allow_pre) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            matched.push(cand.clone())
+        }
+    }
+
+    FilterResult {
+        candidates: matched,
+        total_versions,
+        compat_wheel_count,
+        python_compat_count,
+        used_prerelease_policy: allow_pre,
+    }
+}
+
+priv fn fetch_dist_metadata(
+    pkg_name: str,
+    cand: VersionCandidate,
+    allow_yanked: bool,
+    mut cache: ResolveCache,
+    opts: ResolveOptions,
+) -> uv.metadata.DistMetadata needs { http.Client, std.sys.Fs } fails { uv.Error } {
+    let key = "$pkg_name==${cand.version}"
+    if cache.metadata.get_cloned_str(key) is .Some(m) {
+        return m
+    }
+
+    let .Some(widx) = candidate_wheel_idx(cand, allow_yanked) else {
+        fail uv.Error { message: "no compatible wheel for $pkg_name==${cand.version}" }
+    }
+    let entry = cand.files[widx].clone()
+
+    let meta_opt: Option<uv.metadata.DistMetadata> = .None
+    if entry.metadata_url is .Some(_) {
+        let fetched: Option<uv.metadata.DistMetadata> = try {
+            let meta_path = uv.index.download_metadata(pkg_name, cand.version, entry, opts.cache_root, opts.offline)?
+            let meta_text = uv.read_text_file(meta_path)?
+            Option.Some(uv.metadata.parse_metadata(meta_text)?)
+        } catch {
+            uv.Error { .. } => .None,
+        }
+        meta_opt = fetched
+    }
+
+    let meta = match meta_opt {
+        .Some(m) => m,
+        .None => {
+            let wheel_path = uv.index.download_file(entry, opts.cache_root, opts.offline)?
+            let wheel_bytes = uv.read_bytes_file(wheel_path)?
+            uv.metadata.extract_wheel_metadata(wheel_bytes.view_of())?
+        },
+    }
+
+    cache.metadata.insert(move key, meta.clone())
+    meta
+}
+
+priv fn req_matches_any_extra(
+    req: uv.pep508.Requirement,
+    env: uv.markers.Environment,
+    new_extras: Vec<str>,
+    includes_base: bool,
+) -> bool {
+    match req.marker {
+        .None => includes_base,
+        .Some(m) => {
+            for ex in new_extras {
+                if uv.markers.Marker.evaluate(m, env, ex) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn expand_assigned_extras(
+    mut state: SolveState,
+    env: uv.markers.Environment,
+    opts: ResolveOptions,
+) -> Option<SolveConflict> fails { uv.Error } {
+    loop {
+        // Find an assigned package (in sorted deterministic order) with unexpanded extras.
+        let assigned_names = state.assignments.keys()
+        assigned_names.sort()
+
+        let target_pkg: Option<str> = .None
+        let new_extras: Vec<str> = []
+
+        for pname in assigned_names {
+            let .Some(req_set) = state.requested_extras.get_view_str(pname) else {
+                continue
+            }
+            let .Some(assign) = state.assignments.get_view_str(pname) else {
+                continue
+            }
+            let pending_for_pkg: Vec<str> = []
+            for ex in req_set.items_view() {
+                if !assign.expanded_extras.contains_str(ex) {
+                    pending_for_pkg.push(ex.clone())
+                }
+            }
+            if !pending_for_pkg.is_empty() {
+                pending_for_pkg.sort()
+                target_pkg = .Some(pname.clone())
+                new_extras = pending_for_pkg
+                break
+            }
+        }
+
+        let .Some(pkg) = target_pkg else {
+            return .None
+        }
+
+        let includes_base = for ex in new_extras {
+            if ex.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+
+        // Snapshot assignment fields needed for expansion and mark new_extras expanded.
+        let .Some(assign) = state.assignments.remove(pkg) else {
+            return .None
+        }
+        let assign_ver = assign.version.clone()
+        let requires_dist = assign.metadata.requires_dist.clone()
+        for ex in new_extras {
+            let _ = assign.expanded_extras.insert(ex.clone())
+        }
+        state.assignments.insert(pkg.clone(), move assign)
+
+        let requester = "$pkg==$assign_ver"
+        let newly_activated_deps: Vec<str> = []
+
+        for raw_dep in requires_dist {
+            let dep_req = uv.pep508.Requirement.parse(raw_dep)?
+            if !req_matches_any_extra(dep_req, env, new_extras, includes_base) {
+                continue
+            }
+            if dep_req.url is .Some(u) {
+                fail uv.Error { message: "direct URL dependency not supported for $requester: $u" }
+            }
+
+            let dep_name = dep_req.name.clone()
+            if dep_name != pkg {
+                newly_activated_deps.push(dep_name.clone())
+            }
+
+            let dep_spec = dep_req.specifiers.clone()
+            let dep_extras = dep_req.extras.clone()
+
+            add_constraint(
+                mut state,
+                dep_name,
+                Constraint {
+                    requester: requester.clone(),
+                    specifiers: dep_spec.clone(),
+                    raw: raw_dep.clone(),
+                },
+            )
+            add_requested_extras(mut state, dep_name, dep_extras)
+
+            // Immediate consistency check if dependency is already assigned.
+            if state.assignments.get_view_str(dep_name) is .Some(dep_assign) {
+                let mentions_pre = uv.pep440.Specifiers.allows_prerelease(dep_spec)
+                let allow_pre = opts.allow_prereleases || dep_assign.used_prerelease || mentions_pre
+                if !spec_matches(dep_spec, dep_assign.parsed_version, allow_pre) {
+                    let pre_set: Set<str> = Set.new()
+                    if mentions_pre && !dep_assign.used_prerelease {
+                        let _ = pre_set.insert(dep_name.clone())
+                    }
+                    let spec_text = uv.pep440.Specifiers.to_str(dep_spec)
+                    return .Some(SolveConflict {
+                        message: "conflict on '$dep_name': assigned $dep_name==${dep_assign.version}, but $requester requires $dep_name$spec_text",
+                        prerelease_needed: pre_set,
+                    })
+                }
+            }
+        }
+
+        if !newly_activated_deps.is_empty() {
+            if state.assignments.remove(pkg) is .Some(assign) {
+                for d in newly_activated_deps {
+                    let _ = assign.active_deps.insert(d.clone())
+                }
+                state.assignments.insert(pkg.clone(), move assign)
+            }
+        }
+    }
+}
+
+priv fn format_no_candidate_error(
+    pkg: str,
+    cs: Vec<Constraint>,
+    fr: FilterResult,
+    python_full_version: str,
+) -> str {
+    let c_text = format_constraints(cs)
+    if fr.total_versions == 0 {
+        return "no distributions found for '$pkg' (required by: $c_text)"
+    }
+    if fr.compat_wheel_count == 0 {
+        return "no compatible wheel found for '$pkg' on Python $python_full_version (required by: $c_text)"
+    }
+    if fr.python_compat_count == 0 {
+        return "no version of '$pkg' satisfies requires-python for Python $python_full_version (required by: $c_text)"
+    }
+    "no version of '$pkg' satisfies constraints: $c_text"
+}
+
+priv fn solve(
+    move state: SolveState,
+    mut cache: ResolveCache,
+    env: uv.markers.Environment,
+    supported_tags: Vec<uv.tags.Tag>,
+    python_ver: uv.pep440.Version,
+    opts: ResolveOptions,
+) -> SolveOutcome needs { http.Client, std.sys.Fs } fails { uv.Error } {
+    if cache.steps >= MAX_SOLVE_STEPS {
+        fail uv.Error { message: "dependency resolution exceeded backtracking limit ($MAX_SOLVE_STEPS steps)" }
+    }
+    cache.steps += 1
+
+    // Phase 1: expand any newly requested extras on already-assigned packages.
+    if expand_assigned_extras(mut state, env, opts)? is .Some(conflict) {
+        return .Conflict(conflict)
+    }
+
+    // Phase 2: collect unassigned packages in deterministic alphabetical order and pick MRV.
+    let all_pkgs = state.constraints.keys()
+    all_pkgs.sort()
+
+    let chosen_pkg: Option<str> = .None
+    let chosen_filter: Option<FilterResult> = .None
+    let chosen_cs: Vec<Constraint> = []
+
+    for pkg in all_pkgs {
+        if state.assignments.contains_str(pkg) {
+            continue
+        }
+        let cs = state.constraints.get_cloned_str(pkg) ?? []
+        let all_cands = get_candidates(pkg, mut cache, supported_tags, opts)?
+        let fr = filter_candidates(all_cands, cs, python_ver, opts.allow_prereleases, false)
+
+        if fr.candidates.is_empty() {
+            let msg = format_no_candidate_error(pkg, cs, fr, opts.python_full_version)
+            return .Conflict(SolveConflict {
+                message: msg,
+                prerelease_needed: Set.new(),
+            })
+        }
+
+        let pick_this = match chosen_filter {
+            .None => true,
+            .Some(best) => fr.candidates.len() < best.candidates.len(),
+        }
+        if pick_this {
+            chosen_pkg = .Some(pkg.clone())
+            chosen_filter = .Some(fr)
+            chosen_cs = cs
+        }
+    }
+
+    let .Some(pkg) = chosen_pkg else {
+        // Every constrained package is assigned and all extras expanded.
+        return .Solved(state)
+    }
+    let .Some(fr) = chosen_filter else {
+        return .Solved(state)
+    }
+
+    let allow_yanked = constraints_allow_yanked(chosen_cs)
+    let first_conflict: Option<SolveConflict> = .None
+    let merged_pre_needed: Set<str> = Set.new()
+
+    // Phase 3: try candidate versions from highest to lowest.
+    let tried_versions: Set<str> = Set.new()
+    for cand in fr.candidates {
+        let _ = tried_versions.insert(cand.version.clone())
+        let meta = fetch_dist_metadata(pkg, cand, allow_yanked, mut cache, opts)?
+        if !python_matches(meta.requires_python, python_ver) {
+            if first_conflict is .None {
+                let rp_text = meta.requires_python ?? ""
+                first_conflict = .Some(SolveConflict {
+                    message: "'$pkg==${cand.version}' requires Python '$rp_text', which does not match '${opts.python_full_version}'",
+                    prerelease_needed: Set.new(),
+                })
+            }
+            continue
+        }
+
+        let next_state = state.clone()
+        let assign = Assignment {
+            name: pkg.clone(),
+            version: cand.version.clone(),
+            parsed_version: cand.parsed_version.clone(),
+            metadata: meta,
+            files: cand.files.clone(),
+            expanded_extras: Set.new(),
+            active_deps: Set.new(),
+            used_prerelease: cand.is_prerelease || fr.used_prerelease_policy,
+        }
+        next_state.assignments.insert(pkg.clone(), move assign)
+
+        match solve(move next_state, mut cache, env, supported_tags, python_ver, opts)? {
+            .Solved(solved) => return .Solved(solved),
+            .Conflict(c) => {
+                for p in c.prerelease_needed.items_view() {
+                    let _ = merged_pre_needed.insert(p.clone())
+                }
+                if first_conflict is .None {
+                    first_conflict = .Some(c)
+                }
+            },
+        }
+    }
+
+    // If a downstream dependency requested a prerelease of `pkg` after `pkg` was initially filtered
+    // as stable-only, retry with prerelease candidates for `pkg`.
+    if !fr.used_prerelease_policy && merged_pre_needed.contains_str(pkg) {
+        let all_cands = get_candidates(pkg, mut cache, supported_tags, opts)?
+        let pre_fr = filter_candidates(all_cands, chosen_cs, python_ver, opts.allow_prereleases, true)
+        for cand in pre_fr.candidates {
+            if tried_versions.contains_str(cand.version) {
+                continue
+            }
+            let meta = fetch_dist_metadata(pkg, cand, allow_yanked, mut cache, opts)?
+            if !python_matches(meta.requires_python, python_ver) {
+                continue
+            }
+
+            let next_state = state.clone()
+            let assign = Assignment {
+                name: pkg.clone(),
+                version: cand.version.clone(),
+                parsed_version: cand.parsed_version.clone(),
+                metadata: meta,
+                files: cand.files.clone(),
+                expanded_extras: Set.new(),
+                active_deps: Set.new(),
+                used_prerelease: true,
+            }
+            next_state.assignments.insert(pkg.clone(), move assign)
+
+            match solve(move next_state, mut cache, env, supported_tags, python_ver, opts)? {
+                .Solved(solved) => return .Solved(solved),
+                .Conflict(c) => {
+                    for p in c.prerelease_needed.items_view() {
+                        let _ = merged_pre_needed.insert(p.clone())
+                    }
+                    if first_conflict is .None {
+                        first_conflict = .Some(c)
+                    }
+                },
+            }
+        }
+    }
+
+    let _ = merged_pre_needed.remove(pkg)
+    let reason = match first_conflict {
+        .Some(c) => c.message,
+        .None => "no compatible version found for '$pkg' satisfying ${format_constraints(chosen_cs)}",
+    }
+    .Conflict(SolveConflict {
+        message: reason,
+        prerelease_needed: merged_pre_needed,
+    })
+}
+
+priv fn topo_visit(
+    name: str,
+    assignments: Map<str, Assignment>,
+    mut visit_state: Map<str, u8>,
+    mut out: Vec<ResolvedPackage>,
+) {
+    let st = visit_state.get_cloned_str(name) ?? 0u8
+    if st != 0u8 {
+        return
+    }
+    visit_state.insert(name.clone(), 1u8)
+
+    let .Some(assign) = assignments.get_cloned_str(name) else {
+        visit_state.insert(name.clone(), 2u8)
+        return
+    }
+
+    let deps: Vec<str> = []
+    for d in assign.active_deps.items_view() {
+        if assignments.contains_str(d) {
+            deps.push(d.clone())
+        }
+    }
+    deps.sort()
+
+    for d in deps {
+        topo_visit(d, assignments, mut visit_state, mut out)
+    }
+
+    visit_state.insert(name.clone(), 2u8)
+    out.push(ResolvedPackage {
+        name: assign.name,
+        version: assign.version,
+        metadata: assign.metadata,
+        dependencies: deps,
+        files: assign.files,
+    })
+}
+
+priv fn build_resolution(state: SolveState) -> Resolution {
+    let names = state.assignments.keys()
+    names.sort()
+
+    let visit_state: Map<str, u8> = Map.new()
+    let packages: Vec<ResolvedPackage> = []
+
+    for name in names {
+        topo_visit(name, state.assignments, mut visit_state, mut packages)
+    }
+
+    Resolution { packages }
+}
+
+/// Resolves `requirements` against the package index into a topologically ordered `Resolution`
+/// (dependencies before dependents).
+pub fn resolve(
+    requirements: Vec<uv.pep508.Requirement>,
+    opts: ResolveOptions,
+) -> Resolution needs { http.Client, std.sys.Fs } fails { uv.Error } {
+    let python_ver = uv.pep440.Version.parse(opts.python_full_version)?
+    let env = make_env(opts.python_full_version)
+    let supported_tags = uv.tags.supported_tags_host(opts.python_full_version)
+
+    let state = SolveState {
+        assignments: Map.new(),
+        constraints: Map.new(),
+        requested_extras: Map.new(),
+    }
+
+    for req in requirements {
+        if !uv.pep508.Requirement.applies(req, env, opts.root_extras) {
+            continue
+        }
+        if req.url is .Some(u) {
+            fail uv.Error { message: "direct URL requirement not supported: $u" }
+        }
+        let pkg = uv.pep508.normalize_name(req.name)
+        let raw = uv.pep508.Requirement.to_str(req)
+        add_constraint(
+            mut state,
+            pkg,
+            Constraint {
+                requester: "<root>",
+                specifiers: req.specifiers.clone(),
+                raw,
+            },
+        )
+        add_requested_extras(mut state, pkg, req.extras)
+    }
+
+    if state.constraints.is_empty() {
+        return Resolution { packages: [] }
+    }
+
+    let cache = ResolveCache {
+        indexes: Map.new(),
+        candidates: Map.new(),
+        metadata: Map.new(),
+        steps: 0,
+    }
+
+    match solve(move state, mut cache, env, supported_tags, python_ver, opts)? {
+        .Solved(solved) => build_resolution(solved),
+        .Conflict(c) => fail uv.Error { message: "resolution failed: ${c.message}" },
+    }
+}
