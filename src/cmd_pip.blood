@@ -1026,6 +1026,73 @@ priv fn cmd_show(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
     0
 }
 
+priv fn latest_pip_version(
+    ctx: uv.cmd.Context,
+    name: str,
+    current_ver: str,
+) -> Option<str> needs { http.Client, std.sys.Fs } {
+    let cur_parsed: Option<uv.pep440.Version> = try {
+        Option.Some(uv.pep440.Version.parse(current_ver)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(cur_v) = cur_parsed else {
+        return .None
+    }
+    let allow_pre = uv.pep440.Version.is_prerelease(cur_v) || uv.pep440.Version.is_devrelease(cur_v)
+    let idx_opt: Option<uv.index.PackageIndex> = try {
+        Option.Some(uv.index.fetch_package(ctx.index_url, name, ctx.settings.cache_dir, ctx.settings.offline)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(idx) = idx_opt else {
+        return .None
+    }
+    let best_v: Option<uv.pep440.Version> = .None
+    let best_s: str = ""
+    for f in idx.files {
+        if f.yanked {
+            continue
+        }
+        let ver_str_opt: Option<str> = match uv.tags.parse_wheel_filename(f.filename) {
+            .Some(w) => .Some(w.version),
+            .None => match uv.tags.parse_sdist_filename(f.filename) {
+                .Some(pair) => .Some(pair.1),
+                .None => .None,
+            },
+        }
+        let .Some(vs) = ver_str_opt else {
+            continue
+        }
+        let parsed: Option<uv.pep440.Version> = try {
+            Option.Some(uv.pep440.Version.parse(vs)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(v) = parsed else {
+            continue
+        }
+        if !allow_pre && (uv.pep440.Version.is_prerelease(v) || uv.pep440.Version.is_devrelease(v)) {
+            continue
+        }
+        if v.cmp(cur_v) is Ordering.Greater {
+            let is_better = match best_v {
+                .None => true,
+                .Some(bv) => v.cmp(bv) is Ordering.Greater,
+            }
+            if is_better {
+                best_v = .Some(v)
+                best_s = vs
+            }
+        }
+    }
+    if best_v.is_some() {
+        .Some(best_s)
+    } else {
+        .None
+    }
+}
+
 priv fn render_tree_node(
     name: str,
     prefix: str,
@@ -1034,14 +1101,22 @@ priv fn render_tree_node(
     depth: u64,
     max_depth: u64,
     no_dedupe: bool,
+    pruned: Set<str>,
     versions: Map<str, str>,
+    latest_map: Map<str, str>,
     adj: Map<str, Vec<str>>,
     mut visited: Set<str>,
     mut stack: Set<str>,
     mut out: str,
 ) {
+    if pruned.contains(name) {
+        return
+    }
     let ver = versions.lookup(name) ?? ""
     let label = if ver.is_empty() { name.clone() } else { "$name v$ver" }
+    if latest_map.lookup(name) is .Some(latest) {
+        label.push(" (latest: v$latest)")
+    }
     let already_shown = !no_dedupe && visited.contains(name)
     let in_cycle = stack.contains(name)
 
@@ -1057,7 +1132,13 @@ priv fn render_tree_node(
         out.push(label)
     }
 
-    let children = adj.lookup(name) ?? []
+    let raw_children = adj.lookup(name) ?? []
+    let children: Vec<str> = []
+    for c in raw_children {
+        if !pruned.contains(c) {
+            children.push(c.clone())
+        }
+    }
     if (already_shown || in_cycle) && !children.is_empty() {
         out.push(" (*)\n")
         return
@@ -1089,7 +1170,9 @@ priv fn render_tree_node(
             depth + 1u64,
             max_depth,
             no_dedupe,
+            pruned,
             versions,
+            latest_map,
             adj,
             mut visited,
             mut stack,
@@ -1100,7 +1183,7 @@ priv fn render_tree_node(
     let _ = stack.remove(name)
 }
 
-priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { uv.Error } {
+priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     let venv = resolve_pip_venv(ctx)?
     report_env(ctx, venv)
 
@@ -1114,6 +1197,11 @@ priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
     }
     let no_dedupe = ctx.args.has_option("--no-dedupe")
     let invert = ctx.args.has_option("--invert")
+    let outdated = ctx.args.has_option("--outdated")
+    let pruned: Set<str> = Set.new<str>()
+    for pr in ctx.args.option_values("--prune") {
+        let _ = pruned.insert(uv.pep508.normalize_name(pr))
+    }
 
     let dists = uv.install.installed_dists(venv)?
     let env = uv.markers.linux_x86_64(venv.python_version)
@@ -1174,11 +1262,20 @@ priv fn cmd_tree(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std
         }
     }
 
+    let latest_map: Map<str, str> = Map.new<str, str>()
+    if outdated {
+        for d in dists {
+            if latest_pip_version(ctx, d.name, d.version) is .Some(latest) {
+                latest_map.insert(d.name.clone(), latest)
+            }
+        }
+    }
+
     let visited: Set<str> = Set.new<str>()
     let stack: Set<str> = Set.new<str>()
     let out = ""
     for r in roots {
-        render_tree_node(r, "", true, true, 0u64, max_depth, no_dedupe, versions, adj, mut visited, mut stack, mut out)
+        render_tree_node(r, "", true, true, 0u64, max_depth, no_dedupe, pruned, versions, latest_map, adj, mut visited, mut stack, mut out)
     }
     if !out.is_empty() {
         uv.cmd.write_stdout(out)?
