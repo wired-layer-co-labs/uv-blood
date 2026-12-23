@@ -22,13 +22,13 @@
     "blood_build_release_ms": 212000
   },
   "codebase": {
-    "prod_files": 33,
-    "test_files": 31,
-    "total_files": 64,
-    "prod_loc": 21338,
-    "test_loc": 9461,
-    "total_loc": 30799,
-    "test_cases": 257,
+    "prod_files": 34,
+    "test_files": 33,
+    "total_files": 67,
+    "prod_loc": 22939,
+    "test_loc": 10045,
+    "total_loc": 32984,
+    "test_cases": 265,
     "unsafe_blocks": 0
   },
   "memory_rss": [
@@ -505,5 +505,5 @@
       "ratio": 0.14
     }
   ],
-  "methodology": "All latency & Peak RSS numbers measured locally at 0030cbf (3.88 MB release binary) in isolated scratch directories under ~/.cache/build-tmp/ with dedicated UV_CACHE_DIR, NO_COLOR=1, UV_NO_PROGRESS=1. Warmup runs are discarded; each row reports median, p95, min, and max via Python time.perf_counter(). Peak RSS is the median Maximum resident set size from `/usr/bin/time -v` across 5 runs. Resolve and install timings use pre-warmed offline caches so network jitter is excluded; wheel install uses a pre-created empty .venv so extraction is measured separately from venv creation. Codebase metrics reflect main at bebf165 (30,799 LOC across 64 files, 257 passing tests, 5.03 MB full 33-module release binary at 64505aa, 94/94 QA acceptance checks passing)."
+  "methodology": "All latency & Peak RSS numbers measured locally at 0030cbf (3.88 MB release binary) in isolated scratch directories under ~/.cache/build-tmp/ with dedicated UV_CACHE_DIR, NO_COLOR=1, UV_NO_PROGRESS=1. Warmup runs are discarded; each row reports median, p95, min, and max via Python time.perf_counter(). Peak RSS is the median Maximum resident set size from `/usr/bin/time -v` across 5 runs. Resolve and install timings use pre-warmed offline caches so network jitter is excluded; wheel install uses a pre-created empty .venv so extraction is measured separately from venv creation. Codebase metrics reflect main at 9cc7d7f (32,984 LOC across 67 files, 265/265 passing tests, 5.14 MB full 34-module release binary incl. PEP 517 sdist builds & rev-5 uv.lock, 118/118 Pass 4 QA parity checks against uv 0.13.6)."
 }
