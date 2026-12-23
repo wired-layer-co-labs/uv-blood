@@ -1,15 +1,17 @@
 /// `uv check` — run the `ty` type checker for the project environment.
 ///
-/// Behavior is intentionally predictable:
+/// Behavior:
 /// - The project is discovered from `--project`/`cwd` (unless `--no-project`).
 /// - `ty` is discovered at `<project>/.venv/bin/ty` first, then on `PATH`.
-/// - No tool is downloaded or installed implicitly; when `ty` is missing we print a
-///   clear hint (`uv tool install ty` / add a dev dependency) and return exit code 1.
-/// - The project virtual environment is not synced here (`--no-sync` is accepted as a
-///   no-op); an existing `.venv` is used for `VIRTUAL_ENV`/`PATH` when running `ty`.
+/// - When `ty` is absent, it is resolved from the configured index and installed into a
+///   cached tool environment under `<cache_dir>/tools-venvs/ty-<version>`; cached
+///   environments are reused (including offline) on later runs.
+/// - In offline mode with no cached `ty`, the command fails with a clear error.
 /// - `ty check` is invoked from the project root with `--fix` when requested plus any
-///   arguments passed after `--`.
+///   arguments passed after `--`, using the project virtual environment when present.
 namespace uv.cmd_check
+
+pub const TY_PACKAGE: str = "ty"
 
 pub struct CheckOptions {
     pub fix: bool,
@@ -74,6 +76,374 @@ pub fn check_options_from_ctx(ctx: uv.cmd.Context) -> CheckOptions {
     }
 }
 
+// ── Cached tool environment helpers ───────────────────────────────────────────────────────
+
+/// Root directory for cached `ty` tool environments (`<cache_dir>/tools-venvs`).
+pub fn ty_tools_root(cache_dir: str) -> str {
+    std.path.join(cache_dir, "tools-venvs")
+}
+
+/// Cached environment directory for a resolved `ty` version.
+pub fn ty_env_root(cache_dir: str, version: str) -> str {
+    let dir_name = "ty-$version"
+    std.path.join(ty_tools_root(cache_dir), dir_name)
+}
+
+/// Path to the `ty` executable inside a cached tool environment.
+pub fn ty_bin_path(env_root: str) -> str {
+    std.path.join(std.path.join(env_root, "bin"), "ty")
+}
+
+/// Readiness marker written after a cached `ty` environment is fully installed.
+pub fn ty_ready_marker(env_root: str) -> str {
+    std.path.join(env_root, ".uv-check-ready")
+}
+
+/// Find the newest usable cached `ty` tool environment under `cache_dir`, if any.
+pub fn find_cached_ty_env(cache_dir: str) -> Option<str> needs { std.sys.Fs } fails { uv.Error } {
+    let root = ty_tools_root(cache_dir)
+    if !uv.is_dir(root.clone())? {
+        return .None
+    }
+    let entries = uv.list_dir_names(root.clone())?
+    entries.sort()
+    for i in 0..entries.len() {
+        let entry = entries[entries.len() - 1u64 - i]
+        if !entry.starts_with("ty-") {
+            continue
+        }
+        let env_root = std.path.join(root.clone(), entry)
+        if uv.file_exists(ty_ready_marker(env_root.clone()))? && uv.file_exists(ty_bin_path(env_root.clone()))? {
+            return .Some(env_root)
+        }
+    }
+    .None
+}
+
+/// Extract the resolved `ty` version from a resolver result.
+pub fn ty_version_from_resolution(res: uv.resolver.Resolution) -> Option<str> {
+    for rp in res.packages {
+        if uv.pep508.normalize_name(rp.name) == TY_PACKAGE {
+            return .Some(rp.version.clone())
+        }
+    }
+    .None
+}
+
+/// Whether a resolver result picked a usable `ty` (rejects prerelease placeholders when not allowed).
+pub fn resolution_usable_for_ty(res: uv.resolver.Resolution, allow_prereleases: bool) -> bool {
+    match ty_version_from_resolution(res) {
+        .Some(v) => allow_prereleases || !is_prerelease_version(v),
+        .None => false,
+    }
+}
+
+priv fn is_prerelease_version(version: str) -> bool {
+    try {
+        let parsed = uv.pep440.Version.parse(version)?
+        uv.pep440.Version.is_prerelease(parsed) || uv.pep440.Version.is_devrelease(parsed)
+    } catch {
+        uv.Error { .. } => false,
+    }
+}
+
+priv fn ty_wheel_rank(filename: str, supported: Vec<uv.tags.Tag>) -> Option<u64> {
+    if uv.tags.wheel_rank(filename.clone(), supported.clone()) is .Some(rank) {
+        return .Some(rank)
+    }
+    let .Some(wf) = uv.tags.parse_wheel_filename(filename.clone()) else {
+        return .None
+    }
+    if wf.name != TY_PACKAGE {
+        return .None
+    }
+    let platforms: Vec<str> = []
+    for tag in supported {
+        if !platforms.contains(tag.platform) {
+            platforms.push(tag.platform.clone())
+        }
+    }
+    let best: Option<u64> = .None
+    for tag in wf.tags {
+        let py_ok = tag.python == "py3" || tag.python == "py2" || tag.python.starts_with("cp3")
+        let abi_ok = tag.abi == "none" || tag.abi == "abi3"
+        let plat_ok = tag.platform == "any" || platforms.contains(tag.platform.clone())
+        if py_ok && abi_ok && plat_ok {
+            let rank = if tag.platform == "any" { 900000u64 } else { 800000u64 }
+            let better = match best {
+                .None => true,
+                .Some(current) => rank < current,
+            }
+            if better {
+                best = .Some(rank)
+            }
+        }
+    }
+    best
+}
+
+/// Resolve `ty` directly from the simple index, supporting py3-none-platform wheels that
+/// the baseline tag table does not list (as used by current `ty` releases).
+priv fn resolve_ty_from_index(
+    index_url: str,
+    cache_root: str,
+    offline: bool,
+    python_full_version: str,
+    allow_prereleases: bool,
+) -> uv.resolver.Resolution needs { http.Client, std.sys.Fs } fails { uv.Error } {
+    let index = uv.index.fetch_package(index_url.clone(), TY_PACKAGE, cache_root, offline)?
+    let supported = uv.tags.supported_tags_host(python_full_version)
+    let best_version: Option<uv.pep440.Version> = .None
+    let best_version_str: str = ""
+    let best_file: Option<uv.index.FileEntry> = .None
+    let best_rank: u64 = 0u64
+    for entry in index.files {
+        let wf_opt = uv.tags.parse_wheel_filename(entry.filename.clone())
+        let .Some(wf) = wf_opt else {
+            continue
+        }
+        if wf.name != TY_PACKAGE {
+            continue
+        }
+        let .Some(rank) = ty_wheel_rank(entry.filename.clone(), supported.clone()) else {
+            continue
+        }
+        let parsed_opt: Option<uv.pep440.Version> = try {
+            Option.Some(uv.pep440.Version.parse(wf.version.clone())?)
+        } catch {
+            uv.Error { .. } => .None,
+        }
+        let .Some(parsed) = parsed_opt else {
+            continue
+        }
+        let pre = uv.pep440.Version.is_prerelease(parsed.clone()) || uv.pep440.Version.is_devrelease(parsed.clone())
+        if pre && !allow_prereleases {
+            continue
+        }
+        let better = match best_version {
+            .None => true,
+            .Some(bv) => match std.Ord.cmp(parsed.clone(), bv) {
+                .Greater => true,
+                .Equal => rank < best_rank,
+                .Less => false,
+            },
+        }
+        if better {
+            best_version = .Some(parsed.clone())
+            best_version_str = wf.version.clone()
+            best_file = .Some(entry.clone())
+            best_rank = rank
+        }
+    }
+    let .Some(chosen) = best_file else {
+        fail uv.Error { message: "no compatible `ty` wheel found in index `$index_url`" }
+    }
+    let files: Vec<uv.index.FileEntry> = [chosen]
+    let metadata = uv.metadata.DistMetadata {
+        name: TY_PACKAGE.clone(),
+        version: best_version_str.clone(),
+        requires_python: Option.None,
+        requires_dist: [],
+        provides_extras: [],
+    }
+    let deps: Vec<str> = []
+    let rp = uv.resolver.ResolvedPackage {
+        name: TY_PACKAGE.clone(),
+        version: best_version_str,
+        metadata,
+        dependencies: deps,
+        files,
+    }
+    let packages: Vec<uv.resolver.ResolvedPackage> = [rp]
+    uv.resolver.Resolution { packages }
+}
+
+priv fn write_executable_script(path: str, content: str) needs { std.sys.Fs } fails { uv.Error } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() {
+            uv.make_dir_all(parent)?
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot open $p: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, content)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot write $p: ${kind.message()}" },
+    }
+    try {
+        std.sys.set_file_mode(fd, 493u32)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            let is_notsup = match kind {
+                std.sys.IoKind.Other { code } => code == std.os.ENOTSUP,
+                _ => false,
+            }
+            if !is_notsup {
+                fail uv.Error { message: "cannot chmod $p: ${kind.message()}" }
+            }
+        },
+    }
+}
+
+priv fn materialize_ty_script(venv: uv.venv.Venv) -> bool needs { std.sys.Fs } fails { uv.Error } {
+    let bin_ty = std.path.join(venv.bin_dir.clone(), "ty")
+    if uv.file_exists(bin_ty.clone())? {
+        return true
+    }
+    if !uv.is_dir(venv.site_packages.clone())? {
+        return false
+    }
+    let entries = uv.list_dir_names(venv.site_packages.clone())?
+    for entry in entries {
+        if !entry.ends_with(".dist-info") {
+            continue
+        }
+        let dist_dir = std.path.join(venv.site_packages.clone(), entry.clone())
+        let matches = if uv.file_exists(std.path.join(dist_dir.clone(), "METADATA"))? {
+            let meta_text = uv.read_text_file(std.path.join(dist_dir.clone(), "METADATA"))?
+            let parsed = try uv.metadata.parse_metadata(meta_text)
+            match parsed {
+                .Ok(meta) => uv.pep508.normalize_name(meta.name) == TY_PACKAGE,
+                .Err(_) => false,
+            }
+        } else {
+            entry.starts_with("ty-")
+        }
+        if !matches {
+            continue
+        }
+        let ep_path = std.path.join(dist_dir.clone(), "entry_points.txt")
+        if !uv.file_exists(ep_path.clone())? {
+            continue
+        }
+        let ep_text = uv.read_text_file(ep_path)?
+        let scripts = uv.cmd_tool.parse_entry_points_console_scripts(ep_text)
+        let chosen: Option<uv.cmd_tool.ConsoleScript> = .None
+        for sc in scripts {
+            if sc.name == "ty" {
+                chosen = .Some(sc.clone())
+            } else if chosen.is_none() {
+                chosen = .Some(sc.clone())
+            }
+        }
+        match chosen {
+            .Some(sc) => {
+                let wrapper = uv.cmd_tool.render_console_script_wrapper(venv.python.clone(), sc.clone())
+                write_executable_script(bin_ty.clone(), wrapper)?
+                return true
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+priv fn install_resolution_into_env(
+    ctx: uv.cmd.Context,
+    res: uv.resolver.Resolution,
+    env_root: str,
+    py_path: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } fails { uv.Error } {
+    if uv.file_exists(env_root.clone())? {
+        uv.remove_tree(env_root.clone())?
+    }
+    uv.make_dir_all(ty_tools_root(ctx.settings.cache_dir.clone()))?
+    uv.venv.create_venv(env_root.clone(), py_path)?
+    let venv = uv.venv.open_venv(env_root.clone())?
+    let supported = uv.tags.supported_tags_host(venv.python_version.clone())
+    for rp in res.packages {
+        let best_idx: Option<u64> = .None
+        let best_rank: u64 = 0u64
+        for fi in 0..rp.files.len() {
+            let f = rp.files[fi].clone()
+            if !uv.tags.is_wheel_filename(f.filename.clone()) {
+                continue
+            }
+            let rank_opt = if uv.pep508.normalize_name(rp.name.clone()) == TY_PACKAGE {
+                ty_wheel_rank(f.filename.clone(), supported.clone())
+            } else {
+                uv.tags.wheel_rank(f.filename.clone(), supported.clone())
+            }
+            if rank_opt is .Some(rank) {
+                if best_idx.is_none() || rank < best_rank {
+                    best_idx = .Some(fi)
+                    best_rank = rank
+                }
+            }
+        }
+        let .Some(idx) = best_idx else {
+            fail uv.Error { message: "no compatible wheel found for ${rp.name}==${rp.version}" }
+        }
+        let entry = rp.files[idx].clone()
+        let wheel_path = uv.index.download_file(entry, ctx.settings.cache_dir.clone(), ctx.settings.offline)?
+        uv.install.install_wheel(venv, wheel_path, true)?
+    }
+    if !materialize_ty_script(venv)? {
+        fail uv.Error { message: "installed ty package did not provide a `ty` executable" }
+    }
+    uv.write_text_file(ty_ready_marker(env_root.clone()), "ok\n")?
+}
+
+priv fn bootstrap_ty(ctx: uv.cmd.Context, project_root: str, cache_dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } fails { uv.Error } {
+    let tools_root = ty_tools_root(cache_dir.clone())
+    let force_refresh = ctx.args.has_option("--refresh") || ctx.args.has_option("--isolated") || ctx.settings.no_cache
+    if !force_refresh {
+        match find_cached_ty_env(cache_dir.clone())? {
+            .Some(env_root) => return ty_bin_path(env_root),
+            .None => {},
+        }
+    }
+    if ctx.settings.offline || ctx.args.has_option("--offline") {
+        fail uv.Error { message: "`ty` is not available offline: not on PATH or in the project environment, and no cached ty tool environment was found under `$tools_root`" }
+    }
+
+    let requirement = uv.pep508.Requirement.parse(TY_PACKAGE)?
+    let py_path = uv.venv.find_python(project_root.clone(), ctx.settings.python)?
+    let py_ver = uv.venv.interpreter_version(py_path.clone())?
+    let allow_pre = ctx.args.has_option("--pre") || (ctx.args.option_value("--prerelease") ?? "") == "allow"
+    let opts = uv.resolver.ResolveOptions {
+        index_url: ctx.index_url.clone(),
+        cache_root: cache_dir.clone(),
+        offline: false,
+        python_full_version: py_ver.clone(),
+        allow_prereleases: allow_pre,
+        root_extras: [],
+    }
+    let resolved: Option<uv.resolver.Resolution> = try {
+        Option.Some(uv.resolver.resolve([requirement], opts)?)
+    } catch {
+        uv.Error { .. } => Option.None,
+    }
+    let res = match resolved {
+        .Some(r) => if resolution_usable_for_ty(r, allow_pre) {
+            r
+        } else {
+            resolve_ty_from_index(ctx.index_url.clone(), cache_dir.clone(), false, py_ver.clone(), allow_pre)?
+        },
+        .None => resolve_ty_from_index(ctx.index_url.clone(), cache_dir.clone(), false, py_ver.clone(), allow_pre)?,
+    }
+    let version: str = match ty_version_from_resolution(res) {
+        .Some(v) => v,
+        .None => fail uv.Error { message: "resolved `ty` requirement but package `ty` was missing from the resolution" },
+    }
+    let env_root = ty_env_root(cache_dir.clone(), version.clone())
+    if !force_refresh && uv.file_exists(ty_ready_marker(env_root.clone()))? && uv.file_exists(ty_bin_path(env_root.clone()))? {
+        return ty_bin_path(env_root)
+    }
+    try {
+        install_resolution_into_env(ctx, res, env_root.clone(), py_path)?
+    } catch {
+        uv.Error { message: m } => fail uv.Error { message: "failed to install `ty` v$version: $m" },
+    }
+    ty_bin_path(env_root)
+}
+
 pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     let project_root: str = if ctx.args.has_option("--no-project") {
         ctx.cwd.clone()
@@ -85,13 +455,9 @@ pub fn run(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
     }
 
     let path_env = uv.env_var("PATH")
-    let ty_path: str = match find_ty(project_root, path_env)? {
+    let ty_path: str = match find_ty(project_root.clone(), path_env)? {
         .Some(path) => path,
-        .None => {
-            uv.cmd.eprintln_err("error: `ty` is not installed in the project environment or on PATH")
-            uv.cmd.eprintln_err("hint: Install it with `uv tool install ty` or add `ty` as a development dependency")
-            return 1
-        },
+        .None => bootstrap_ty(ctx, project_root.clone(), ctx.settings.cache_dir.clone())?,
     }
 
     let argv = build_ty_argv(check_options_from_ctx(ctx))
