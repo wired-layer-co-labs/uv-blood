@@ -44,12 +44,12 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `src/cmd_tool.blood` | `uv.cmd_tool` | **Implemented** | `tool` (`run`, `install`, `list`, `uninstall`, `dir`) with `entry_points.txt` console script wrappers and shims. |
 | `src/cmd_cache.blood` | `uv.cmd_cache` | **Implemented** | `cache` (`dir`, `size`, `clean`, `prune`). |
 | `src/cmd_misc.blood` | `uv.cmd_misc` | **Implemented** | `self version`, honest `self update`, `help`, `generate-shell-completion`. |
-| `src/cmd_check.blood` | `uv.cmd_check` | **Implemented** | `check` — validates `pyproject.toml`, `uv.lock` consistency, and installed environment dependency constraints. |
-| `src/cmd_audit.blood` | `uv.cmd_audit` | **Implemented** | `audit` — audits project/lockfile dependencies against OSV vulnerability advisories (text/json, `--ignore`, `--output-file`, `--offline`). |
-| `src/cmd_build.blood` | `uv.cmd_build` | **Implemented** | `build` — native pure-Python wheel (`.whl`) and sdist (`.tar.gz`) builder (`--sdist`, `--wheel`, `-o/--out-dir`). |
+| `src/cmd_check.blood` | `uv.cmd_check` | **Implemented** | `check` — validates project/lockfile/venv and auto-bootstraps cached `ty` tool environment when not on `PATH`. |
+| `src/cmd_audit.blood` | `uv.cmd_audit` | **Implemented** | `audit` — audits project/lockfile dependencies against OSV advisories (text/json, `--ignore`, `--output-file`, `--offline` exits `2`). |
+| `src/cmd_build.blood` | `uv.cmd_build` | **Implemented** | `build` — native pure-Python wheel (`.whl`) and sdist (`.tar.gz`) builder (`--sdist`, `--wheel`, `-o/--out-dir`, `--all-packages`). |
 | `src/cmd_workspace.blood` | `uv.cmd_workspace` | **Implemented** | `workspace` — `[tool.uv.workspace]` discovery (`metadata`, `dir`, `list`). |
-| `src/cmd_format.blood` | `uv.cmd_format` | **Implemented** | `format` — delegates Python formatting to `ruff format` (`--check`, `--diff`, `--line-length`, `--target-version`). |
-| `src/cmd_auth.blood` | `uv.cmd_auth` | **Implemented** | `auth` — credential store management (`login`, `logout`, `token`, `dir`, `-t/-u/-p`). |
+| `src/cmd_format.blood` | `uv.cmd_format` | **Implemented** | `format` — delegates Python formatting to `ruff format`, auto-bootstrapping cached `ruff` when absent (`--version`, `--check`, `--diff`, `--line-length`, `--target-version`). |
+| `src/cmd_auth.blood` | `uv.cmd_auth` | **Implemented** | `auth` — credential store management (`login`, `logout`, `token`, `dir`, `-t/-u/-p`; usage/missing-token exits `2`). |
 | `src/cmd_publish.blood` | `uv.cmd_publish` | **Implemented** | `publish` — PyPI/index multipart wheel/sdist upload (`-t/-u/-p`, `--publish-url`, `--check-url`, `--dry-run`, `--skip-existing`). |
 
 ---
@@ -71,9 +71,9 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `uv run` | **Partial** | Syncs project env unless `--no-sync`, runs commands, `.py` scripts, or `-m/--module` inside project/active `.venv` with `VIRTUAL_ENV` + `PATH` prepended, passthrough of child flags, exit-code propagation, and **PEP 723 inline script metadata** (`# /// script` ... `# ///` -> cached ephemeral env). Does not yet support `--with` ephemeral overrides. |
 | `uv build` | **Partial** | Native pure-Python wheel (`.whl`) and sdist (`.tar.gz`) builder supporting `--sdist`, `--wheel`, `-o/--out-dir` (`src/cmd_build.blood`); C-extension PEP 517 backends not yet executed. |
 | `uv publish` | **Implemented** | Uploads wheels/sdists via PEP 241/PyPI multipart POST (`-t/--token`, `-u/--username`, `-p/--password`, `--publish-url`, `--check-url`, `--dry-run`, `--skip-existing`, `src/cmd_publish.blood`). |
-| `uv format` | **Implemented** | Delegates to `ruff format` when installed (`--check`, `--diff`, `--line-length`, `--target-version`, `src/cmd_format.blood`). |
-| `uv check` | **Implemented** | Validates `pyproject.toml`, `uv.lock`, and installed environment dependency consistency (`src/cmd_check.blood`). |
-| `uv audit` | **Implemented** | Audits project/lockfile packages against OSV advisories (`--format`, `-o/--output-file`, `--ignore`, `--offline`, `src/cmd_audit.blood`). |
+| `uv format` | **Implemented** | Delegates to `ruff format` and auto-bootstraps cached `ruff` when not installed (`--version`, `--check`, `--diff`, `--line-length`, `--target-version`, `src/cmd_format.blood`). |
+| `uv check` | **Implemented** | Validates project/lockfile/venv and auto-bootstraps cached `ty` when not installed (`src/cmd_check.blood`). |
+| `uv audit` | **Implemented** | Audits project/lockfile packages against OSV advisories (`--format`, `-o/--output-file`, `--ignore`, `--offline` exits `2`, `src/cmd_audit.blood`). |
 
 ### Virtual Environments
 
@@ -120,7 +120,7 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | `uv tool upgrade` | **Implemented** | Upgrades installed tool(s) (`<NAME>...` or `--all`, `--reinstall`/`--force`), updating venv, wrappers, shims, and `uv-receipt.toml`. |
 | `uv tool audit` | **Unsupported** | Not supported yet. |
 | `uv tool update-shell` | **Implemented** | Idempotently adds `UV_TOOL_BIN_DIR` (`~/.local/bin`) to shell rc (`~/.bashrc`, `~/.zshrc`, or `~/.profile`). |
-| `uvx` (alias binary) | **Implemented** | Invoking the compiled binary as `uvx` (via symlink or copy named `uvx`) dispatches directly to `uv tool run`. |
+| `uvx` (alias binary) | **Implemented** | Invoking the compiled binary as `uvx` (copy or POSIX symlink, detected via `argv[0]`) dispatches directly to `uv tool run`. |
 
 ### Cache Management (`uv cache`)
 
@@ -137,7 +137,7 @@ This document tracks the factual compatibility of **`uv-blood`** (a rewrite of [
 | --- | --- | --- |
 | `uv self version` | **Implemented** | Supports default text, `--short`, and `--output-format json`. |
 | `uv self update` | **Partial** | Honest source-build notice (exits `1`; `--dry-run` prints rebuild instructions and exits `0`). |
-| `uv auth` (`login`, `logout`, `token`, `dir`) | **Implemented** | Manages `~/.config/uv/credentials.toml` (`login`, `logout`, `token`, `dir`, `-t/-u/-p`, `src/cmd_auth.blood`). |
+| `uv auth` (`login`, `logout`, `token`, `dir`) | **Implemented** | Manages `~/.config/uv/credentials.toml` (`login`, `logout`, `token`, `dir`, `-t/-u/-p`; missing-token/usage errors exit `2`, `src/cmd_auth.blood`). |
 | `uv workspace` (`metadata`, `dir`, `list`) | **Implemented** | Discovers `[tool.uv.workspace]` members (`metadata`, `dir`, `list`, `src/cmd_workspace.blood`). |
 | `uv help` / `-h` / `--help` | **Implemented** | Root and per-command help to stdout (`exit 0`). |
 | `uv -V` / `--version` | **Implemented** | Prints `uv 0.13.6 (x86_64-unknown-linux-gnu)` (`exit 0`). |

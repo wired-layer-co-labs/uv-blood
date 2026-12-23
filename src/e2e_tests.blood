@@ -124,6 +124,32 @@ test "e2e: bin/uv version, help, completions, and usage errors" {
         let r7 = run_uv(bin, ["version"], tmp.path())?
         assert r7.0 == 2
         assert r7.2.contains("pyproject.toml")
+
+        // Config discovery E2E: project uv.toml, --config-file override, CLI override, and --no-config
+        let cfg_proj = tmp.join("cfgproj")?
+        let cfg_cache_1 = tmp.join("cache-from-uv-toml")?
+        let cfg_cache_2 = tmp.join("cache-from-explicit-flag")?
+        let cfg_cache_cli = tmp.join("cache-from-cli")?
+        uv.make_dir_all(cfg_proj.clone())?
+        uv.write_text_file(std.path.join(cfg_proj, "uv.toml"), "cache-dir = \"$cfg_cache_1\"\n")?
+        let explicit_toml = tmp.join("explicit.toml")?
+        uv.write_text_file(explicit_toml.clone(), "cache-dir = \"$cfg_cache_2\"\n")?
+
+        let rc1 = run_uv(bin, ["--directory", cfg_proj.clone(), "cache", "dir"], tmp.path())?
+        assert rc1.0 == 0
+        assert rc1.1.trim() == cfg_cache_1
+
+        let rc2 = run_uv(bin, ["--directory", cfg_proj.clone(), "--config-file", explicit_toml, "cache", "dir"], tmp.path())?
+        assert rc2.0 == 0
+        assert rc2.1.trim() == cfg_cache_2
+
+        let rc3 = run_uv(bin, ["--directory", cfg_proj.clone(), "--cache-dir", cfg_cache_cli.clone(), "cache", "dir"], tmp.path())?
+        assert rc3.0 == 0
+        assert rc3.1.trim() == cfg_cache_cli
+
+        let rc4 = run_uv(bin, ["--directory", cfg_proj.clone(), "--no-config", "cache", "dir"], tmp.path())?
+        assert rc4.0 == 0
+        assert rc4.1.trim() != cfg_cache_1
     }
 }
 
