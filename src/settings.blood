@@ -1,0 +1,141 @@
+/// CLI and environment settings for uv-blood.
+///
+/// `default_settings` reads the `UV_*` environment variables documented in
+/// `docs/ARCHITECTURE.md`. Boolean variables accept `1`, `true`, `yes`, and `on`
+/// (case-insensitive, surrounding whitespace ignored); every other value is false.
+namespace uv.settings
+
+@derive(std.Eq, std.Show)
+pub struct Settings {
+    pub cache_dir: str,
+    pub offline: bool,
+    pub no_cache: bool,
+    pub quiet: bool,
+    pub verbose: bool,
+    pub project: Option<str>,
+    pub directory: Option<str>,
+    pub python: Option<str>,
+    pub frozen: bool,
+    pub no_config: bool,
+}
+
+/// Parse an environment boolean. `1`, `true`, `yes`, and `on` (case-insensitive,
+/// trimmed) are true; everything else is false.
+pub fn parse_bool(text: str) -> bool {
+    let v = std.text.ascii_lower_str(std.text.trim(text))
+    v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => parse_bool(v),
+        .None => false,
+    }
+}
+
+priv fn env_optional(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if v.is_empty() {
+                .None
+            } else {
+                .Some(v)
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn fallback_cache_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(x) => {
+            if !x.is_empty() {
+                return std.path.join(x, "uv")
+            }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(h) => {
+            if !h.is_empty() {
+                return std.path.join(h, ".cache/uv")
+            }
+        },
+        .None => {},
+    }
+    ".cache/uv"
+}
+
+/// Settings from the environment: `UV_CACHE_DIR`, `UV_OFFLINE`, `UV_NO_CACHE`,
+/// `UV_PROJECT`, `UV_WORKING_DIR`, `UV_PYTHON`, `UV_FROZEN`, `UV_NO_CONFIG`.
+/// `UV_CACHE_DIR` falls back to `$XDG_CACHE_HOME/uv`, then `$HOME/.cache/uv`.
+pub fn default_settings() -> Settings needs { std.sys.Env } {
+    let cache_dir = match std.sys.Env.var("UV_CACHE_DIR") {
+        .Some(v) => {
+            if v.is_empty() { fallback_cache_dir() } else { v }
+        },
+        .None => fallback_cache_dir(),
+    }
+    Settings {
+        cache_dir,
+        offline: env_bool("UV_OFFLINE"),
+        no_cache: env_bool("UV_NO_CACHE"),
+        quiet: false,
+        verbose: false,
+        project: env_optional("UV_PROJECT"),
+        directory: env_optional("UV_WORKING_DIR"),
+        python: env_optional("UV_PYTHON"),
+        frozen: env_bool("UV_FROZEN"),
+        no_config: env_bool("UV_NO_CONFIG"),
+    }
+}
+
+/// Replace the cache directory.
+pub fn Settings.with_flag_cache_dir(move s: Settings, value: str) -> Settings {
+    Settings { cache_dir: value.clone(), ..s }
+}
+
+/// Enable or disable offline mode.
+pub fn Settings.with_flag_offline(move s: Settings, value: bool) -> Settings {
+    Settings { offline: value, ..s }
+}
+
+/// Enable or disable the cache.
+pub fn Settings.with_flag_no_cache(move s: Settings, value: bool) -> Settings {
+    Settings { no_cache: value, ..s }
+}
+
+/// Enable or disable quiet output.
+pub fn Settings.with_flag_quiet(move s: Settings, value: bool) -> Settings {
+    Settings { quiet: value, ..s }
+}
+
+/// Enable or disable verbose output.
+pub fn Settings.with_flag_verbose(move s: Settings, value: bool) -> Settings {
+    Settings { verbose: value, ..s }
+}
+
+/// Set the project path override.
+pub fn Settings.with_flag_project(move s: Settings, value: Option<str>) -> Settings {
+    Settings { project: value.clone(), ..s }
+}
+
+/// Set the working directory override.
+pub fn Settings.with_flag_directory(move s: Settings, value: Option<str>) -> Settings {
+    Settings { directory: value.clone(), ..s }
+}
+
+/// Set the Python interpreter override.
+pub fn Settings.with_flag_python(move s: Settings, value: Option<str>) -> Settings {
+    Settings { python: value.clone(), ..s }
+}
+
+/// Enable or disable frozen mode.
+pub fn Settings.with_flag_frozen(move s: Settings, value: bool) -> Settings {
+    Settings { frozen: value, ..s }
+}
+
+/// Enable or disable configuration files.
+pub fn Settings.with_flag_no_config(move s: Settings, value: bool) -> Settings {
+    Settings { no_config: value, ..s }
+}

@@ -1,0 +1,1245 @@
+/// Pure, dependency-free command-line parser for the uv CLI surface.
+///
+/// `parse` takes argv WITHOUT the program name. Global flags are recognized
+/// anywhere (before or after the command and subcommand); flags after `--` are
+/// kept as positionals. Unknown flags are still recorded in `options` and
+/// listed in `unknown` so callers can decide whether to reject them.
+namespace uv.cli
+
+@derive(std.Eq, std.Show)
+pub struct GlobalOptions {
+    pub cache_dir: Option<str>,
+    pub offline: bool,
+    pub no_cache: bool,
+    pub quiet: bool,
+    pub verbose: bool,
+    pub project: Option<str>,
+    pub directory: Option<str>,
+    pub python: Option<str>,
+    pub frozen: bool,
+    pub no_config: bool,
+    pub no_progress: bool,
+    pub color: Option<str>,
+    pub managed_python: bool,
+    pub no_managed_python: bool,
+    pub no_python_downloads: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FlagValue {
+    pub name: str,
+    pub value: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ParsedArgs {
+    pub globals: GlobalOptions,
+    pub command: str,
+    pub subcommand: Option<str>,
+    pub positionals: Vec<str>,
+    pub options: Vec<FlagValue>,
+    pub unknown: Vec<str>,
+    pub help: bool,
+    pub version: bool,
+}
+
+/// One flag declaration: canonical long name, optional short alias, and
+/// whether the flag consumes a value.
+@derive(std.Eq, std.Show)
+pub struct FlagSpec {
+    pub name: str,
+    pub short: Option<str>,
+    pub takes_value: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SubcommandSpec {
+    pub name: str,
+    pub flags: Vec<FlagSpec>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CommandSpec {
+    pub name: str,
+    pub subcommands: Vec<SubcommandSpec>,
+    pub flags: Vec<FlagSpec>,
+}
+
+/// Default global options (all flags unset).
+pub fn GlobalOptions.default() -> GlobalOptions {
+    GlobalOptions {
+        cache_dir: .None,
+        offline: false,
+        no_cache: false,
+        quiet: false,
+        verbose: false,
+        project: .None,
+        directory: .None,
+        python: .None,
+        frozen: false,
+        no_config: false,
+        no_progress: false,
+        color: .None,
+        managed_python: false,
+        no_managed_python: false,
+        no_python_downloads: false,
+    }
+}
+
+priv fn parse_inline_bool(text: str) -> bool {
+    let v = std.text.ascii_lower_str(std.text.trim(text))
+    v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+priv fn flag_enabled(value: Option<str>) -> bool {
+    if value is .Some(v) {
+        parse_inline_bool(v)
+    } else {
+        true
+    }
+}
+
+/// Apply a canonical global flag name to the option struct. Unknown or
+/// command-specific names are ignored (they remain in `ParsedArgs.options`).
+pub fn GlobalOptions.set_flag(mut g: GlobalOptions, name: str, value: Option<str>) {
+    if name == "--cache-dir" {
+        if value is .Some(v) {
+            g.cache_dir = .Some(v.clone())
+        }
+    } else if name == "--offline" {
+        g.offline = flag_enabled(value)
+    } else if name == "--no-cache" {
+        g.no_cache = flag_enabled(value)
+    } else if name == "--quiet" {
+        g.quiet = flag_enabled(value)
+    } else if name == "--verbose" {
+        g.verbose = flag_enabled(value)
+    } else if name == "--project" {
+        if value is .Some(v) {
+            g.project = .Some(v.clone())
+        }
+    } else if name == "--directory" {
+        if value is .Some(v) {
+            g.directory = .Some(v.clone())
+        }
+    } else if name == "--python" {
+        if value is .Some(v) {
+            g.python = .Some(v.clone())
+        }
+    } else if name == "--frozen" {
+        g.frozen = flag_enabled(value)
+    } else if name == "--no-config" {
+        g.no_config = flag_enabled(value)
+    } else if name == "--no-progress" {
+        g.no_progress = flag_enabled(value)
+    } else if name == "--color" {
+        if value is .Some(v) {
+            g.color = .Some(v.clone())
+        }
+    } else if name == "--no-color" {
+        g.color = .Some("never")
+    } else if name == "--managed-python" {
+        g.managed_python = flag_enabled(value)
+    } else if name == "--no-managed-python" {
+        g.no_managed_python = flag_enabled(value)
+    } else if name == "--no-python-downloads" {
+        g.no_python_downloads = flag_enabled(value)
+    }
+}
+
+priv fn flag(name: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), short: .None, takes_value: false }
+}
+
+priv fn vflag(name: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), short: .None, takes_value: true }
+}
+
+priv fn sflag(name: str, short: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), short: .Some(short.clone()), takes_value: false }
+}
+
+priv fn svflag(name: str, short: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), short: .Some(short.clone()), takes_value: true }
+}
+
+priv fn global_flags() -> Vec<FlagSpec> {
+    [
+        sflag("--help", "-h"),
+        sflag("--version", "-V"),
+        sflag("--quiet", "-q"),
+        sflag("--verbose", "-v"),
+        vflag("--cache-dir"),
+        vflag("--project"),
+        vflag("--directory"),
+        svflag("--python", "-p"),
+        vflag("--color"),
+        vflag("--config-file"),
+        vflag("--index-url"),
+        vflag("--extra-index-url"),
+        vflag("--find-links"),
+        vflag("--index"),
+        vflag("--default-index"),
+        vflag("--allow-insecure-host"),
+        flag("--offline"),
+        flag("--no-cache"),
+        flag("--frozen"),
+        flag("--no-config"),
+        flag("--no-progress"),
+        flag("--no-color"),
+        flag("--managed-python"),
+        flag("--no-managed-python"),
+        flag("--no-python-downloads"),
+        flag("--python-downloads"),
+        flag("--no-index"),
+        flag("--no-build-isolation"),
+        flag("--no-sources"),
+        flag("--native-tls"),
+        flag("--preview"),
+    ]
+}
+
+priv fn base_value_flags() -> Vec<FlagSpec> {
+    [
+        svflag("--index-url", "-i"),
+        vflag("--extra-index-url"),
+        svflag("--find-links", "-f"),
+        vflag("--index"),
+        vflag("--default-index"),
+        vflag("--prerelease"),
+        vflag("--resolution"),
+        vflag("--python-platform"),
+        vflag("--python-preference"),
+        vflag("--link-mode"),
+        vflag("--exclude-newer"),
+        vflag("--fork-strategy"),
+        vflag("--keyring-provider"),
+        vflag("--config-setting"),
+        vflag("--allow-insecure-host"),
+        vflag("--reinstall-package"),
+        vflag("--refresh-package"),
+    ]
+}
+
+priv fn base_bool_flags() -> Vec<FlagSpec> {
+    [
+        flag("--upgrade"),
+        flag("--locked"),
+        flag("--no-sync"),
+        flag("--no-editable"),
+        flag("--compile-bytecode"),
+        flag("--no-compile-bytecode"),
+        flag("--break-system-packages"),
+        flag("--system"),
+        flag("--require-hashes"),
+        flag("--verify-hashes"),
+        flag("--no-deps"),
+        flag("--deps"),
+        flag("--prefer-binary"),
+        flag("--dry-run"),
+        flag("--inexact"),
+        flag("--exact"),
+        flag("--reinstall"),
+        flag("--refresh"),
+        flag("--all-extras"),
+        flag("--all-groups"),
+        flag("--no-dev"),
+        flag("--only-dev"),
+        flag("--no-default-groups"),
+        flag("--no-project"),
+        flag("--isolated"),
+        flag("--no-annotate"),
+        flag("--generate-hashes"),
+        flag("--no-header"),
+        flag("--emit-index-url"),
+        flag("--no-emit-index-url"),
+        flag("--no-emit-project"),
+        flag("--no-hashes"),
+        flag("--no-strip-extras"),
+        flag("--strict"),
+        flag("--check"),
+        flag("--exclude-editable"),
+        flag("--all"),
+        flag("--raw-sources"),
+        flag("--no-workspace"),
+        flag("--workspace"),
+        flag("--bare"),
+        flag("--app"),
+        flag("--lib"),
+        flag("--no-readme"),
+        flag("--show-paths"),
+        flag("--show-executables"),
+        flag("--show-python"),
+        flag("--show-version"),
+        flag("--all-versions"),
+        flag("--all-arches"),
+        flag("--only-installed"),
+        flag("--only-downloads"),
+        flag("--default"),
+        flag("--unset"),
+        flag("--global"),
+        flag("--bin"),
+        flag("--invert"),
+        flag("--outdated"),
+        flag("--no-dedupe"),
+        flag("--show-sizes"),
+        flag("--files"),
+        flag("--no-files"),
+        flag("--system-site-packages"),
+        flag("--allow-existing"),
+        flag("--clear"),
+        flag("--seed"),
+        flag("--relocatable"),
+        flag("--sdist"),
+        flag("--wheel"),
+        flag("--trusted-publishing"),
+        flag("--skip-existing"),
+        flag("--diff"),
+        flag("--short"),
+        flag("--force"),
+        flag("--no-extra"),
+        flag("--active"),
+        flag("--no-active"),
+        flag("--resolve"),
+        flag("--pre"),
+        flag("--fix"),
+    ]
+}
+
+// `--package` is normally value-taking (project selection), so make sure the
+// value entry is the one matched first in every command table.
+priv fn flags_with(extra_values: Vec<FlagSpec>, extra_bools: Vec<FlagSpec>) -> Vec<FlagSpec> {
+    let out = base_value_flags()
+    for f in base_bool_flags() {
+        out.push(f.clone())
+    }
+    for f in extra_values {
+        out.push(f.clone())
+    }
+    for f in extra_bools {
+        out.push(f.clone())
+    }
+    out
+}
+
+priv fn sub(name: str, flags: Vec<FlagSpec>) -> SubcommandSpec {
+    SubcommandSpec { name: name.clone(), flags: flags.clone() }
+}
+
+priv fn command(name: str, flags: Vec<FlagSpec>, subcommands: Vec<SubcommandSpec>) -> CommandSpec {
+    CommandSpec { name: name.clone(), flags: flags.clone(), subcommands: subcommands.clone() }
+}
+
+priv fn run_flags() -> Vec<FlagSpec> {
+    flags_with(
+        [
+            vflag("--with"),
+            vflag("--with-editable"),
+            vflag("--with-requirements"),
+            vflag("--env-file"),
+            vflag("--extra"),
+            vflag("--group"),
+            vflag("--package"),
+            vflag("--command"),
+        ],
+        [sflag("--module", "-m"), flag("--script"), flag("--gui-script")],
+    )
+}
+
+priv fn tool_run_flags() -> Vec<FlagSpec> {
+    flags_with(
+        [
+            vflag("--from"),
+            vflag("--with"),
+            vflag("--with-editable"),
+            vflag("--with-requirements"),
+            vflag("--env-file"),
+            vflag("--extra"),
+            vflag("--group"),
+            vflag("--package"),
+        ],
+        [],
+    )
+}
+
+priv fn tool_install_flags() -> Vec<FlagSpec> {
+    flags_with(
+        [
+            vflag("--from"),
+            vflag("--with"),
+            vflag("--with-editable"),
+            vflag("--with-requirements"),
+            svflag("--constraints", "-c"),
+            vflag("--editable"),
+            vflag("--package"),
+        ],
+        [flag("--force")],
+    )
+}
+
+priv fn pip_compile_flags() -> Vec<FlagSpec> {
+    flags_with(
+        [
+            svflag("--requirements", "-r"),
+            svflag("--output-file", "-o"),
+            vflag("--format"),
+            vflag("--annotation-style"),
+            vflag("--custom-compile-command"),
+            svflag("--upgrade-package", "-P"),
+            svflag("--constraints", "-c"),
+            vflag("--overrides"),
+            vflag("--extra"),
+            vflag("--group"),
+            vflag("--no-emit-package"),
+            vflag("--python-version"),
+            vflag("--platform"),
+            vflag("--manylinux"),
+            vflag("--only-binary"),
+            vflag("--no-binary"),
+            vflag("--abi"),
+            vflag("--implementation"),
+            vflag("--target"),
+            vflag("--prefix"),
+            vflag("--root"),
+            vflag("--build-constraints"),
+            vflag("--package"),
+        ],
+        [flag("--all-extras"), flag("--no-dev"), flag("--no-header"), flag("--generate-hashes")],
+    )
+}
+
+priv fn pip_install_flags() -> Vec<FlagSpec> {
+    flags_with(
+        [
+            svflag("--requirements", "-r"),
+            svflag("--editable", "-e"),
+            svflag("--constraints", "-c"),
+            vflag("--overrides"),
+            vflag("--target"),
+            vflag("--prefix"),
+            vflag("--root"),
+            vflag("--platform"),
+            vflag("--manylinux"),
+            vflag("--only-binary"),
+            vflag("--no-binary"),
+            vflag("--abi"),
+            vflag("--implementation"),
+            vflag("--python-version"),
+            vflag("--build-constraints"),
+            vflag("--package"),
+        ],
+        [],
+    )
+}
+
+priv fn pip_sync_flags() -> Vec<FlagSpec> {
+    flags_with(
+        [
+            svflag("--requirements", "-r"),
+            svflag("--editable", "-e"),
+            svflag("--constraints", "-c"),
+            vflag("--overrides"),
+            vflag("--target"),
+            vflag("--prefix"),
+            vflag("--root"),
+            vflag("--platform"),
+            vflag("--manylinux"),
+            vflag("--only-binary"),
+            vflag("--no-binary"),
+            vflag("--abi"),
+            vflag("--implementation"),
+            vflag("--python-version"),
+            vflag("--build-constraints"),
+            vflag("--package"),
+        ],
+        [],
+    )
+}
+
+priv fn venv_flags() -> Vec<FlagSpec> {
+    flags_with(
+        [vflag("--prompt"), vflag("--python-version"), vflag("--package")],
+        [
+            flag("--system-site-packages"),
+            flag("--allow-existing"),
+            flag("--clear"),
+            flag("--seed"),
+            flag("--relocatable"),
+        ],
+    )
+}
+
+priv fn python_install_flags() -> Vec<FlagSpec> {
+    flags_with(
+        [vflag("--install-dir"), vflag("--mirror"), vflag("--target")],
+        [flag("--default"), flag("--preview"), flag("--force")],
+    )
+}
+
+/// Command specification table for all top-level uv commands.
+pub fn command_specs() -> Vec<CommandSpec> {
+    let specs: Vec<CommandSpec> = []
+
+    specs.push(command(
+        "auth",
+        flags_with([], []),
+        [],
+    ))
+    specs.push(command(
+        "run",
+        run_flags(),
+        [],
+    ))
+    specs.push(command(
+        "init",
+        flags_with(
+            [
+                vflag("--name"),
+                vflag("--author-from"),
+                vflag("--vcs"),
+                vflag("--build-backend"),
+            ],
+            [
+                flag("--bare"),
+                flag("--app"),
+                flag("--lib"),
+                flag("--package"),
+                flag("--no-readme"),
+                flag("--no-workspace"),
+                flag("--workspace"),
+            ],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "add",
+        flags_with(
+            [
+                vflag("--extra"),
+                vflag("--optional"),
+                vflag("--group"),
+                vflag("--bounds"),
+                vflag("--package"),
+                svflag("--requirements", "-r"),
+                svflag("--editable", "-e"),
+            ],
+            [sflag("--dev", "-d"), flag("--raw-sources")],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "remove",
+        flags_with(
+            [
+                vflag("--group"),
+                vflag("--extra"),
+                vflag("--optional"),
+                vflag("--package"),
+            ],
+            [sflag("--dev", "-d")],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "version",
+        flags_with([vflag("--bump")], [flag("--short")]),
+        [],
+    ))
+    specs.push(command(
+        "sync",
+        flags_with(
+            [
+                vflag("--extra"),
+                vflag("--group"),
+                vflag("--package"),
+                vflag("--only-group"),
+            ],
+            [flag("--dev")],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "lock",
+        flags_with(
+            [
+                vflag("--extra"),
+                vflag("--group"),
+                vflag("--package"),
+                vflag("--only-group"),
+            ],
+            [flag("--static")],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "export",
+        flags_with(
+            [
+                vflag("--format"),
+                svflag("--output-file", "-o"),
+                vflag("--package"),
+                vflag("--extra"),
+                vflag("--group"),
+            ],
+            [
+                flag("--no-hashes"),
+                flag("--no-header"),
+                flag("--no-emit-project"),
+                flag("--no-editable"),
+            ],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "tree",
+        flags_with(
+            [
+                vflag("--depth"),
+                vflag("--package"),
+                vflag("--extra"),
+                vflag("--group"),
+            ],
+            [
+                flag("--invert"),
+                flag("--outdated"),
+                flag("--no-dedupe"),
+                flag("--show-sizes"),
+            ],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "format",
+        flags_with(
+            [vflag("--line-length"), vflag("--target-version")],
+            [flag("--check"), flag("--diff")],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "check",
+        flags_with([], []),
+        [],
+    ))
+    specs.push(command(
+        "audit",
+        flags_with(
+            [vflag("--format"), svflag("--output-file", "-o"), vflag("--ignore")],
+            [flag("--fix")],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "tool",
+        flags_with([], []),
+        [
+            sub("run", tool_run_flags()),
+            sub("install", tool_install_flags()),
+            sub(
+                "uninstall",
+                flags_with([vflag("--package")], [flag("--all"), flag("--force")]),
+            ),
+            sub(
+                "list",
+                flags_with(
+                    [],
+                    [
+                        flag("--show-paths"),
+                        flag("--show-executables"),
+                        flag("--show-python"),
+                        flag("--show-version"),
+                    ],
+                ),
+            ),
+            sub("dir", flags_with([], [])),
+            sub("update-shell", flags_with([], [])),
+            sub("upgrade", flags_with([vflag("--package")], [flag("--all")])),
+        ],
+    ))
+    specs.push(command(
+        "python",
+        flags_with([], []),
+        [
+            sub("list", flags_with(
+                [],
+                [
+                    flag("--all-versions"),
+                    flag("--all-arches"),
+                    flag("--only-installed"),
+                    flag("--only-downloads"),
+                ],
+            )),
+            sub("install", python_install_flags()),
+            sub("find", flags_with([], [flag("--resolve")])),
+            sub(
+                "pin",
+                flags_with([vflag("--python")], [flag("--unset"), flag("--global")]),
+            ),
+            sub("dir", flags_with([], [flag("--bin")])),
+            sub("uninstall", flags_with([], [flag("--all")])),
+            sub("update-shell", flags_with([], [])),
+        ],
+    ))
+    specs.push(command(
+        "pip",
+        flags_with([], []),
+        [
+            sub("compile", pip_compile_flags()),
+            sub("sync", pip_sync_flags()),
+            sub("install", pip_install_flags()),
+            sub(
+                "uninstall",
+                flags_with(
+                    [svflag("--requirements", "-r"), vflag("--package")],
+                    [flag("--all")],
+                ),
+            ),
+            sub(
+                "freeze",
+                flags_with(
+                    [],
+                    [flag("--exclude-editable"), flag("--all"), flag("--strict")],
+                ),
+            ),
+            sub(
+                "list",
+                flags_with(
+                    [vflag("--format")],
+                    [flag("--editable"), flag("--exclude-editable"), flag("--all")],
+                ),
+            ),
+            sub(
+                "show",
+                flags_with([], [flag("--all"), flag("--files"), flag("--no-files")]),
+            ),
+            sub(
+                "tree",
+                flags_with(
+                    [vflag("--depth"), vflag("--package")],
+                    [flag("--invert"), flag("--outdated"), flag("--no-dedupe")],
+                ),
+            ),
+            sub("check", flags_with([], [])),
+        ],
+    ))
+    specs.push(command(
+        "venv",
+        venv_flags(),
+        [],
+    ))
+    specs.push(command(
+        "build",
+        flags_with(
+            [
+                svflag("--out-dir", "-o"),
+                vflag("--build-constraints"),
+                vflag("--package"),
+                vflag("--python-version"),
+            ],
+            [flag("--sdist"), flag("--wheel")],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "publish",
+        flags_with(
+            [
+                vflag("--username"),
+                vflag("--password"),
+                vflag("--token"),
+                vflag("--repository"),
+                vflag("--publish-url"),
+                vflag("--check-url"),
+            ],
+            [flag("--trusted-publishing"), flag("--skip-existing"), flag("--dry-run")],
+        ),
+        [],
+    ))
+    specs.push(command(
+        "workspace",
+        flags_with([], []),
+        [
+            sub("metadata", flags_with([], [])),
+            sub("dir", flags_with([], [])),
+            sub("list", flags_with([], [])),
+        ],
+    ))
+    specs.push(command(
+        "cache",
+        flags_with([], []),
+        [
+            sub("clean", flags_with([], [flag("--dry-run"), flag("--ci")])),
+            sub("prune", flags_with([], [flag("--dry-run"), flag("--ci")])),
+            sub("dir", flags_with([], [])),
+            sub("size", flags_with([], [])),
+        ],
+    ))
+    specs.push(command(
+        "self",
+        flags_with([], []),
+        [
+            sub("update", flags_with([], [flag("--preview"), flag("--dry-run"), flag("--force")])),
+            sub("version", flags_with([], [])),
+        ],
+    ))
+    specs.push(command(
+        "generate-shell-completion",
+        flags_with([], []),
+        [],
+    ))
+    specs.push(command(
+        "help",
+        flags_with([], []),
+        [],
+    ))
+
+    specs
+}
+
+/// Look up a top-level command specification.
+pub fn command_spec(name: str) -> Option<CommandSpec> {
+    for s in command_specs() {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Whether `name` is a known top-level uv command.
+pub fn is_known_command(name: str) -> bool {
+    for s in command_specs() {
+        if s.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// All known top-level command names in help order.
+pub fn command_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for s in command_specs() {
+        names.push(s.name.clone())
+    }
+    names
+}
+
+/// Whether `token` is a known subcommand of `cmd`.
+pub fn is_subcommand(cmd: str, token: str) -> bool {
+    match command_spec(cmd) {
+        .Some(spec) => {
+            for sc in spec.subcommands {
+                if sc.name == token {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn find_in_flags(flags: Vec<FlagSpec>, token: str) -> Option<FlagSpec> {
+    for f in flags {
+        if f.name == token {
+            return .Some(f.clone())
+        }
+        if f.short is .Some(sh) {
+            if sh == token {
+                return .Some(f.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_flag_spec(cmd: str, sub: Option<str>, token: str) -> Option<FlagSpec> {
+    let global = find_in_flags(global_flags(), token)
+    if global.is_some() {
+        return global
+    }
+    if cmd == "" {
+        return .None
+    }
+    match command_spec(cmd) {
+        .Some(spec) => {
+            let own = find_in_flags(spec.flags, token)
+            if own.is_some() {
+                return own
+            }
+            if sub is .Some(sub_name) {
+                for sc in spec.subcommands {
+                    if sc.name == sub_name {
+                        let nested = find_in_flags(sc.flags, token)
+                        if nested.is_some() {
+                            return nested
+                        }
+                    }
+                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// Canonical (long) name for a flag as seen by the current command/subcommand,
+/// or `name` itself when unknown.
+pub fn canonical_flag_name(cmd: str, sub: Option<str>, name: str) -> str {
+    match find_flag_spec(cmd, sub, name) {
+        .Some(spec) => spec.name,
+        .None => name.clone(),
+    }
+}
+
+/// Whether `flag` (long name or short alias) takes a value for this command.
+pub fn is_value_option(cmd: str, sub: Option<str>, flag: str) -> bool {
+    match find_flag_spec(cmd, sub, flag) {
+        .Some(spec) => spec.takes_value,
+        .None => false,
+    }
+}
+
+/// Whether `flag` (long name or short alias) is known for this command.
+pub fn is_known_flag(cmd: str, sub: Option<str>, flag: str) -> bool {
+    match find_flag_spec(cmd, sub, flag) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn find_eq(arg: str) -> Option<u64> {
+    let result: Option<u64> = .None
+    let i: u64 = 0
+    while i < arg.len() {
+        if arg.byte(i) == 61 {
+            result = .Some(i)
+            break
+        }
+        i += 1
+    }
+    result
+}
+
+priv fn split_equals(arg: str) -> (str, Option<str>) {
+    match find_eq(arg) {
+        .Some(p) => (arg[0..p].clone(), .Some(arg[p + 1..arg.len()].clone())),
+        .None => (arg.clone(), .None),
+    }
+}
+
+/// Parse argv without the program name.
+pub fn parse(argv: Vec<str>) -> ParsedArgs fails { uv.Error } {
+    let globals = GlobalOptions.default()
+    let command: str = ""
+    let subcommand: Option<str> = .None
+    let positionals: Vec<str> = []
+    let options: Vec<FlagValue> = []
+    let unknown: Vec<str> = []
+    let help = false
+    let version = false
+    let terminated = false
+    let i: u64 = 0
+    let argc = argv.len()
+
+    while i < argc {
+        let arg = argv[i].clone()
+        i += 1
+
+        if terminated {
+            positionals.push(arg)
+            continue
+        }
+        if arg == "--" {
+            terminated = true
+            continue
+        }
+        if arg == "-" || !arg.starts_with("-") {
+            if command == "" {
+                command = arg
+            } else if subcommand.is_none() && is_subcommand(command, arg) {
+                subcommand = .Some(arg)
+            } else {
+                positionals.push(arg)
+            }
+            continue
+        }
+
+        if arg.starts_with("--") {
+            let (name, inline) = split_equals(arg)
+            let spec = find_flag_spec(command, subcommand, name)
+            if spec is .Some(f) {
+                if f.takes_value {
+                    let value: str = match inline {
+                        .Some(v) => v,
+                        .None => {
+                            if i >= argc {
+                                fail uv.Error { message: "option $name requires a value" }
+                            }
+                            let next = argv[i].clone()
+                            if next.starts_with("-") && next.len() > 1 {
+                                fail uv.Error { message: "option $name requires a value" }
+                            }
+                            i += 1
+                            next
+                        },
+                    }
+                    options.push(FlagValue { name: name.clone(), value: .Some(value.clone()) })
+                    if f.name == "--help" {
+                        help = true
+                    } else if f.name == "--version" {
+                        version = true
+                    } else {
+                        globals.set_flag(f.name, .Some(value))
+                    }
+                } else {
+                    options.push(FlagValue { name: name.clone(), value: inline.clone() })
+                    if f.name == "--help" {
+                        help = true
+                    } else if f.name == "--version" {
+                        version = true
+                    } else {
+                        globals.set_flag(f.name, inline)
+                    }
+                }
+            } else {
+                options.push(FlagValue { name: name.clone(), value: inline })
+                unknown.push(name)
+            }
+            continue
+        }
+
+        // Short flag: -x, -x value, -x=value, or -xVALUE for value-taking flags.
+        let (base, inline) = split_equals(arg)
+        if base.len() > 2 && inline.is_none() {
+            let short = base[0..2].clone()
+            let spec = find_flag_spec(command, subcommand, short)
+            if spec is .Some(f) {
+                if f.takes_value {
+                    let value = base[2..base.len()].clone()
+                    options.push(FlagValue { name: short.clone(), value: .Some(value.clone()) })
+                    if f.name == "--help" {
+                        help = true
+                    } else if f.name == "--version" {
+                        version = true
+                    } else {
+                        globals.set_flag(f.name, .Some(value))
+                    }
+                } else {
+                    // Treat -abc as an unknown cluster rather than guessing.
+                    options.push(FlagValue { name: arg.clone(), value: .None })
+                    unknown.push(arg)
+                }
+            } else {
+                options.push(FlagValue { name: arg.clone(), value: .None })
+                unknown.push(arg)
+            }
+            continue
+        }
+        let spec = find_flag_spec(command, subcommand, base)
+        if spec is .Some(f) {
+            if f.takes_value {
+                let value: str = match inline {
+                    .Some(v) => v,
+                    .None => {
+                        if i >= argc {
+                            fail uv.Error { message: "option $base requires a value" }
+                        }
+                        let next = argv[i].clone()
+                        if next.starts_with("-") && next.len() > 1 {
+                            fail uv.Error { message: "option $base requires a value" }
+                        }
+                        i += 1
+                        next
+                    },
+                }
+                options.push(FlagValue { name: base.clone(), value: .Some(value.clone()) })
+                if f.name == "--help" {
+                    help = true
+                } else if f.name == "--version" {
+                    version = true
+                } else {
+                    globals.set_flag(f.name, .Some(value))
+                }
+            } else {
+                options.push(FlagValue { name: base.clone(), value: inline.clone() })
+                if f.name == "--help" {
+                    help = true
+                } else if f.name == "--version" {
+                    version = true
+                } else {
+                    globals.set_flag(f.name, inline)
+                }
+            }
+        } else {
+            options.push(FlagValue { name: base.clone(), value: inline })
+            unknown.push(base)
+        }
+    }
+
+    if command == "" {
+        if version {
+            command = "version"
+        } else if help {
+            command = "help"
+        } else {
+            fail uv.Error { message: "no command provided" }
+        }
+    }
+
+    ParsedArgs {
+        globals,
+        command,
+        subcommand,
+        positionals,
+        options,
+        unknown,
+        help,
+        version,
+    }
+}
+
+/// Whether the parsed arguments contain `name` (long name, short alias, or an
+/// alias equivalent under the parsed command).
+pub fn ParsedArgs.has_option(p: ParsedArgs, name: str) -> bool {
+    let target = canonical_flag_name(p.command, p.subcommand, name)
+    for o in p.options {
+        if o.name == name {
+            return true
+        }
+        if canonical_flag_name(p.command, p.subcommand, o.name) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Value of the last occurrence of `name` (long name, short alias, or alias
+/// equivalent), or `None` when absent or valueless.
+pub fn ParsedArgs.option_value(p: ParsedArgs, name: str) -> Option<str> {
+    let target = canonical_flag_name(p.command, p.subcommand, name)
+    let result: Option<str> = .None
+    for o in p.options {
+        if o.name == name || canonical_flag_name(p.command, p.subcommand, o.name) == target {
+            if o.value is .Some(v) {
+                result = .Some(v.clone())
+            }
+        }
+    }
+    result
+}
+
+/// All values for `name` in argument order (useful for repeated flags such as
+/// `--with`).
+pub fn ParsedArgs.option_values(p: ParsedArgs, name: str) -> Vec<str> {
+    let target = canonical_flag_name(p.command, p.subcommand, name)
+    let values: Vec<str> = []
+    for o in p.options {
+        if o.name == name || canonical_flag_name(p.command, p.subcommand, o.name) == target {
+            if o.value is .Some(v) {
+                values.push(v.clone())
+            }
+        }
+    }
+    values
+}
+
+priv fn push_line(mut out: str, text: str) {
+    out.push(text)
+    out.push("\n")
+}
+
+priv fn root_help() -> str {
+    let out: str = ""
+    push_line(mut out, "Usage: uv [OPTIONS] <COMMAND>")
+    push_line(mut out, "")
+    push_line(mut out, "An extremely fast Python package and project manager.")
+    push_line(mut out, "")
+    push_line(mut out, "Commands:")
+    push_line(mut out, "  auth                        Manage authentication")
+    push_line(mut out, "  run                         Run a command or script")
+    push_line(mut out, "  init                        Create a new project")
+    push_line(mut out, "  add                         Add dependencies to a project")
+    push_line(mut out, "  remove                      Remove dependencies from a project")
+    push_line(mut out, "  version                     Display or update the project version")
+    push_line(mut out, "  sync                        Update the environment to match the lockfile")
+    push_line(mut out, "  lock                        Update the project lockfile")
+    push_line(mut out, "  export                      Export the lockfile to requirements.txt format")
+    push_line(mut out, "  tree                        Display a dependency tree")
+    push_line(mut out, "  format                      Format project files")
+    push_line(mut out, "  check                       Check the project")
+    push_line(mut out, "  audit                       Audit project dependencies")
+    push_line(mut out, "  tool                        Run and install tools")
+    push_line(mut out, "  python                      Manage Python installations")
+    push_line(mut out, "  pip                         Manage packages with a pip-compatible interface")
+    push_line(mut out, "  venv                        Create a virtual environment")
+    push_line(mut out, "  build                       Build a source distribution or wheel")
+    push_line(mut out, "  publish                     Upload distributions to an index")
+    push_line(mut out, "  workspace                   Inspect workspace metadata")
+    push_line(mut out, "  cache                       Inspect and manage the cache")
+    push_line(mut out, "  self                        Manage the uv installation")
+    push_line(mut out, "  generate-shell-completion    Generate shell completion scripts")
+    push_line(mut out, "  help                        Display help for a command")
+    push_line(mut out, "")
+    push_line(mut out, "Global options:")
+    push_line(mut out, "  -q, --quiet                 Suppress output")
+    push_line(mut out, "  -v, --verbose               Use verbose output")
+    push_line(mut out, "      --offline               Disable network access")
+    push_line(mut out, "      --no-cache              Avoid the cache")
+    push_line(mut out, "      --cache-dir <DIR>       Set the cache directory")
+    push_line(mut out, "      --project <DIR>         Run in the given project")
+    push_line(mut out, "      --directory <DIR>       Change to the given directory")
+    push_line(mut out, "  -p, --python <PYTHON>       Use the given Python interpreter")
+    push_line(mut out, "      --frozen                Run without updating the lockfile")
+    push_line(mut out, "      --no-config             Ignore configuration files")
+    push_line(mut out, "      --no-progress           Hide progress output")
+    push_line(mut out, "      --color <WHEN>          Color mode: auto, always, never")
+    push_line(mut out, "      --managed-python        Use managed Python installations")
+    push_line(mut out, "      --no-managed-python     Prefer system Python installations")
+    push_line(mut out, "      --no-python-downloads   Disable Python downloads")
+    push_line(mut out, "  -h, --help                  Display help")
+    push_line(mut out, "  -V, --version               Display version")
+    out
+}
+
+priv fn command_help(command: str) -> str {
+    match command {
+        "auth" => "Usage: uv auth [OPTIONS] <COMMAND>\n\nManage authentication.\n",
+        "run" => "Usage: uv run [OPTIONS] [COMMAND]...\n\nRun a command or script in the project environment.\n\nOptions:\n  --with <PACKAGE>            Include an extra package\n  --python <PYTHON>           Use a specific Python interpreter\n  -m, --module                Run a Python module\n  --script                    Run a Python script\n  --no-sync                   Avoid syncing the environment\n  --no-project                Ignore the project\n  -- <ARGS>...                Arguments passed to the command\n",
+        "init" => "Usage: uv init [OPTIONS] [PATH]\n\nCreate a new Python project.\n\nOptions:\n  --name <NAME>               Set the project name\n  --python <PYTHON>           Use a specific Python interpreter\n  --lib                       Create a library project\n  --app                       Create an application project\n  --bare                      Create a bare project\n  --vcs <VCS>                 Initialize the given VCS\n  --no-readme                 Do not create a README\n  --build-backend <BACKEND>   Set the build backend\n",
+        "add" => "Usage: uv add [OPTIONS] <PACKAGES>...\n\nAdd dependencies to the project.\n\nOptions:\n  -r, --requirements <FILE>   Add from a requirements file\n  -e, --editable <PATH>       Add an editable package\n  -d, --dev                   Add to the development group\n  --group <GROUP>             Add to a dependency group\n  --extra <EXTRA>             Add to an optional dependency\n  --bounds <BOUNDS>           Set version bounds\n  --package <PACKAGE>         Add to a workspace member\n",
+        "remove" => "Usage: uv remove [OPTIONS] <PACKAGES>...\n\nRemove dependencies from the project.\n\nOptions:\n  -d, --dev                   Remove from the development group\n  --group <GROUP>             Remove from a dependency group\n  --package <PACKAGE>         Remove from a workspace member\n",
+        "version" => "Usage: uv version [OPTIONS] [VERSION]\n\nDisplay or update the project version.\n\nOptions:\n  --bump <BUMP>               Bump the version (major, minor, patch)\n  --short                     Display the version without the project name\n  --dry-run                   Do not write changes\n",
+        "sync" => "Usage: uv sync [OPTIONS]\n\nUpdate the environment to match the lockfile.\n\nOptions:\n  --extra <EXTRA>             Include an optional dependency\n  --group <GROUP>             Include a dependency group\n  --all-extras                Include all optional dependencies\n  --no-dev                    Exclude development dependencies\n  --dry-run                   Do not modify the environment\n",
+        "lock" => "Usage: uv lock [OPTIONS]\n\nUpdate the project lockfile.\n\nOptions:\n  --extra <EXTRA>             Include an optional dependency\n  --group <GROUP>             Include a dependency group\n  --upgrade                   Upgrade all dependencies\n  --check                     Check the lockfile is up to date\n",
+        "export" => "Usage: uv export [OPTIONS]\n\nExport the lockfile to requirements.txt format.\n\nOptions:\n  -o, --output-file <FILE>    Write to a file\n  --format <FORMAT>           Output format\n  --no-hashes                 Omit hashes\n  --no-header                 Omit the header\n  --no-editable               Exclude editable packages\n",
+        "tree" => "Usage: uv tree [OPTIONS]\n\nDisplay the project's dependency tree.\n\nOptions:\n  --depth <N>                 Limit the display depth\n  --package <PACKAGE>         Show a specific package\n  --invert                    Invert the tree\n  --outdated                  Show outdated packages\n",
+        "format" => "Usage: uv format [OPTIONS]\n\nFormat project files.\n\nOptions:\n  --check                     Check formatting without writing\n  --diff                      Show a diff\n  --line-length <N>           Set the line length\n",
+        "check" => "Usage: uv check [OPTIONS]\n\nCheck the project and lockfile.\n",
+        "audit" => "Usage: uv audit [OPTIONS]\n\nAudit project dependencies.\n\nOptions:\n  --format <FORMAT>           Output format\n  -o, --output-file <FILE>    Write to a file\n  --fix                       Apply fixes where possible\n",
+        "tool" => "Usage: uv tool [OPTIONS] <COMMAND>\n\nRun and install tools.\n\nCommands:\n  run                         Run a tool\n  install                     Install a tool\n  uninstall                   Uninstall a tool\n  list                        List installed tools\n  dir                         Show the tool directory\n  update-shell                Update shell tool directories\n  upgrade                     Upgrade installed tools\n",
+        "python" => "Usage: uv python [OPTIONS] <COMMAND>\n\nManage Python installations.\n\nCommands:\n  list                        List available Python versions\n  install                     Install Python versions\n  find                        Find a Python interpreter\n  pin                         Pin a Python version\n  dir                         Show the Python installation directory\n  uninstall                   Uninstall Python versions\n  update-shell                Update shell Python directories\n",
+        "pip" => "Usage: uv pip [OPTIONS] <COMMAND>\n\nManage packages with a pip-compatible interface.\n\nCommands:\n  compile                     Compile a requirements file\n  sync                        Sync an environment with a requirements file\n  install                     Install packages\n  uninstall                   Uninstall packages\n  freeze                      List installed packages in requirements format\n  list                        List installed packages\n  show                        Show information about a package\n  tree                        Display a dependency tree\n  check                       Verify installed packages\n",
+        "venv" => "Usage: uv venv [OPTIONS] [PATH]\n\nCreate a virtual environment.\n\nOptions:\n  --prompt <PROMPT>           Set the environment prompt\n  --system-site-packages      Inherit system site packages\n  --allow-existing            Allow an existing directory\n  --clear                     Clear the environment first\n  --seed                      Seed pip into the environment\n",
+        "build" => "Usage: uv build [OPTIONS] [PATH]\n\nBuild a source distribution or wheel.\n\nOptions:\n  -o, --out-dir <DIR>         Set the output directory\n  --sdist                     Build a source distribution\n  --wheel                     Build a wheel\n  --package <PACKAGE>         Build a workspace member\n",
+        "publish" => "Usage: uv publish [OPTIONS] [FILES]...\n\nUpload distributions to an index.\n\nOptions:\n  --token <TOKEN>             Authentication token\n  --username <USERNAME>       Index username\n  --password <PASSWORD>       Index password\n  --dry-run                   Do not upload\n  --trusted-publishing        Use trusted publishing\n  --skip-existing             Skip files that already exist\n",
+        "workspace" => "Usage: uv workspace [OPTIONS] <COMMAND>\n\nInspect workspace metadata.\n\nCommands:\n  metadata                    Show workspace metadata\n  dir                         Show the workspace directory\n  list                        List workspace members\n",
+        "cache" => "Usage: uv cache [OPTIONS] <COMMAND>\n\nInspect and manage the cache.\n\nCommands:\n  clean                       Remove all cache entries\n  prune                       Remove unused cache entries\n  dir                         Show the cache directory\n  size                        Show the cache size\n",
+        "self" => "Usage: uv self [OPTIONS] <COMMAND>\n\nManage the uv installation.\n\nCommands:\n  update                      Update uv\n  version                     Show the uv version\n",
+        "generate-shell-completion" => "Usage: uv generate-shell-completion [OPTIONS] <SHELL>\n\nGenerate shell completion scripts.\n",
+        "help" => "Usage: uv help [COMMAND]\n\nDisplay help for a command.\n",
+        _ => "error: unrecognized command: $command\n",
+    }
+}
+
+/// Concise uv-style help text. `root` selects the top-level help; otherwise
+/// `command` selects a command's help.
+pub fn help_text(root: bool, command: str) -> str {
+    if root || command == "" {
+        root_help()
+    } else {
+        let name = command.clone()
+        command_help(name)
+    }
+}
