@@ -1,0 +1,323 @@
+/// Tests for uv.project: discovery, PEP 621 loading, rendering, and comment-preserving edits.
+namespace uv.project_tests;
+
+priv const SAMPLE: str = r#"[project]
+name = "demo-project"
+version = "1.2.3"
+description = "A demo project"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.28",
+    "rich; sys_platform == \"linux\"",
+]
+
+[tool.other]
+keep = true
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+"#;
+
+priv fn deps_of(text: str) -> Vec<str> {
+    let doc = toml.parse(text) ?? return []
+    let project = doc.get_table("project") ?? return []
+    let items = project.get_array("dependencies") ?? return []
+    let out: Vec<str> = []
+    for item in move items {
+        match move item {
+            .Str { v } => out.push(v),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn dev_deps_of(text: str) -> Vec<str> {
+    let doc = toml.parse(text) ?? return []
+    let groups = doc.get_table("dependency-groups") ?? return []
+    let items = groups.get_array("dev") ?? return []
+    let out: Vec<str> = []
+    for item in move items {
+        match move item {
+            .Str { v } => out.push(v),
+            _ => {},
+        }
+    }
+    out
+}
+
+test "load_project parses PEP 621 fields and dev dependencies" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("uv_project_load")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        uv.write_text_file(std.path.join(root, "pyproject.toml"), SAMPLE)?
+        let project = uv.project.load_project(root)?
+        assert project.root == root
+        assert project.pyproject_path == std.path.join(root, "pyproject.toml")
+        assert project.name == "demo-project"
+        assert project.version == "1.2.3"
+        assert project.description == "A demo project"
+        match project.requires_python {
+            .Some(rp) => assert rp == ">=3.10",
+            .None => assert false,
+        }
+        assert project.dependencies.len() == 2u64
+        assert project.dependencies[0] == "requests>=2.28"
+        assert project.dependencies[1] == "rich; sys_platform == \"linux\""
+        assert project.dev_dependencies.len() == 1u64
+        assert project.dev_dependencies[0] == "pytest>=8"
+    }
+}
+
+test "load_project defaults missing optional fields and rejects missing project or name" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("uv_project_missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        uv.write_text_file(std.path.join(root, "pyproject.toml"), "[project]\nname = \"minimal\"\n")?
+        let project = uv.project.load_project(root)?
+        assert project.version == "0.0.0"
+        assert project.description == ""
+        assert project.requires_python is .None
+        assert project.dependencies.len() == 0u64
+        assert project.dev_dependencies.len() == 0u64
+
+        uv.write_text_file(std.path.join(root, "pyproject.toml"), "[tool.uv]\nfoo = 1\n")?
+        let no_project: bool = try {
+            let _ = uv.project.load_project(root)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert no_project
+
+        uv.write_text_file(std.path.join(root, "pyproject.toml"), "[project]\nversion = \"1.0.0\"\n")?
+        let no_name: bool = try {
+            let _ = uv.project.load_project(root)?
+            false
+        } catch {
+            uv.Error { .. } => true,
+        }
+        assert no_name
+    }
+}
+
+test "find_project walks up nested directories and returns None outside a project" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("uv_project_find")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let root: str = std.path.join(base, "root")
+        let nested: str = std.path.join(root, "a/b/c")
+        uv.make_dir_all(nested.clone())?
+        uv.write_text_file(std.path.join(root, "pyproject.toml"), "[project]\nname = \"found\"\nversion = \"0.2.0\"\n")?
+        let found = uv.project.find_project(nested)?
+        match found {
+            .Some(p) => {
+                assert p.root == root
+                assert p.name == "found"
+                assert p.version == "0.2.0"
+            },
+            .None => assert false,
+        }
+
+        let empty: str = std.path.join(base, "empty")
+        uv.make_dir_all(empty.clone())?
+        let none = uv.project.find_project(empty)?
+        assert none is .None
+    }
+}
+
+test "render_pyproject emits a minimal valid PEP 621 document" {
+    let text: str = uv.project.render_pyproject("my-app", "My Folder", ">=3.11")
+    let doc = toml.parse(text)?
+    match doc.get_table("project") {
+        .Some(project) => {
+            assert (project.get_str("name") ?? "") == "my-app"
+            assert (project.get_str("version") ?? "") == "0.1.0"
+            assert (project.get_str("requires-python") ?? "") == ">=3.11"
+            let deps = project.get_array("dependencies") ?? []
+            assert deps.len() == 0u64
+        },
+        .None => assert false,
+    }
+
+    let fallback: str = uv.project.render_pyproject("", "My_Folder", ">=3.12")
+    let doc2 = toml.parse(fallback)?
+    match doc2.get_table("project") {
+        .Some(project2) => {
+            assert (project2.get_str("name") ?? "") == "my-folder"
+            assert (project2.get_str("requires-python") ?? "") == ">=3.12"
+        },
+        .None => assert false,
+    }
+}
+
+test "add_dependency_text appends, escapes quotes, preserves comments, and reproduces valid TOML" {
+    let src: str = "# top comment\n[project]\nname = \"demo\"\ndescription = \"keep me\" # inline\nversion = \"0.1.0\"\ndependencies = [] # empty for now\n\n# tail comment\n[tool.x]\ny = 1\n"
+    let added: str = uv.project.add_dependency_text(src, "tomlkit>=0.12; python_version < \"3.12\"")?
+    let _ = toml.parse(added)?
+    assert added.contains("# top comment")
+    assert added.contains("# inline")
+    assert added.contains("# empty for now")
+    assert added.contains("# tail comment")
+    assert added.contains("python_version < \\\"3.12\\\"")
+    let deps = deps_of(added)
+    assert deps.len() == 1u64
+    assert deps[0] == "tomlkit>=0.12; python_version < \"3.12\""
+}
+
+test "add_dependency_text creates dependencies key when missing and updates duplicates in place" {
+    let src: str = "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[tool.uv]\nx = 1\n"
+    let first: str = uv.project.add_dependency_text(src, "Requests>=2")?
+    let _ = toml.parse(first)?
+    assert first.contains("[tool.uv]")
+    assert deps_of(first)[0] == "Requests>=2"
+
+    let second: str = uv.project.add_dependency_text(first, "requests>=3")?
+    let _ = toml.parse(second)?
+    let deps = deps_of(second)
+    assert deps.len() == 1u64
+    assert deps[0] == "requests>=3"
+
+    let third: str = uv.project.add_dependency_text(second, "Foo_Bar")?
+    let fourth: str = uv.project.add_dependency_text(third, "foo-bar>=2")?
+    let _ = toml.parse(fourth)?
+    let deps4 = deps_of(fourth)
+    assert deps4.len() == 2u64
+    assert deps4[1] == "foo-bar>=2"
+    assert deps_of(fourth)[0] == "requests>=3"
+}
+
+test "add_dependency_text preserves multiline layout and comments" {
+    let trailing: str = "[project]\nname = \"demo\"\ndependencies = [\n  \"requests>=2\", # keep req\n  # trailing note\n]\n"
+    let out1: str = uv.project.add_dependency_text(trailing, "click>=8")?
+    let _ = toml.parse(out1)?
+    assert out1 == "[project]\nname = \"demo\"\ndependencies = [\n  \"requests>=2\", # keep req\n  # trailing note\n  \"click>=8\",\n]\n"
+
+    let no_trailing: str = "[project]\nname = \"demo\"\ndependencies = [\n  \"requests>=2\" # keep req\n]\n"
+    let out2: str = uv.project.add_dependency_text(no_trailing, "click>=8")?
+    let _ = toml.parse(out2)?
+    assert out2 == "[project]\nname = \"demo\"\ndependencies = [\n  \"requests>=2\", # keep req\n  \"click>=8\",\n]\n"
+
+    let inline: str = "[project]\nname = \"demo\"\ndependencies = [\"a\", ]\n"
+    let out3: str = uv.project.add_dependency_text(inline, "b")?
+    let _ = toml.parse(out3)?
+    let deps = deps_of(out3)
+    assert deps.len() == 2u64
+    assert deps[1] == "b"
+
+    let crlf: str = "[project]\r\nname = \"demo\"\r\ndependencies = [\r\n  \"a\",\r\n]\r\n"
+    let out4: str = uv.project.add_dependency_text(crlf, "b")?
+    let _ = toml.parse(out4)?
+    assert out4 == "[project]\r\nname = \"demo\"\r\ndependencies = [\r\n  \"a\",\r\n  \"b\",\r\n]\r\n"
+}
+
+test "remove_dependency_text removes matching entries, deduplicates, and preserves comments" {
+    let src: str = "# header\n[project]\nname = \"demo\"\ndescription = \"keep\" # keep\nversion = \"0.1.0\"\ndependencies = [\n  \"requests>=2\",\n  \"click>=8\", # keep click\n  \"Requests[socks]>=3\",\n]\n"
+    let out: str = uv.project.remove_dependency_text(src, "requests")?
+    let _ = toml.parse(out)?
+    assert out.contains("# header")
+    assert out.contains("# keep click")
+    let deps = deps_of(out)
+    assert deps.len() == 1u64
+    assert deps[0] == "click>=8"
+
+    let missing: bool = try {
+        let _ = uv.project.remove_dependency_text(out, "not-there")?
+        false
+    } catch {
+        uv.Error { .. } => true,
+    }
+    assert missing
+}
+
+test "dev dependency edits create the group, update duplicates, and remove entries" {
+    let src: str = "# top\n[project]\nname = \"demo\"\ndependencies = []\n"
+    let added: str = uv.project.add_dev_dependency_text(src, "pytest>=8")?
+    let _ = toml.parse(added)?
+    assert added.contains("# top")
+    assert dev_deps_of(added).len() == 1u64
+    assert dev_deps_of(added)[0] == "pytest>=8"
+
+    let updated: str = uv.project.add_dev_dependency_text(added, "Pytest>=9")?
+    let _ = toml.parse(updated)?
+    assert dev_deps_of(updated).len() == 1u64
+    assert dev_deps_of(updated)[0] == "Pytest>=9"
+
+    let added2: str = uv.project.add_dev_dependency_text(updated, "ruff")?
+    let _ = toml.parse(added2)?
+    assert dev_deps_of(added2).len() == 2u64
+
+    let removed: str = uv.project.remove_dev_dependency_text(added2, "pytest")?
+    let _ = toml.parse(removed)?
+    let deps = dev_deps_of(removed)
+    assert deps.len() == 1u64
+    assert deps[0] == "ruff"
+
+    let with_group: str = "# keep group\n[dependency-groups]\ntest = [\"pytest\"]\ndev = [\"pytest\",] # dev comment\n"
+    let changed: str = uv.project.add_dev_dependency_text(with_group, "ruff")?
+    let _ = toml.parse(changed)?
+    assert changed.contains("# keep group")
+    assert changed.contains("# dev comment")
+    assert dev_deps_of(changed).len() == 2u64
+}
+
+test "set and get version preserve formatting and comments" {
+    let src: str = "[project]\nname = \"demo\"\nversion   =   \"0.1.0\" # keep version\n"
+    let bumped: str = uv.project.set_version_text(src, "0.2.0")?
+    let _ = toml.parse(bumped)?
+    assert bumped == "[project]\nname = \"demo\"\nversion   =   \"0.2.0\" # keep version\n"
+    match uv.project.get_version_text(bumped) {
+        .Some(v) => assert v == "0.2.0",
+        .None => assert false,
+    }
+    assert uv.project.get_version_text("not toml = [") is .None
+    assert uv.project.get_version_text("[project]\nname = \"demo\"\n") is .None
+    assert uv.project.get_version_text("[tool.x]\nversion = \"1\"\n") is .None
+}
+
+test "invalid TOML, missing project table, and malformed requirements fail uv.Error" {
+    let bad_toml: bool = try {
+        let _ = uv.project.add_dependency_text("[project\nname = \"x\"\n", "requests")?
+        false
+    } catch {
+        uv.Error { .. } => true,
+    }
+    assert bad_toml
+
+    let no_project: bool = try {
+        let _ = uv.project.add_dependency_text("[tool.x]\na = 1\n", "requests")?
+        false
+    } catch {
+        uv.Error { .. } => true,
+    }
+    assert no_project
+
+    let bad_req: bool = try {
+        let _ = uv.project.add_dependency_text("[project]\nname = \"x\"\n", "-bad")?
+        false
+    } catch {
+        uv.Error { .. } => true,
+    }
+    assert bad_req
+
+    let empty_req: bool = try {
+        let _ = uv.project.add_dependency_text("[project]\nname = \"x\"\n", "  ")?
+        false
+    } catch {
+        uv.Error { .. } => true,
+    }
+    assert empty_req
+
+    let no_project_version: bool = try {
+        let _ = uv.project.set_version_text("[tool.x]\na = 1\n", "1.0.0")?
+        false
+    } catch {
+        uv.Error { .. } => true,
+    }
+    assert no_project_version
+}
