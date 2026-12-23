@@ -1,8 +1,709 @@
 /// Handlers for `uv self`, `uv help`, and `uv generate-shell-completion`.
 namespace uv.cmd_misc
 
+pub const SELF_UPDATE_REPO: str = "wired-layer-co-labs/uv-blood"
+pub const SELF_RELEASES_LATEST_URL: str = "https://api.github.com/repos/wired-layer-co-labs/uv-blood/releases/latest"
+pub const SELF_RELEASE_TAG_URL_PREFIX: str = "https://api.github.com/repos/wired-layer-co-labs/uv-blood/releases/tags/v"
+pub const SELF_GITHUB_ACCEPT: str = "application/vnd.github+json"
+
+priv const RELEASE_JSON_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+priv const SUMS_MAX_BYTES: u64 = 1024u64 * 1024u64
+priv const ASSET_MAX_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const EXECUTABLE_MODE: u32 = 493u32
+
+@derive(std.Eq, std.Show)
+pub struct ReleaseAsset {
+    pub name: str,
+    pub url: str,
+    pub size: Option<u64>,
+    pub sha256: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ReleaseInfo {
+    pub tag_name: str,
+    pub version: Option<str>,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// Strip one leading `v`/`V` from a release tag.
+pub fn strip_version_prefix(tag: str) -> str {
+    if tag.starts_with("v") || tag.starts_with("V") {
+        tag[1..tag.len()].clone()
+    } else {
+        tag.clone()
+    }
+}
+
+/// Parse a release tag (`v0.14.0`) into a PEP 440-valid version string (`0.14.0`).
+pub fn parse_release_version(tag: str) -> Option<str> {
+    let clean = strip_version_prefix(tag.trim())
+    if clean.is_empty() {
+        return .None
+    }
+    let parsed: Option<uv.pep440.Version> = try {
+        .Some(uv.pep440.Version.parse(clean.clone())?)
+    } catch {
+        _ => .None,
+    }
+    if parsed.is_some() {
+        .Some(clean)
+    } else {
+        .None
+    }
+}
+
+/// Compare two version strings, returning `None` when either is not valid PEP 440.
+pub fn compare_self_versions(current: str, latest: str) -> Option<Ordering> {
+    let cur: Option<uv.pep440.Version> = try {
+        .Some(uv.pep440.Version.parse(strip_version_prefix(current.trim()))?)
+    } catch {
+        _ => .None,
+    }
+    let lat: Option<uv.pep440.Version> = try {
+        .Some(uv.pep440.Version.parse(strip_version_prefix(latest.trim()))?)
+    } catch {
+        _ => .None,
+    }
+    match cur {
+        .Some(c) => match lat {
+            .Some(l) => .Some(c.cmp(l)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// URL of the GitHub release tagged `v<version>`.
+pub fn release_tag_url(version: str) -> str {
+    let out = SELF_RELEASE_TAG_URL_PREFIX.clone()
+    out.push(strip_version_prefix(version.trim()))
+    out
+}
+
+priv fn cursor_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { uv.Error } {
+    try {
+        c.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail uv.Error { message: "invalid release metadata JSON" },
+    }
+}
+
+priv fn opt_str_field(c: std.json.Cursor, key: str) -> Option<str> fails { uv.Error } {
+    let .Some(v) = cursor_field(c, key)? else {
+        return .None
+    }
+    let k = try {
+        v.kind()?
+    } catch {
+        std.json.Bad { .. } => fail uv.Error { message: "invalid release metadata JSON" },
+    }
+    match k {
+        .Str => {
+            let s = try {
+                v.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail uv.Error { message: "invalid release metadata JSON" },
+            }
+            .Some(s)
+        },
+        _ => .None,
+    }
+}
+
+priv fn opt_u64_field(c: std.json.Cursor, key: str) -> Option<u64> fails { uv.Error } {
+    let .Some(v) = cursor_field(c, key)? else {
+        return .None
+    }
+    let k = try {
+        v.kind()?
+    } catch {
+        std.json.Bad { .. } => fail uv.Error { message: "invalid release metadata JSON" },
+    }
+    match k {
+        .Number => {
+            let n: Option<u64> = try {
+                .Some(v.as_u64()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            n
+        },
+        _ => .None,
+    }
+}
+
+/// Parse a GitHub release JSON payload (`tag_name`, `assets`).
+pub fn parse_release_json(json_text: str) -> ReleaseInfo fails { uv.Error } {
+    let src: [u8] = json_text
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    let root_kind: std.json.Kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => fail uv.Error { message: "invalid release metadata JSON" },
+    }
+    if !(root_kind is .Object) {
+        fail uv.Error { message: "release metadata JSON must be an object" }
+    }
+    let tag_name: str = opt_str_field(root, "tag_name")? ?? ""
+    if tag_name.is_empty() {
+        fail uv.Error { message: "release metadata JSON has no 'tag_name'" }
+    }
+    let assets: Vec<ReleaseAsset> = []
+    let assets_opt: Option<std.json.Cursor> = cursor_field(root, "assets")?
+    if assets_opt is .Some(assets_c) {
+        let assets_kind: std.json.Kind = try {
+            assets_c.kind()?
+        } catch {
+            std.json.Bad { .. } => fail uv.Error { message: "invalid release metadata JSON" },
+        }
+        if assets_kind is .Array {
+            let it: std.json.Cursor = assets_c
+            loop {
+                let elem_opt: Option<std.json.Cursor> = try {
+                    it.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => fail uv.Error { message: "invalid release assets JSON" },
+                }
+                let .Some(elem) = elem_opt else {
+                    break
+                }
+                let name: str = opt_str_field(elem, "name")? ?? ""
+                let url: str = opt_str_field(elem, "browser_download_url")? ?? ""
+                if name.is_empty() || url.is_empty() {
+                    continue
+                }
+                let size: Option<u64> = opt_u64_field(elem, "size")?
+                let sha256: Option<str> = match opt_str_field(elem, "digest")? {
+                    .Some(d) => {
+                        let lower = std.text.ascii_lower_str(d.clone())
+                        if lower.starts_with("sha256:") {
+                            .Some(lower[7..lower.len()].clone())
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+                assets.push(ReleaseAsset { name, url, size, sha256 })
+            }
+        } else if !(assets_kind is .Null) {
+            fail uv.Error { message: "release metadata 'assets' must be an array" }
+        }
+    }
+    ReleaseInfo { tag_name: tag_name.clone(), version: parse_release_version(tag_name.clone()), assets }
+}
+
+/// Whether a release asset is a Linux x86_64 `.tar.gz`/`.zip` archive.
+pub fn is_linux_x86_64_archive(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.contains("sha256") || lower.contains("checksum") {
+        return false
+    }
+    let is_archive = lower.ends_with(".tar.gz") || lower.ends_with(".zip")
+    if !is_archive {
+        return false
+    }
+    let is_linux = lower.contains("linux")
+    let is_x86 = lower.contains("x86_64") || lower.contains("x86-64") || lower.contains("amd64")
+    is_linux && is_x86
+}
+
+/// Select the Linux x86_64 release archive, preferring `.tar.gz` over `.zip`.
+pub fn select_linux_asset(assets: Vec<ReleaseAsset>) -> Option<ReleaseAsset> {
+    let zip_opt: Option<ReleaseAsset> = .None
+    for a in assets {
+        if !is_linux_x86_64_archive(a.name.clone()) {
+            continue
+        }
+        let lower = std.text.ascii_lower_str(a.name.clone())
+        if lower.ends_with(".tar.gz") {
+            return .Some(a.clone())
+        }
+        if zip_opt.is_none() && lower.ends_with(".zip") {
+            zip_opt = .Some(a.clone())
+        }
+    }
+    zip_opt
+}
+
+/// Find the release's `SHA256SUMS.txt` asset, if published.
+pub fn select_sha256sums_asset(assets: Vec<ReleaseAsset>) -> Option<ReleaseAsset> {
+    for a in assets {
+        let base = basename(a.name.clone())
+        let lower = std.text.ascii_lower_str(base)
+        if lower == "sha256sums.txt" || lower == "sha256sums" {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// Extract the lowercase basename of a POSIX/URL path.
+pub fn basename(path: str) -> str {
+    let trimmed = path.clone()
+    while trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed = trimmed[0..(trimmed.len() - 1)].clone()
+    }
+    if trimmed.is_empty() || trimmed == "/" {
+        return trimmed
+    }
+    try {
+        let p = std.text.rsplit_once(trimmed, "/")?
+        p.after.clone()
+    } catch {
+        NotFound => trimmed,
+    }
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_valid_sha256_hex(text: str) -> bool {
+    if text.len() != 64u64 {
+        return false
+    }
+    for i in 0..64u64 {
+        if !is_hex_digit(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Look up a filename's lowercase SHA-256 digest in GNU `sha256sum`-style `SHA256SUMS.txt` text.
+pub fn checksum_for_file(sums_text: str, filename: str) -> Option<str> {
+    let target = basename(filename.clone())
+    for line in std.text.lines(sums_text) {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let tokens = std.text.split(trimmed, " ")
+        let nonempty: Vec<str> = []
+        for tok in tokens {
+            let t = tok.trim()
+            if !t.is_empty() {
+                nonempty.push(t.clone())
+            }
+        }
+        if nonempty.len() < 2u64 {
+            continue
+        }
+        let digest = nonempty[0].clone()
+        if !is_valid_sha256_hex(digest.clone()) {
+            continue
+        }
+        let name = nonempty[1].clone()
+        if name.starts_with("*") {
+            name = name[1..name.len()].clone()
+        }
+        if basename(name.clone()) == target {
+            return .Some(std.text.ascii_lower_str(digest))
+        }
+    }
+    .None
+}
+
+priv fn is_uv_binary_entry(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(basename(path.clone()))
+    if lower == "uv" || lower == "uv.exe" || lower == "uv-blood" || lower == "uv-blood.exe" {
+        return true
+    }
+    (lower.starts_with("uv-") || lower.starts_with("uv_")) && !lower.ends_with(".txt") && !lower.ends_with(".md") && !lower.ends_with(".json") && !lower.contains("sum")
+}
+
+/// Extract the `uv` executable bytes from a `.zip` or `.tar.gz` release asset.
+pub fn extract_binary_from_asset(asset_name: str, data: [u8]) -> Vec<u8> fails { uv.Error } {
+    let lower = std.text.ascii_lower_str(asset_name)
+    if lower.ends_with(".zip") {
+        let arch: zip.Archive = try {
+            zip.Archive.from_bytes(data)?
+        } catch {
+            e => fail uv.Error { message: "cannot read zip asset `$asset_name`: $e" },
+        }
+        let entries: [zip.Entry] = zip.Archive.entries(arch)
+        let chosen: Option<str> = .None
+        for i in 0..entries.len() {
+            let path = entries[i].path.clone()
+            if path.ends_with("/") {
+                continue
+            }
+            let base = std.text.ascii_lower_str(basename(path.clone()))
+            if base == "uv" || base == "uv-blood" {
+                chosen = .Some(path.clone())
+                break
+            }
+            if chosen.is_none() && is_uv_binary_entry(path.clone()) {
+                chosen = .Some(path.clone())
+            }
+        }
+        let .Some(entry_path) = chosen else {
+            fail uv.Error { message: "archive `$asset_name` does not contain a uv executable" }
+        }
+        let bytes: Vec<u8> = try {
+            zip.Archive.bytes(arch, entry_path.clone(), zip.Options.default())?
+        } catch {
+            e => fail uv.Error { message: "cannot extract `$entry_path` from `$asset_name`: $e" },
+        }
+        if bytes.is_empty() {
+            fail uv.Error { message: "extracted uv executable from `$asset_name` is empty" }
+        }
+        return bytes
+    }
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let tar_bytes: Vec<u8> = try {
+            std.compress.gzip.decompress(data, ASSET_MAX_BYTES)?
+        } catch {
+            e => fail uv.Error { message: "cannot decompress `$asset_name`: $e" },
+        }
+        let r = tar.Reader.new()
+        r.push(tar_bytes.view_of())
+        r.finish()
+        let cur_data: Vec<u8> = []
+        let cur_valid = false
+        let found: Option<Vec<u8>> = .None
+        let done = false
+        while !done && found.is_none() {
+            let step: tar.Step = try {
+                r.next()?
+            } catch {
+                e => fail uv.Error { message: "cannot read tar asset `$asset_name`: $e" },
+            }
+            match step {
+                .Entry { header } => {
+                    cur_data.clear()
+                    cur_valid = header.kind is .Regular && is_uv_binary_entry(header.path.clone())
+                },
+                .Data { at, len } => {
+                    if cur_valid {
+                        let view: [u8] = r.buffer()
+                        cur_data.push_bytes(view[at..at + len])
+                    }
+                },
+                .EntryEnd => {
+                    if cur_valid && !cur_data.is_empty() {
+                        found = .Some(cur_data.clone())
+                    }
+                },
+                .End => done = true,
+                .NeedMore => {
+                    fail uv.Error { message: "truncated tar asset `$asset_name`" }
+                },
+            }
+        }
+        let .Some(bytes) = found else {
+            fail uv.Error { message: "archive `$asset_name` does not contain a uv executable" }
+        }
+        return bytes
+    }
+    fail uv.Error { message: "unsupported release asset format: `$asset_name`" }
+}
+
+/// First matching GitHub token from CLI (`--token`), `UV_GITHUB_TOKEN`, or `GITHUB_TOKEN`.
+pub fn resolve_github_token(option_token: Option<str>) -> Option<str> needs { std.sys.Env } {
+    match option_token {
+        .Some(raw) => {
+            let t = raw.trim()
+            if !t.is_empty() {
+                return .Some(t.clone())
+            }
+        },
+        .None => {},
+    }
+    match uv.env_var("UV_GITHUB_TOKEN") {
+        .Some(raw) => {
+            let t = raw.trim()
+            if !t.is_empty() {
+                return .Some(t.clone())
+            }
+        },
+        .None => {},
+    }
+    match uv.env_var("GITHUB_TOKEN") {
+        .Some(raw) => {
+            let t = raw.trim()
+            if !t.is_empty() {
+                return .Some(t.clone())
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn github_get(url: str, accept: str, token: Option<str>, max_bytes: u64) -> http.ClientResponse needs { http.Client } fails { uv.Error } {
+    let user_agent = "uv-blood/${uv.cmd.UV_VERSION}"
+    let req0: http.ClientRequest = http.ClientRequest.get(url.clone())
+    let req1: http.ClientRequest = try {
+        req0.with_header("User-Agent", user_agent)?
+    } catch {
+        _ => fail uv.Error { message: "invalid HTTP User-Agent header" },
+    }
+    let req2: http.ClientRequest = try {
+        req1.with_header("Accept", accept)?
+    } catch {
+        _ => fail uv.Error { message: "invalid HTTP Accept header" },
+    }
+    let req3: http.ClientRequest = match token {
+        .Some(tok) => {
+            if tok.is_empty() {
+                req2
+            } else {
+                try {
+                    req2.with_bearer(tok)?
+                } catch {
+                    _ => fail uv.Error { message: "invalid GitHub token for Authorization header" },
+                }
+            }
+        },
+        .None => req2,
+    }
+    let req4: http.ClientRequest = req3.with_max_response_bytes(max_bytes)
+    try {
+        http.Client.execute(req4)?
+    } catch {
+        err => fail uv.Error { message: "HTTP request to $url failed: ${http.ClientError.describe(err)}" },
+    }
+}
+
+priv fn github_status_message(url: str, status: u16) -> str {
+    if status == 403u16 || status == 429u16 {
+        "GitHub API returned HTTP $status for $url (rate limited or authentication required)"
+    } else {
+        "GitHub API returned HTTP $status for $url"
+    }
+}
+
+/// Fetch `releases/latest`; returns `None` when the repository has no published releases (HTTP 404).
+pub fn fetch_latest_release(token: Option<str>) -> Option<ReleaseInfo> needs { http.Client } fails { uv.Error } {
+    let url = SELF_RELEASES_LATEST_URL.clone()
+    let resp: http.ClientResponse = github_get(url.clone(), SELF_GITHUB_ACCEPT.clone(), token, RELEASE_JSON_MAX_BYTES)?
+    if resp.status == 404u16 {
+        return .None
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail uv.Error { message: github_status_message(url.clone(), resp.status) }
+    }
+    let text: str = try {
+        resp.text()?
+    } catch {
+        err => fail uv.Error { message: "invalid response body from $url: ${http.ClientError.describe(err)}" },
+    }
+    let info: ReleaseInfo = parse_release_json(text)?
+    .Some(info)
+}
+
+/// Fetch a specific release by version/tag (`v<version>`). Fails when not found.
+pub fn fetch_release_by_tag(version: str, token: Option<str>) -> ReleaseInfo needs { http.Client } fails { uv.Error } {
+    let clean = strip_version_prefix(version.trim())
+    let url = release_tag_url(clean.clone())
+    let resp: http.ClientResponse = github_get(url.clone(), SELF_GITHUB_ACCEPT.clone(), token, RELEASE_JSON_MAX_BYTES)?
+    if resp.status == 404u16 {
+        fail uv.Error { message: "release 'v$clean' not found for ${SELF_UPDATE_REPO}" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail uv.Error { message: github_status_message(url.clone(), resp.status) }
+    }
+    let text: str = try {
+        resp.text()?
+    } catch {
+        err => fail uv.Error { message: "invalid response body from $url: ${http.ClientError.describe(err)}" },
+    }
+    parse_release_json(text)?
+}
+
+/// Download one release asset (with optional GitHub token).
+pub fn download_release_asset(asset: ReleaseAsset, token: Option<str>) -> Vec<u8> needs { http.Client } fails { uv.Error } {
+    let url = asset.url.clone()
+    let resp: http.ClientResponse = github_get(url.clone(), "application/octet-stream", token, ASSET_MAX_BYTES)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail uv.Error { message: "HTTP ${resp.status} downloading ${asset.name} from $url" }
+    }
+    let body: Vec<u8> = resp.body
+    if asset.size is .Some(expected_size) {
+        if body.len() != expected_size {
+            fail uv.Error { message: "size mismatch for ${asset.name}: expected $expected_size bytes, got ${body.len()}" }
+        }
+    }
+    body
+}
+
+/// Resolve the expected SHA-256 for `asset` from `SHA256SUMS.txt` (preferred) or the API digest.
+pub fn resolve_expected_sha256(release: ReleaseInfo, asset: ReleaseAsset, token: Option<str>) -> Option<str> needs { http.Client } fails { uv.Error } {
+    match select_sha256sums_asset(release.assets) {
+        .Some(sums_asset) => {
+            let data: Vec<u8> = download_release_asset(sums_asset.clone(), token)?
+            let text: str = try {
+                std.text.from_utf8_slice(data.view_of())?
+            } catch {
+                std.Malformed { .. } => fail uv.Error { message: "invalid UTF-8 in ${sums_asset.name}" },
+            }
+            match checksum_for_file(text, asset.name.clone()) {
+                .Some(hex) => .Some(hex),
+                .None => fail uv.Error { message: "${sums_asset.name} has no SHA-256 entry for ${asset.name}" },
+            }
+        },
+        .None => asset.sha256.clone(),
+    }
+}
+
+priv fn install_executable(target_path: str, data: [u8]) needs { std.sys.Fs } fails { uv.Error } {
+    if target_path.is_empty() {
+        fail uv.Error { message: "cannot locate the current uv executable" }
+    }
+    if data.is_empty() {
+        fail uv.Error { message: "refusing to install an empty uv executable" }
+    }
+    let temp_path = "${target_path}.uv-update.tmp"
+    let _ = try std.sys.Fs.remove(temp_path.clone())
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(temp_path.clone(), std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail uv.Error { message: "cannot create temporary executable $p: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            let _ = try std.sys.Fs.remove(temp_path.clone())
+            fail uv.Error { message: "cannot write temporary executable $p: ${kind.message()}" }
+        },
+    }
+    try {
+        std.sys.set_file_mode(fd, EXECUTABLE_MODE)?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            let is_notsup: bool = match kind {
+                std.sys.IoKind.Other { code } => code == std.os.ENOTSUP,
+                _ => false,
+            }
+            if !is_notsup {
+                let _ = try std.sys.Fs.remove(temp_path.clone())
+                fail uv.Error { message: "cannot chmod temporary executable $p: ${kind.message()}" }
+            }
+        },
+    }
+    try {
+        std.sys.Fs.rename(temp_path.clone(), target_path.clone())?
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            let _ = try std.sys.Fs.remove(temp_path.clone())
+            fail uv.Error { message: "cannot replace executable at $target_path: ${kind.message()} (temporary $p removed)" }
+        },
+    }
+}
+
+/// Atomically replace the executable at `target_path` with `data` (writes a sibling temp file, chmods, renames).
+pub fn replace_executable(target_path: str, data: [u8]) needs { std.sys.Fs } fails { uv.Error } {
+    install_executable(target_path, data)?
+}
+
+/// Download, verify, extract, and atomically install `asset` over `target_path`.
+pub fn install_release_asset(
+    release: ReleaseInfo,
+    asset: ReleaseAsset,
+    target_path: str,
+    token: Option<str>,
+) needs { std.sys.Fs, http.Client } fails { uv.Error } {
+    let expected: Option<str> = resolve_expected_sha256(release, asset.clone(), token)?
+    let data: Vec<u8> = download_release_asset(asset.clone(), token)?
+    match expected {
+        .Some(hex) => {
+            let got = uv.index.sha256_hex(data.view_of())
+            let want = std.text.ascii_lower_str(hex.clone())
+            if got != want {
+                fail uv.Error { message: "SHA-256 mismatch for ${asset.name}: expected $want, got $got" }
+            }
+        },
+        .None => {},
+    }
+    let binary: Vec<u8> = extract_binary_from_asset(asset.name.clone(), data.view_of())?
+    install_executable(target_path, binary.view_of())?
+}
+
+priv fn self_update_token(ctx: uv.cmd.Context) -> Option<str> needs { std.sys.Env } {
+    let from_cli: Option<str> = match ctx.args.option_value("--token") {
+        .Some(t) => .Some(t),
+        .None => ctx.args.option_value("-t"),
+    }
+    resolve_github_token(from_cli)
+}
+
+priv fn cmd_self_update(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
+    if ctx.args.positionals.len() > 1u64 {
+        return uv.cmd.fail_usage("unexpected argument '${ctx.args.positionals[1]}' found")
+    }
+    let target_arg: Option<str> = if ctx.args.positionals.is_empty() {
+        .None
+    } else {
+        let raw = ctx.args.positionals[0].clone()
+        match parse_release_version(raw.clone()) {
+            .Some(v) => .Some(v),
+            .None => return uv.cmd.fail_usage("invalid value '$raw' for '[TARGET_VERSION]'"),
+        }
+    }
+    if ctx.settings.offline {
+        fail uv.Error { message: "cannot check for updates in offline mode (remove --offline or unset UV_OFFLINE)" }
+    }
+    let dry_run: bool = ctx.args.has_option("--dry-run")
+    let token: Option<str> = self_update_token(ctx)
+    ctx.status("Checking for updates...")
+
+    let release_opt: Option<ReleaseInfo> = match target_arg {
+        .Some(v) => .Some(fetch_release_by_tag(v.clone(), token.clone())?),
+        .None => fetch_latest_release(token.clone())?,
+    }
+    let .Some(release) = release_opt else {
+        ctx.status("No updates available.")
+        return 0
+    }
+    let target_version: str = match target_arg {
+        .Some(v) => v,
+        .None => match release.version.clone() {
+            .Some(v) => v,
+            .None => fail uv.Error { message: "release tag '${release.tag_name}' is not a valid version" },
+        },
+    }
+    let ordering: Ordering = match compare_self_versions(uv.cmd.UV_VERSION, target_version.clone()) {
+        .Some(o) => o,
+        .None => fail uv.Error { message: "cannot compare current version '${uv.cmd.UV_VERSION}' with '$target_version'" },
+    }
+    if !(ordering is Ordering.Less) {
+        ctx.status("No updates available.")
+        return 0
+    }
+    let .Some(asset) = select_linux_asset(release.assets.clone()) else {
+        fail uv.Error { message: "no Linux x86_64 asset found in release ${release.tag_name}" }
+    }
+    if dry_run {
+        ctx.status("Would update uv from v${uv.cmd.UV_VERSION} to v$target_version")
+        return 0
+    }
+    let executable: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => fail uv.Error { message: "cannot locate the current uv executable; update manually using ${asset.url}" },
+    }
+    ctx.status("Updating uv from v${uv.cmd.UV_VERSION} to v$target_version")
+    try {
+        install_release_asset(release, asset.clone(), executable.clone(), token)?
+    } catch {
+        uv.Error { message } => {
+            uv.cmd.eprintln_err("error: $message")
+            uv.cmd.eprintln_err("")
+            uv.cmd.eprintln_err("hint: Download the release asset manually: ${asset.url}")
+            return 1
+        },
+    }
+    ctx.status("Updated uv from v${uv.cmd.UV_VERSION} to v$target_version")
+    0
+}
+
 /// Handle `uv self <subcommand>`.
-pub fn run_self(ctx: uv.cmd.Context) -> u8 needs { std.sys.Stdio } fails { uv.Error } {
+pub fn run_self(ctx: uv.cmd.Context) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client } fails { uv.Error } {
     let sub = match ctx.args.subcommand {
         .Some(s) => s,
         .None => {
@@ -33,15 +734,7 @@ pub fn run_self(ctx: uv.cmd.Context) -> u8 needs { std.sys.Stdio } fails { uv.Er
         return 0
     }
     if sub == "update" {
-        if ctx.args.has_option("--dry-run") {
-            ctx.status("Current version: uv ${uv.cmd.UV_VERSION} (uv-blood, source build)")
-            ctx.status("Self-update is not available for source-built uv-blood; rebuild with `git pull && blood build uv.main -o bin/uv`.")
-            return 0
-        }
-        uv.cmd.eprintln_err("error: Self-update is not available for uv-blood (built from source).")
-        uv.cmd.eprintln_err("")
-        uv.cmd.eprintln_err("hint: Pull the latest source and rebuild with `blood build uv.main -o bin/uv`.")
-        return 1
+        return cmd_self_update(ctx)?
     }
     uv.cmd.fail_usage("unrecognized subcommand 'uv self $sub'")
 }
