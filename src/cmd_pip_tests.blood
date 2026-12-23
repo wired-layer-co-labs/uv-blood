@@ -285,3 +285,122 @@ test "pip install, list, freeze, show, tree, check, sync, and uninstall end-to-e
         let _ = take_err()?
     }
 }
+
+test "pip show reads crafted METADATA, files, and matches uv format and exit codes" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(.empty()),
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("uv-pip-show")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let venv_root = std.path.join(root.clone(), "venv")
+        let site = std.path.join(venv_root.clone(), "lib/python3.12/site-packages")
+        uv.make_dir_all(std.path.join(venv_root.clone(), "bin"))?
+        uv.make_dir_all(site.clone())?
+        uv.write_text_file(std.path.join(venv_root.clone(), "pyvenv.cfg"), "home = /usr/bin\nversion = 3.12.8\n")?
+        uv.write_text_file(std.path.join(venv_root.clone(), "bin/python"), "#!/bin/sh\n")?
+        std.sys.Env.Test.set("VIRTUAL_ENV", venv_root.clone())
+        std.sys.Env.Test.set("UV_CACHE_DIR", std.path.join(root.clone(), "cache"))
+
+        let demo_dir = std.path.join(site.clone(), "demo_pkg-1.2.3.dist-info")
+        uv.make_dir_all(demo_dir.clone())?
+        let demo_meta = "Metadata-Version: 2.4\n"
+        demo_meta.push("Name: Demo-Pkg\n")
+        demo_meta.push("Version: 1.2.3\n")
+        demo_meta.push("Summary: A demo package\n")
+        demo_meta.push("Author: Jane Doe\n")
+        demo_meta.push("Author-email: Jane <jane@example.com>\n")
+        demo_meta.push("License: MIT\n")
+        demo_meta.push("License-Expression: MIT\n")
+        demo_meta.push("Home-page: https://example.com/demo\n")
+        demo_meta.push("Project-URL: Homepage, https://example.com/demo\n")
+        demo_meta.push("Project-URL: Source,\n")
+        demo_meta.push("    https://github.com/example/demo\n")
+        demo_meta.push("Requires-Dist: dep-a>=1.0\n")
+        demo_meta.push("Requires-Dist: win-only>=1; sys_platform == \"win32\"\n")
+        uv.write_text_file(std.path.join(demo_dir.clone(), "METADATA"), demo_meta)?
+        uv.write_text_file(
+            std.path.join(demo_dir.clone(), "RECORD"),
+            "demo_pkg/__init__.py,,\ndemo_pkg-1.2.3.dist-info/METADATA,,\ndemo_pkg-1.2.3.dist-info/RECORD,,\n",
+        )?
+        uv.make_dir_all(std.path.join(site.clone(), "demo_pkg"))?
+        uv.write_text_file(std.path.join(site.clone(), "demo_pkg/__init__.py"), "X = 1\n")?
+
+        let dep_dir = std.path.join(site.clone(), "dep_a-2.0.0.dist-info")
+        uv.make_dir_all(dep_dir.clone())?
+        uv.write_text_file(
+            std.path.join(dep_dir.clone(), "METADATA"),
+            "Metadata-Version: 2.1\nName: Dep-A\nVersion: 2.0.0\n",
+        )?
+        uv.write_text_file(
+            std.path.join(dep_dir.clone(), "RECORD"),
+            "dep_a-2.0.0.dist-info/METADATA,,\ndep_a-2.0.0.dist-info/RECORD,,\n",
+        )?
+
+        // Real uv 0.13.6 pip show prints Name/Version/Location/Requires/Required-by
+        // (descriptive METADATA fields are parsed but not displayed).
+        let expected_demo = "Name: demo-pkg\nVersion: 1.2.3\nLocation: $site\nRequires: dep-a\nRequired-by:\n"
+        assert run_pip(["pip", "show", "Demo_Pkg"])? == 0
+        let show_out = take_out()?
+        let show_err = take_err()?
+        assert show_out == expected_demo
+        assert !show_out.contains("Summary:")
+        assert show_err.contains("Using Python 3.12.8 environment at: $venv_root")
+
+        // Duplicate positional names are shown once.
+        assert run_pip(["pip", "show", "demo-pkg", "Demo_Pkg"])? == 0
+        assert take_out()? == expected_demo
+        let _ = take_err()?
+
+        // --files lists RECORD entries in RECORD order.
+        assert run_pip(["pip", "show", "--files", "demo-pkg"])? == 0
+        let files_out = take_out()?
+        let _ = take_err()?
+        assert files_out == "${expected_demo}Files:\n  demo_pkg/__init__.py\n  demo_pkg-1.2.3.dist-info/METADATA\n  demo_pkg-1.2.3.dist-info/RECORD\n"
+
+        // Requires and Required-by reflect dependency evaluation across installed distributions.
+        assert run_pip(["pip", "show", "dep-a"])? == 0
+        let dep_out = take_out()?
+        let _ = take_err()?
+        assert dep_out == "Name: dep-a\nVersion: 2.0.0\nLocation: $site\nRequires:\nRequired-by: demo-pkg\n"
+
+        // Multiple packages are separated by `---` in positional order.
+        assert run_pip(["pip", "show", "demo-pkg", "dep-a"])? == 0
+        let multi_out = take_out()?
+        let _ = take_err()?
+        assert multi_out == "${expected_demo}---\nName: dep-a\nVersion: 2.0.0\nLocation: $site\nRequires:\nRequired-by: demo-pkg\n"
+
+        // Missing packages are normalized, deduplicated, sorted, and exit 1 when nothing is shown.
+        assert run_pip(["pip", "show", "No_Such.Pkg", "nope", "NOPE"])? == 1
+        assert take_out()? == ""
+        let miss_err = take_err()?
+        assert miss_err.contains("Package(s) not found for: no-such-pkg, nope")
+
+        assert run_pip(["pip", "show", "Zed_Pkg", "Alpha.Pkg"])? == 1
+        let _ = take_out()?
+        let sort_err = take_err()?
+        assert sort_err.contains("Package(s) not found for: alpha-pkg, zed-pkg")
+
+        // A mix of found and missing exits 0 when at least one package is shown.
+        assert run_pip(["pip", "show", "No_Such.Pkg", "demo-pkg"])? == 0
+        assert take_out()? == expected_demo
+        let mix_err = take_err()?
+        assert mix_err.contains("Package(s) not found for: no-such-pkg")
+
+        assert run_pip(["pip", "show"])? == 1
+        assert take_out()? == ""
+        let noarg_err = take_err()?
+        assert noarg_err.contains("Please provide a package name or names.")
+
+        // Invalid names are rejected with usage exit code 2 before environment reporting.
+        assert run_pip(["pip", "show", "bad name!"])? == 2
+        assert take_out()? == ""
+        let invalid_err = take_err()?
+        assert invalid_err.contains("invalid value 'bad name!' for '[PACKAGE]...'")
+        assert invalid_err.contains("Not a valid package or extra name")
+    }
+}

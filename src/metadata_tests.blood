@@ -32,6 +32,13 @@ test "parse basic metadata with normalization, multiple requires-dist, and extra
     let meta = uv.metadata.parse_metadata(raw)?
     assert meta.name == "my-awesome-pkg"
     assert meta.version == "1.2.3"
+    assert meta.summary == .Some("Example package")
+    assert meta.author == .None
+    assert meta.author_email == .None
+    assert meta.license == .None
+    assert meta.license_expression == .None
+    assert meta.home_page == .None
+    assert meta.project_urls.is_empty()
     assert meta.requires_python == .Some(">=3.9, <4.0")
     assert meta.provides_extras == ["dev-tools", "socks"]
     assert meta.requires_dist == [
@@ -127,6 +134,8 @@ test "extract_wheel_metadata reads in-memory zip wheel (deflated and stored)" {
     md.push("Name: Sample.Wheel_Pkg\n")
     md.push("Version: 4.5.6\n")
     md.push("Requires-Python: >=3.11\n")
+    md.push("Summary: Wheel sample\n")
+    md.push("Project-URL: Source, https://example.com/sample\n")
     md.push("Provides-Extra: Test_Extra\n")
     md.push("Requires-Dist: anyio>=4.0;\n")
     md.push(" python_version >= \"3.11\"\n")
@@ -149,6 +158,8 @@ test "extract_wheel_metadata reads in-memory zip wheel (deflated and stored)" {
     let meta = uv.metadata.extract_wheel_metadata(wire)?
     assert meta.name == "sample-wheel-pkg"
     assert meta.version == "4.5.6"
+    assert meta.summary == .Some("Wheel sample")
+    assert meta.project_urls == [("Source", "https://example.com/sample")]
     assert meta.requires_python == .Some(">=3.11")
     assert meta.provides_extras == ["test-extra"]
     assert meta.requires_dist == [
@@ -205,5 +216,74 @@ test "parse metadata preserves colons inside header values (direct URLs)" {
     let meta = uv.metadata.parse_metadata(raw)?
     assert meta.name == "url-pkg"
     assert meta.version == "1.0.0"
+    assert meta.project_urls == [("Homepage", "https://example.com/pkg")]
     assert meta.requires_dist == ["dep @ https://example.com/dep-1.0-py3-none-any.whl"]
+}
+
+test "parse descriptive metadata fields, folded headers, and project URLs" {
+    let raw = "Metadata-Version: 2.4\n"
+    raw.push("Name: Desc_Pkg\n")
+    raw.push("Version: 2.3.4\n")
+    raw.push("Summary: Fast tools for\n")
+    raw.push("   package metadata\n")
+    raw.push("Author: Jane Doe\n")
+    raw.push("Author-email: Jane Doe <jane@example.com>\n")
+    raw.push("License: MIT\n")
+    raw.push("License-Expression: Apache-2.0\n")
+    raw.push("Home-page: https://example.com/\n")
+    raw.push("Project-URL: Homepage, https://example.com/\n")
+    raw.push("Project-URL: Source,\n")
+    raw.push("\thttps://github.com/example/pkg\n")
+    raw.push("Project-URL: Issues, https://example.com/issues,with-comma\n")
+    raw.push("Project-URL: broken-without-comma\n")
+    raw.push("Keywords: metadata, packaging\n")
+    raw.push("Classifier: Programming Language :: Python :: 3\n")
+    raw.push("CLASSIFIER: Topic :: Software Development\n")
+    raw.push("Requires-Dist: dep>=1\n")
+
+    let meta = uv.metadata.parse_metadata(raw)?
+    assert meta.name == "desc-pkg"
+    assert meta.version == "2.3.4"
+    assert meta.summary == .Some("Fast tools for package metadata")
+    assert meta.author == .Some("Jane Doe")
+    assert meta.author_email == .Some("Jane Doe <jane@example.com>")
+    assert meta.license == .Some("MIT")
+    assert meta.license_expression == .Some("Apache-2.0")
+    assert meta.home_page == .Some("https://example.com/")
+    assert meta.project_urls.len() == 3u64
+    assert meta.project_urls[0u64] == ("Homepage", "https://example.com/")
+    assert meta.project_urls[1u64] == ("Source", "https://github.com/example/pkg")
+    assert meta.project_urls[2u64] == ("Issues", "https://example.com/issues,with-comma")
+    assert meta.keywords == .Some("metadata, packaging")
+    assert meta.classifiers == [
+        "Programming Language :: Python :: 3",
+        "Topic :: Software Development",
+    ]
+    assert meta.requires_dist == ["dep>=1"]
+}
+
+test "license falls back to License-Expression and descriptive fields are case-insensitive" {
+    let raw = "metadata-version: 2.4\n"
+    raw.push("NAME: Fallback_Lib\n")
+    raw.push("version: 0.9.0\n")
+    raw.push("LICENSE-EXPRESSION: MIT OR Apache-2.0\n")
+    raw.push("summary: Case insensitive summary\n")
+    raw.push("AUTHOR:  Bob  \n")
+    raw.push("author-email: bob@example.com\n")
+    raw.push("HOME-PAGE: https://example.org/fallback\n")
+
+    let meta = uv.metadata.parse_metadata(raw)?
+    assert meta.name == "fallback-lib"
+    assert meta.version == "0.9.0"
+    assert meta.license == .Some("MIT OR Apache-2.0")
+    assert meta.license_expression == .Some("MIT OR Apache-2.0")
+    assert meta.summary == .Some("Case insensitive summary")
+    assert meta.author == .Some("Bob")
+    assert meta.author_email == .Some("bob@example.com")
+    assert meta.home_page == .Some("https://example.org/fallback")
+    assert meta.project_urls.is_empty()
+    assert meta.keywords == .None
+    assert meta.classifiers.is_empty()
+    assert meta.requires_dist.is_empty()
+    assert meta.provides_extras.is_empty()
 }
