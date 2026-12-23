@@ -4,14 +4,14 @@
 
 - **Live site & interactive benchmarks:** [https://uv-blood.wired.rs/](https://uv-blood.wired.rs/)
 - **Repository:** [https://github.com/wired-layer-co-labs/uv-blood](https://github.com/wired-layer-co-labs/uv-blood)
-- **Built with:** Blood `0.0.20` — single native x86_64 release executable (`5.14 MB` full 34-module build at `9cc7d7f`, `7.02×` smaller than upstream `uv 0.13.6` at `36.03 MB`; `3.88 MB` at `0030cbf` benchmark snapshot), **0 `unsafe` blocks**, **no garbage collector**, **no Python runtime dependency**.
-- **Verification:** **265 / 265** Blood unit, integration, and E2E tests passing (`blood test src/*_tests.blood`) · **118 / 118 (100%)** independent Pass 4 QA parity checks against real `uv 0.13.6` (**118 / 119** total incl. 1 P3 note on `uv pip tree --format json`; **0 P0 / 0 P1 / 0 P2** — [`docs/QA-REPORT.md`](docs/QA-REPORT.md)).
+- **Built with:** Blood `0.0.20` — single native x86_64 release executable (`5.14 MB` full 34-module build at `9cc7d7f` / `3313d76`, `7.02×` smaller than upstream `uv 0.13.6` at `36.03 MB`; `3.88 MB` at `0030cbf` benchmark snapshot), **0 `unsafe` blocks**, **no garbage collector**, **no Python runtime dependency**.
+- **Verification:** **265 / 265** Blood unit, integration, and E2E tests passing (`blood test src/*_tests.blood`) · **119 / 119 (100%)** independent Pass 4 FINAL QA acceptance checks against real `uv 0.13.6` with **0 residual bugs** (**0 P0 / 0 P1 / 0 P2 / 0 P3** — [`docs/QA-REPORT.md`](docs/QA-REPORT.md)).
 
 ---
 
 ## Highlights
 
-- **Pure Blood, zero `unsafe`:** **32,984 lines of Blood** across **67 files** (**34 production modules**, `22,939 LOC` + **33 test suites**, `10,045 LOC`), **265 / 265** passing tests, and **0 `unsafe` blocks** across `src/`.
+- **Pure Blood, zero `unsafe`:** **33,098 lines of Blood** across **67 files** (**34 production modules**, `23,041 LOC` + **33 test suites**, `10,057 LOC`), **265 / 265** passing tests, and **0 `unsafe` blocks** across `src/`.
 - **Typed effects & deterministic testing:** Every I/O boundary declares explicit `needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }` and `fails { uv.Error }` clauses. The resolver, index client, cache, installer, source builder, config loader, exporters, and CLI handlers run offline under `std.sys.MemFs` and `http.Client.Stub`.
 - **Full Python packaging standards in pure Blood:**
   - **PEP 440** version parsing, total `std.Ord` ordering, parenthesized specifiers, wildcards (`==1.2.*`), compatible release (`~=`), and prerelease policy (`src/pep440.blood`)
@@ -73,9 +73,9 @@ Measured on **AMD Ryzen 7 3700U (8 threads), Linux 7.3.9-arch1-1 (`x86_64`), Blo
 
 ---
 
-## Independent QA Acceptance (Pass 4)
+## Independent QA Acceptance (Pass 4 — FINAL)
 
-Verified end-to-end against upstream `uv 0.13.6` across **119 isolated CLI acceptance checks** at `9cc7d7f` (**118 / 118 = 100%** on all commands supported by real `uv 0.13.6`; **118 / 119 = 99.2%** overall with 1 P3 note on `uv pip tree --format json`; **0 P0 / 0 P1 / 0 P2**). See full matrix and verification logs in [`docs/QA-REPORT.md`](docs/QA-REPORT.md):
+Verified end-to-end against upstream `uv 0.13.6` across **119 isolated CLI acceptance checks** at `3313d76` (**119 / 119 = 100%, 0 residual bugs — 0 P0 / 0 P1 / 0 P2 / 0 P3**, with all 12 bugs `BUG-01`..`BUG-12` fixed and verified). See full matrix and verification logs in [`docs/QA-REPORT.md`](docs/QA-REPORT.md):
 
 - **PEP 517 sdist-only installs:** `uv pip install docopt==0.6.2` and `uv add docopt==0.6.2` + `lock` + `sync` build & install `docopt` from its `.tar.gz` sdist cleanly (`import docopt` → `0.6.2`), writing `sdist` hash/URL into revision-5 `uv.lock`
 - **Strict bidirectional rev-5 `uv.lock`:** `real uv lock --locked` (`rc=0`) and `real uv tree --frozen` (`rc=0`) accept `uv-blood`'s lockfiles cleanly, and `uv-blood lock --locked` reads real `uv 0.13.6` lockfiles (`rc=0`)
@@ -166,7 +166,7 @@ See the full command & flag matrix in [`docs/UV-COMPAT.md`](docs/UV-COMPAT.md), 
 
 ## Architecture & Module Map
 
-**34 production Blood modules** (`22,939 LOC`) + **33 sibling test suites** (`10,045 LOC`, **265 tests**) = **32,984 total LOC** across **67 `.blood` files**. Full contracts live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+**34 production Blood modules** (`23,041 LOC`) + **33 sibling test suites** (`10,057 LOC`, **265 tests**) = **33,098 total LOC** across **67 `.blood` files**. Full contracts live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ```text
 src/
@@ -214,7 +214,7 @@ src/
 
 1. **Contract-first decomposition:** All module boundaries, data types, effect rows (`needs` / `fails`), and shared error conventions were specified upfront in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/COMMANDS.md`](docs/COMMANDS.md).
 2. **Parallel module ownership & integration:** Dedicated worker agents implemented and unit-tested independent modules concurrently with zero file-ownership overlap, while an integrator merged worktrees onto `main` behind `blood check src/` + `blood test src/*_tests.blood` (265/265 green).
-3. **Independent QA & continuous verification:** A dedicated QA agent built release binaries from `main` and ran side-by-side acceptance suites against upstream `uv 0.13.6` across 4 passes, tracking 11 real-world bugs down to **118 / 118 (100%) parity on real `uv` commands** (0 P0/P1/P2) in [`docs/QA-REPORT.md`](docs/QA-REPORT.md).
+3. **Independent QA & continuous verification:** A dedicated QA agent built release binaries from `main` and ran side-by-side acceptance suites against upstream `uv 0.13.6` across 4 passes, tracking 12 real-world bugs down to **119 / 119 (100%) passing checks and 0 residual bugs** in [`docs/QA-REPORT.md`](docs/QA-REPORT.md).
 
 ---
 
@@ -224,7 +224,7 @@ src/
 - [`docs/COMMANDS.md`](docs/COMMANDS.md) — CLI command handler calling convention
 - [`docs/UV-COMPAT.md`](docs/UV-COMPAT.md) — detailed compatibility matrix vs `uv 0.13.6`
 - [`docs/UV-CLI-BEHAVIOR.md`](docs/UV-CLI-BEHAVIOR.md) — observed `uv 0.13.6` reference behavior
-- [`docs/QA-REPORT.md`](docs/QA-REPORT.md) — independent Pass 4 QA acceptance report (118/118 uv parity)
+- [`docs/QA-REPORT.md`](docs/QA-REPORT.md) — independent Pass 4 FINAL QA acceptance report (119/119, 0 residual bugs)
 
 ---
 

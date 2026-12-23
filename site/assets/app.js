@@ -849,7 +849,7 @@ const COMPAT_ROWS = [
   { group: "system", cmd: "uv --version / self version", status: "live", notes: "Matches uv 0.13.6 output format (x86_64-unknown-linux-gnu)" },
   { group: "system", cmd: "uv generate-shell-completion", status: "live", notes: "bash, zsh, and fish completion script generation" },
   { group: "system", cmd: "uv.toml / --config-file / globals", status: "live", notes: "User & project uv.toml + [tool.uv] discovery with CLI > UV_* env > config precedence" },
-  { group: "pip", cmd: "uv pip compile / install / sync / list / freeze / show / tree / check / uninstall", status: "live", notes: "Full pip-compatible workflow incl. PEP 517 sdist builds, --generate-hashes, JSON list, pip tree -d/--invert/--prune/--outdated, specifier-aware pip check" },
+  { group: "pip", cmd: "uv pip compile / install / sync / list / freeze / show / tree / check / uninstall", status: "live", notes: "Full pip-compatible workflow incl. PEP 517 sdist builds, --generate-hashes, JSON list, pip tree -d/--invert/--prune/--outdated/--format json, specifier-aware pip check" },
   { group: "pip", cmd: "uv python install / upgrade / uninstall / list / find / pin / dir / update-shell", status: "live", notes: "Managed CPython installs + system discovery with merged-/usr symlink deduplication, .python-version" },
   { group: "pip", cmd: "uv tool run / install / list / upgrade / uninstall / dir + uvx", status: "live", notes: "Isolated tool venvs, entry_points.txt console wrappers, uvx symlink & copy argv[0] dispatch" },
   { group: "pip", cmd: "uv cache dir / size / clean / prune", status: "live", notes: "Raw byte size default + -H human format, targeted package clean, wheel/sdist pruning" },
