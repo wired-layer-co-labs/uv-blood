@@ -309,6 +309,34 @@ test "specifiers parsing, normalization and empty set" {
     assert spec_fails("==abc")
 }
 
+test "parenthesized specifier sets" {
+    assert norm("(>=1.0,<2.0)") == ">=1.0,<2.0"
+    assert norm(" ( >= 1.0 , < 2.0 ) ") == ">=1.0,<2.0"
+    assert norm("(==1.0)") == "==1.0"
+    assert norm("(~=1.4.5)") == "~=1.4.5"
+    assert norm("(>=1.0,)") == ">=1.0"
+    assert contains(spec("(>=1.0)"), "1.0")
+    assert contains(spec("(>=1.0)"), "1.5")
+    assert !contains(spec("(>=1.0)"), "0.9")
+    assert contains(spec("(>=1.0,<2.0)"), "1.5")
+    assert !contains(spec("(>=1.0,<2.0)"), "2.0")
+
+    assert spec_fails("(>=1.0")
+    assert spec_fails(">=1.0)")
+    assert spec_fails("((>=1.0))")
+    assert spec_fails("()")
+    assert spec_fails("( )")
+    assert spec_fails("(>=1.0) (>=2.0)")
+    assert spec_fails("(>=1.0)junk")
+    assert spec_fails("junk(>=1.0)")
+    assert spec_fails("(>=1.0),<2.0")
+    assert spec_fails(">=(1.0)")
+    assert spec_fails("(>=1.0))")
+    assert spec_fails("((>=1.0)")
+    assert spec_fails("(>=1.0) ;")
+    assert spec_fails("(=1.0)")
+}
+
 test "equal and not-equal operators" {
     let eq = spec("==1.0")
     assert contains(eq, "1.0")

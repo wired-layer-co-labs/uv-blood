@@ -75,6 +75,72 @@ test "parse specifiers" {
     assert uv.pep508.Requirement.to_str(r) == "requests>=2.0"
 }
 
+test "parse rich 15.0.0 style parenthesized requires-dist" {
+    let mdit = uv.pep508.Requirement.parse("markdown-it-py (>=2.2.0)")?
+    assert mdit.name == "markdown-it-py"
+    assert spec_contains(mdit, "2.2.0")?
+    assert spec_contains(mdit, "2.5")?
+    assert !spec_contains(mdit, "2.1")?
+    assert uv.pep508.Requirement.to_str(mdit) == "markdown-it-py>=2.2.0"
+
+    let pygments = uv.pep508.Requirement.parse("pygments (>=2.13.0,<3.0.0)")?
+    assert pygments.name == "pygments"
+    assert spec_contains(pygments, "2.13.0")?
+    assert spec_contains(pygments, "2.15")?
+    assert !spec_contains(pygments, "2.12")?
+    assert !spec_contains(pygments, "3.0.0")?
+    assert uv.pep508.Requirement.to_str(pygments) == "pygments>=2.13.0,<3.0.0"
+
+    let ipywidgets = uv.pep508.Requirement.parse(r#"ipywidgets (>=7.5.1,<9) ; extra == "jupyter""#)?
+    assert ipywidgets.name == "ipywidgets"
+    assert spec_contains(ipywidgets, "7.5.1")?
+    assert spec_contains(ipywidgets, "8.0")?
+    assert !spec_contains(ipywidgets, "9.0")?
+    assert ipywidgets.marker.is_some()
+    let e = env()
+    assert !uv.pep508.Requirement.applies(ipywidgets, e, [])
+    let jupyter: Vec<str> = ["jupyter"]
+    assert uv.pep508.Requirement.applies(ipywidgets, e, jupyter)
+    assert uv.pep508.Requirement.to_str(ipywidgets) == r#"ipywidgets>=7.5.1,<9; extra == "jupyter""#
+}
+
+test "parse parenthesized specifiers with extras, spacing and markers" {
+    let r = uv.pep508.Requirement.parse(r#"foo[bar] ( >= 1.0 , < 2.0 ) ; (sys_platform == "linux")"#)?
+    assert r.name == "foo"
+    assert r.extras.len() == 1u64
+    assert r.extras[0] == "bar"
+    assert spec_contains(r, "1.5")?
+    assert !spec_contains(r, "2.0")?
+    assert r.marker.is_some()
+    assert uv.pep508.Requirement.to_str(r) == r#"foo[bar]>=1.0,<2.0; sys_platform == "linux""#
+
+    let tight = uv.pep508.Requirement.parse("pkg(>=1.0)")?
+    assert tight.name == "pkg"
+    assert spec_contains(tight, "1.0")?
+    assert uv.pep508.Requirement.to_str(tight) == "pkg>=1.0"
+
+    let extras_marker = uv.pep508.Requirement.parse(r#"foo[bar](>=1); extra == "dev""#)?
+    assert extras_marker.name == "foo"
+    assert extras_marker.extras.len() == 1u64
+    assert spec_contains(extras_marker, "1.5")?
+    let dev: Vec<str> = ["dev"]
+    assert uv.pep508.Requirement.applies(extras_marker, env(), dev)
+}
+
+test "parse URL requirements with markers and parentheses" {
+    let r = uv.pep508.Requirement.parse(r#"pkg @ https://example.com/x.whl ; (python_version >= "3.12" or sys_platform == "win32")"#)?
+    assert r.name == "pkg"
+    assert option_equals(r.url, "https://example.com/x.whl")
+    assert r.marker.is_some()
+    assert uv.pep508.Requirement.applies(r, env(), [])
+    assert !uv.pep508.Requirement.applies(r, old_env(), [])
+
+    let paren_url = uv.pep508.Requirement.parse(r#"pkg @ https://example.com/x(1).whl ; sys_platform == "linux""#)?
+    assert option_equals(paren_url.url, "https://example.com/x(1).whl")
+    assert uv.pep508.Requirement.applies(paren_url, env(), [])
+    assert r.url.is_some()
+}
+
 test "parse combined specifiers with spaces" {
     let r = uv.pep508.Requirement.parse("requests >= 2.0 , < 3")?
     assert r.name == "requests"
@@ -268,4 +334,19 @@ test "parse rejects malformed requirements" {
     assert parse_fails("pkg; python_version")
     assert parse_fails(r#"pkg; sys_platform == "win32" extra"#)
     assert parse_fails("pkg[dev][test]")
+    assert parse_fails("pkg (>=1.0")
+    assert parse_fails("pkg >=1.0)")
+    assert parse_fails("pkg ((>=1.0))")
+    assert parse_fails("pkg (>=1.0) (>=2.0)")
+    assert parse_fails("pkg ()")
+    assert parse_fails("pkg ( )")
+    assert parse_fails("pkg (>=1.0) extra")
+    assert parse_fails("pkg (>=1.0),<2.0")
+    assert parse_fails("pkg (>=1.0))")
+    assert parse_fails("pkg ((>=1.0)")
+    assert parse_fails("pkg >(>=1.0)")
+    assert parse_fails("pkg (=1.0)")
+    assert parse_fails(r#"pkg (>=1.0 ; extra == "dev""#)
+    assert parse_fails("pkg (>=1.0) ;")
+    assert parse_fails("pkg[dev] (>=1.0")
 }
